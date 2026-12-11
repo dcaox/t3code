@@ -304,7 +304,7 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
               className={cn("pt-0.5 text-foreground/85", questionTextAlign)}
             />
             {/* The options sit in one box, each a row led by its number key. */}
-            <div className="mt-1.5 flex min-w-0 flex-col rounded-lg border border-border bg-background p-1">
+            <div className="mt-1.5 flex min-w-0 flex-col rounded-lg border border-border bg-background p-1 empty:hidden">
               {activeQuestion.options.map((option, index) => {
                 const optionValue = option.value ?? option.label;
                 const isOptimisticallySelected =
