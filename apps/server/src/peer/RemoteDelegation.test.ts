@@ -2420,9 +2420,9 @@ it.effect("cancels a queued remote follow-up beyond the recent runs page", () =>
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect(
-  "cancelling an active remote follow-up beyond the recent runs page stops its thread",
-  () =>
+it.effect.each(["taskId", "taskIds"] as const)(
+  "cancelling an active remote follow-up beyond the recent runs page with %s",
+  (selection) =>
     Effect.scoped(
       Effect.gen(function* () {
         const { a, started, remoteThreadId } = yield* followUpsBehindEachOther(false, true);
@@ -2446,13 +2446,19 @@ it.effect(
         expect(active.status).toBe("starting");
         expect(before.runs.filter((run) => run.ordinal > active.ordinal)).toHaveLength(50);
 
-        yield* a.call("task_cancel", { taskId: started });
+        const result = yield* a.call(
+          "task_cancel",
+          selection === "taskId" ? { taskId: started } : { taskIds: [started] },
+        );
+        expect(result.isError, JSON.stringify(result.structuredContent)).toBe(false);
+        if (selection === "taskIds")
+          expect(result.structuredContent).toMatchObject({ cancelRequested: 1, failed: [] });
 
         const { runs } = yield* a.orchestrator.getThreadProjection(remoteThreadId);
         expect({
           active: runs.find((run) => run.id === activeId)?.status,
           newerHeld: runs.filter((run) => run.ordinal > active.ordinal && run.queueHeld).length,
-        }).toEqual({ active: "interrupted", newerHeld: 50 });
+        }).toEqual({ active: "interrupted", newerHeld: selection === "taskId" ? 50 : 0 });
       }),
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
