@@ -145,6 +145,7 @@ import {
 import * as AcpSessionRuntime from "./AcpSessionRuntime.ts";
 import {
   t3AcpPromptWithInstructions,
+  t3AcpSessionStaticInstructions,
   type T3AcpInstructionState,
 } from "@t3tools/provider-core/server/orchestrationInstructions";
 import { buildRuntimeInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
@@ -279,6 +280,7 @@ export interface AcpAdapterV2RuntimeInput {
   readonly acpMcpServers?: ReadonlyArray<EffectAcpSchema.McpServer>;
   readonly httpMcpServers?: ReadonlyArray<EffectAcpSchema.McpServer>;
   readonly processEnvironment?: NodeJS.ProcessEnv;
+  readonly t3StaticInstructions?: string;
   readonly resumeSessionId?: string;
   readonly interruptPromptOnCancel?: boolean;
   readonly sessionMeta?: NonNullable<AcpSessionRuntime.AcpSessionRuntimeOptions["sessionMeta"]>;
@@ -484,6 +486,16 @@ export interface AcpAdapterV2Flavor {
   readonly rewriteUserText?: (
     text: string,
     turnInput: ProviderAdapter.ProviderAdapterV2TurnInput,
+    disabledSkills?: ReadonlyArray<string>,
+  ) => Effect.Effect<string, never, ChildProcessSpawner.ChildProcessSpawner>;
+  /** Optional counterpart of `rewriteUserText` for mid-turn steer messages. */
+  readonly rewriteSteerText?: (
+    text: string,
+    steerInput: ProviderAdapter.ProviderAdapterV2SteerInput,
+    context: {
+      readonly cwd: string;
+      readonly disabledSkills?: ReadonlyArray<string>;
+    },
   ) => Effect.Effect<string, never, ChildProcessSpawner.ChildProcessSpawner>;
   readonly driver: ProviderDriverKind;
   readonly capabilities: OrchestrationV2ProviderCapabilities;
@@ -847,6 +859,13 @@ export interface AcpAdapterV2Flavor {
   readonly sessionCarriesPullRequestLinking?: (
     initializeResult: EffectAcpSchema.InitializeResponse,
   ) => boolean;
+  /**
+   * True when this session's native system prompt carries T3's static ACP instructions,
+   * so user turns omit the bulky `<t3_code_instructions>` wall.
+   */
+  readonly sessionCarriesT3Instructions?: (
+    initializeResult: EffectAcpSchema.InitializeResponse,
+  ) => boolean;
 }
 
 /**
@@ -1188,6 +1207,7 @@ interface AcpMcpContext {
   readonly processEnvironment?: NodeJS.ProcessEnv;
   readonly endpoint?: string;
   readonly authorization?: string;
+  readonly hasDeviceTools?: boolean;
   /** Only proxy mode reaches the stdio and MCP-over-ACP bridges; Copilot lists every tool there. */
   readonly bridgeToolExposure?: McpProviderSession.McpToolExposureMode;
 }
@@ -1341,6 +1361,7 @@ export function acpMcpContext(
         : [],
     endpoint: session.endpoint,
     authorization: session.authorizationHeader,
+    hasDeviceTools: session.capabilities?.has("device") === true,
     ...(bridgeToolExposure === undefined ? {} : { bridgeToolExposure }),
     processEnvironment: {
       // The thread id every process the agent starts inherits, so a tool run
@@ -3756,6 +3777,10 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             ...(mcpContext.processEnvironment === undefined
               ? {}
               : { processEnvironment: mcpContext.processEnvironment }),
+            t3StaticInstructions: t3AcpSessionStaticInstructions({
+              hasT3Mcp: mcpContext.endpoint !== undefined,
+              toolExposure: mcpToolExposureMode(flavor.deferMcpTools),
+            }),
             ...(resumeSessionId === undefined ? {} : { resumeSessionId }),
             interruptPromptOnCancel: flavor.interruptPromptOnCancel ?? false,
             clientCapabilities: {
@@ -3850,6 +3875,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         let runtimeScope: Scope.Closeable | undefined;
         let runtime!: AcpSessionRuntime.AcpSessionRuntime["Service"];
         let runtimeMcpBridge: AcpMcpOverAcpBridge | undefined;
+        let runtimeCarriedStaticT3Mcp = false;
         yield* Effect.addFinalizer(() =>
           runtimeScope === undefined
             ? Effect.void
@@ -9611,6 +9637,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           runtimeScope = yield* Scope.make();
           const mcpContext = yield* readMcpContext(threadId);
           runtimeMcpBridge = yield* makeRuntimeMcpBridge(mcpContext, runtimeScope);
+          runtimeCarriedStaticT3Mcp = mcpContext.endpoint !== undefined;
           const runtimeGeneration = yield* Ref.get(runtimeCallbackGeneration);
           openAgentRequests = new Set();
           runtime = yield* flavor
@@ -9688,9 +9715,11 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               stagedSessionUpdates.push(notification);
             });
           let replacementMcpBridge: AcpMcpOverAcpBridge | undefined;
+          let replacementCarriedStaticT3Mcp = false;
           const startup = Effect.gen(function* () {
             const mcpContext = yield* readMcpContext(threadId);
             replacementMcpBridge = yield* makeRuntimeMcpBridge(mcpContext, replacementScope);
+            replacementCarriedStaticT3Mcp = mcpContext.endpoint !== undefined;
             const replacementRuntime = yield* flavor
               .makeRuntime(
                 makeRuntimeInput(
@@ -9759,6 +9788,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   runtime = replacementExit.value.replacementRuntime;
                   runtimeScope = replacementScope;
                   runtimeMcpBridge = replacementMcpBridge;
+                  runtimeCarriedStaticT3Mcp = replacementCarriedStaticT3Mcp;
                   openAgentRequests = replacementAgentRequests;
                   yield* Ref.set(runtimeCallbackGeneration, replacementGeneration);
                   prepareTerminalEnvironment(
@@ -11027,7 +11057,11 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             flavor.rewriteUserText === undefined
               ? turnInput.message.text
               : yield* flavor
-                  .rewriteUserText(turnInput.message.text, turnInput)
+                  .rewriteUserText(
+                    turnInput.message.text,
+                    turnInput,
+                    mcpSession?.tools?.disabledSkills,
+                  )
                   .pipe(
                     Effect.provideService(
                       ChildProcessSpawner.ChildProcessSpawner,
@@ -11055,14 +11089,19 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             deliveredContext,
             isNativeSlashCommand,
           );
+          const sessionSetup = yield* Ref.get(activeSessionSetup);
+          const sessionCarriedStaticT3Mcp =
+            sessionSetup !== null &&
+            runtimeCarriedStaticT3Mcp &&
+            flavor.sessionCarriesT3Instructions?.(sessionSetup.initializeResult) === true;
           const text = t3AcpPromptWithInstructions({
             prompt: messageText,
             state: instructionState,
+            sessionCarriedStaticT3Mcp,
             ...(previousInstructionState === undefined || compactionMarker !== undefined
               ? {}
               : { previousState: previousInstructionState }),
           });
-          const sessionSetup = yield* Ref.get(activeSessionSetup);
           const runtimeInstructions = buildRuntimeInstructions({
             agentFeedback: instructionState.hasT3Mcp ? (turnInput.agentFeedback ?? "off") : "off",
             harness: flavor.runtimeHarness ?? driver,
@@ -11098,9 +11137,16 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           if (sendRuntimeInstructions) {
             prompt.push({ type: "text", text: runtimeInstructions });
           }
+          const shouldRecordInstructionState =
+            !isNativeSlashCommand &&
+            (text !== messageText ||
+              previousInstructionState === undefined ||
+              previousInstructionState.hasDeviceTools !== instructionState.hasDeviceTools ||
+              previousInstructionState.hasT3Mcp !== instructionState.hasT3Mcp ||
+              previousInstructionState.interactionMode !== instructionState.interactionMode);
           return {
             prompt,
-            instructionState: text === messageText ? undefined : instructionState,
+            instructionState: shouldRecordInstructionState ? instructionState : undefined,
             runtimeInstructions: sendRuntimeInstructions ? runtimeInstructions : undefined,
             appContextEntries,
             compactionMarker,
@@ -11948,9 +11994,24 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           turnInput: ProviderAdapter.ProviderAdapterV2SteerInput,
           trackSteer = true,
         ) {
-          const isNativeSlashCommand = turnInput.message.text.trimStart().startsWith("/");
+          const mcpSession = yield* mcpSessions.read(turnInput.threadId);
+          const steerUserText =
+            flavor.rewriteSteerText === undefined
+              ? turnInput.message.text
+              : yield* flavor
+                  .rewriteSteerText(turnInput.message.text, turnInput, {
+                    cwd: input.runtimePolicy.cwd ?? process.cwd(),
+                    disabledSkills: mcpSession?.tools?.disabledSkills,
+                  })
+                  .pipe(
+                    Effect.provideService(
+                      ChildProcessSpawner.ChildProcessSpawner,
+                      childProcessSpawner,
+                    ),
+                  );
+          const isNativeSlashCommand = steerUserText.trimStart().startsWith("/");
           const text = yield* providerMessageTextWithAttachmentPaths({
-            text: turnInput.message.text,
+            text: steerUserText,
             attachments: turnInput.message.attachments,
             resolveAttachmentPath: host.resolveAttachmentPath,
             resolveExtractedTextPath: host.resolveExtractedTextPath,

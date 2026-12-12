@@ -17,8 +17,11 @@ import * as Semaphore from "effect/Semaphore";
 import * as Scope from "effect/Scope";
 import * as EffectAcpErrors from "effect-acp/errors";
 
+import * as NodeOS from "node:os";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import { PULL_REQUEST_LINKING_INSTRUCTIONS } from "@t3tools/provider-core/server/runtimeInstructions";
+import { discoverAntigravitySkills } from "../../provider/Drivers/AntigravitySkills.ts";
+import { planAntigravitySkillDispatch } from "../../provider/Drivers/AntigravitySkillDispatch.ts";
 import type { AntigravityAuth } from "../../provider/AntigravityAuth.ts";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
 import {
@@ -161,11 +164,52 @@ export function makeAntigravityAcpAdapterFlavor(
   options: AntigravityAdapterV2Options & AntigravityFlavorServices,
 ): AcpAdapterV2Flavor {
   const { profileDirectory } = options;
+  const approvedSkillFiles = new Set<string>();
   const antigravityClientFileRoots = (cwd: string | null, extraRoots: ReadonlyArray<string>) => [
     ...(cwd === null ? [] : [cwd]),
     ...extraRoots,
     options.host.paths.attachmentsDir,
+    ...approvedSkillFiles,
   ];
+  const rewriteAntigravitySkillText = Effect.fn("AntigravityAdapterV2.rewriteAntigravitySkillText")(
+    function* (params: {
+      readonly text: string;
+      readonly cwd: string;
+      readonly mentionsFrom?: number;
+      readonly disabledSkills?: ReadonlyArray<string>;
+    }) {
+      if (!params.text.includes("$") || params.text.trimStart().startsWith("/")) {
+        return params.text;
+      }
+      const userHome = NodeOS.homedir();
+      const effectiveProfileDir = profileDirectory ?? options.path.join(userHome, ".gemini");
+      const discovered = yield* discoverAntigravitySkills({
+        cwd: params.cwd,
+        userHome,
+        profileDirectory: effectiveProfileDir,
+      }).pipe(
+        Effect.provideService(FileSystem.FileSystem, options.fileSystem),
+        Effect.provideService(Path.Path, options.path),
+        Effect.orElseSucceed(() => []),
+      );
+      if (discovered.length === 0) return params.text;
+      const skillsByName = new Map(discovered.map((skill) => [skill.name, skill] as const));
+      const dispatched = planAntigravitySkillDispatch(params.text, skillsByName, {
+        ...(params.mentionsFrom === undefined ? {} : { mentionsFrom: params.mentionsFrom }),
+        ...(params.disabledSkills === undefined
+          ? {}
+          : { disabledSkills: new Set(params.disabledSkills) }),
+      });
+      if (dispatched === undefined) return params.text;
+      for (const skillPath of dispatched.invokedPaths) {
+        approvedSkillFiles.add(skillPath);
+        if (options.path.basename(skillPath).toLowerCase() === "skill.md") {
+          approvedSkillFiles.add(options.path.dirname(skillPath));
+        }
+      }
+      return dispatched.text;
+    },
+  );
   const makeRuntime = Effect.fn("AntigravityAdapterV2.makeRuntime")(
     function* (input: AcpAdapterV2RuntimeInput) {
       const scope = yield* Scope.fork(yield* Effect.scope);
@@ -178,7 +222,12 @@ export function makeAntigravityAcpAdapterFlavor(
           options.makeRuntime({
             ...input,
             clientFileReads: true,
-            sessionSystemPromptAppend: PULL_REQUEST_LINKING_INSTRUCTIONS,
+            sessionSystemPromptAppend: [
+              PULL_REQUEST_LINKING_INSTRUCTIONS,
+              input.t3StaticInstructions,
+            ]
+              .filter((part): part is string => Boolean(part && part.trim().length > 0))
+              .join("\n\n"),
           }),
         )
         .pipe(Effect.provideService(Scope.Scope, scope));
@@ -283,6 +332,22 @@ export function makeAntigravityAcpAdapterFlavor(
     // Antigravity freezes its toolbox per turn, so optional T3 tools run through `tool_call`.
     deferMcpTools: "proxy",
     sessionCarriesPullRequestLinking: antigravityAppendsSystemPrompt,
+    sessionCarriesT3Instructions: antigravityAppendsSystemPrompt,
+    rewriteUserText: (text, turnInput, disabledSkills) =>
+      rewriteAntigravitySkillText({
+        text,
+        cwd: turnInput.runtimePolicy.cwd ?? process.cwd(),
+        ...(turnInput.inlineContextLength === undefined
+          ? {}
+          : { mentionsFrom: turnInput.inlineContextLength }),
+        ...(disabledSkills === undefined ? {} : { disabledSkills }),
+      }),
+    rewriteSteerText: (text, _steerInput, context) =>
+      rewriteAntigravitySkillText({
+        text,
+        cwd: context.cwd,
+        ...(context.disabledSkills === undefined ? {} : { disabledSkills: context.disabledSkills }),
+      }),
     makeRuntime,
     buildAttachmentPrompt: ({ text, attachments, resolveAttachmentPath, promptCapabilities }) =>
       buildAntigravityPrompt({
