@@ -1158,6 +1158,7 @@ export const AntigravityDriver: ProviderDriver<
           (snapshot) => snapshot.slashCommands?.some((command) => command.name === "goal") === true,
         ),
       ),
+      userHome,
       profileDirectory,
       onSessionStarted: (started, cwd, session) =>
         provider

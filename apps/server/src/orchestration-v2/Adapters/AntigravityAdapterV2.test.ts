@@ -631,8 +631,21 @@ describe("AntigravityAdapterV2 workspace changes", () => {
       yield* fileSystem.writeFileString(documentPath, "%PDF-1.7");
       let readTextFile: Parameters<RuntimeService["handleReadTextFile"]>[0] | undefined;
       const instanceId = ProviderInstanceId.make("antigravity-workspace-change-test");
+      const userHome = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-ag-home-" });
+      const profileDirectory = path.join(userHome, ".gemini");
+      const skillDir = path.join(profileDirectory, "config", "skills", "probe");
+      const skillFile = path.join(skillDir, "SKILL.md");
+      yield* fileSystem.makeDirectory(skillDir, { recursive: true });
+      const skillText = "---\nname: probe\ndescription: Test read scope\n---\nOnly this turn.";
+      const linkedTarget = path.join(userHome, "linked.md");
+      yield* fileSystem.writeFileString(linkedTarget, skillText);
+      yield* fileSystem.symlink(linkedTarget, skillFile);
+      const sibling = path.join(userHome, "unrelated.txt");
+      yield* fileSystem.writeFileString(sibling, "outside");
       const adapter = yield* makeAntigravityAdapterV2({
         instanceId,
+        userHome,
+        profileDirectory,
         selfInvocation: yield* resolveSelfInvocation(),
         makeRuntime: (input) =>
           makeAntigravityAcpRuntime({
@@ -734,7 +747,7 @@ describe("AntigravityAdapterV2 workspace changes", () => {
             createdBy: "user",
             creationSource: "web",
             messageId: MessageId.make("message-antigravity-workspace-change"),
-            text: "read b.txt",
+            text: "read b.txt with $probe",
             attachments: [document],
           },
           modelSelection,
@@ -768,6 +781,19 @@ describe("AntigravityAdapterV2 workspace changes", () => {
         context,
       );
       assert.equal(fromB.content, "from b");
+      assert.include(JSON.stringify(sent.prompt), JSON.stringify(skillFile).slice(1, -1));
+      const skill = yield* readTextFile({ sessionId: "mock-session-1", path: skillFile }, context);
+      assert.equal(skill.content, skillText);
+      const unrelated = yield* readTextFile(
+        { sessionId: "mock-session-1", path: sibling },
+        context,
+      ).pipe(Effect.exit);
+      assert.isTrue(Exit.isFailure(unrelated), "a linked file never grants its target directory");
+      const other = yield* readTextFile(
+        { sessionId: "other-session", path: skillFile },
+        context,
+      ).pipe(Effect.exit);
+      assert.isTrue(Exit.isFailure(other), "a different session cannot inherit the skill grant");
       const fromA = yield* readTextFile(
         { sessionId: "mock-session-1", path: path.join(workspaceA, "a.txt") },
         context,

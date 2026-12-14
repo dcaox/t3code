@@ -485,16 +485,11 @@ export interface AcpAdapterV2Flavor {
    */
   readonly rewriteUserText?: (
     text: string,
-    turnInput: ProviderAdapter.ProviderAdapterV2TurnInput,
-    disabledSkills?: ReadonlyArray<string>,
-  ) => Effect.Effect<string, never, ChildProcessSpawner.ChildProcessSpawner>;
-  /** Optional counterpart of `rewriteUserText` for mid-turn steer messages. */
-  readonly rewriteSteerText?: (
-    text: string,
-    steerInput: ProviderAdapter.ProviderAdapterV2SteerInput,
     context: {
       readonly cwd: string;
-      readonly disabledSkills?: ReadonlyArray<string>;
+      readonly mentionsFrom?: number;
+      readonly disabledSkills: ReadonlyArray<string>;
+      readonly skillReadRoots: Set<string>;
     },
   ) => Effect.Effect<string, never, ChildProcessSpawner.ChildProcessSpawner>;
   readonly driver: ProviderDriverKind;
@@ -1207,7 +1202,6 @@ interface AcpMcpContext {
   readonly processEnvironment?: NodeJS.ProcessEnv;
   readonly endpoint?: string;
   readonly authorization?: string;
-  readonly hasDeviceTools?: boolean;
   /** Only proxy mode reaches the stdio and MCP-over-ACP bridges; Copilot lists every tool there. */
   readonly bridgeToolExposure?: McpProviderSession.McpToolExposureMode;
 }
@@ -1361,7 +1355,6 @@ export function acpMcpContext(
         : [],
     endpoint: session.endpoint,
     authorization: session.authorizationHeader,
-    hasDeviceTools: session.capabilities?.has("device") === true,
     ...(bridgeToolExposure === undefined ? {} : { bridgeToolExposure }),
     processEnvironment: {
       // The thread id every process the agent starts inherits, so a tool run
@@ -2058,6 +2051,7 @@ interface PendingPromptSteer {
 }
 
 interface ActiveAcpTurn {
+  readonly skillReadRoots: Set<string>;
   readonly input: ProviderAdapter.ProviderAdapterV2TurnInput;
   readonly providerTurnId: OrchestrationV2ProviderTurn["id"];
   readonly nativeThreadId: string;
@@ -8992,6 +8986,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         // Post-settle background work retains the latest turn policy.
         const clientPolicyContext = Effect.map(Ref.get(activeTurn), (context) => ({
           policy: context?.input.runtimePolicy ?? latestRuntimePolicy,
+          context,
           turnKey: context === null ? null : String(context.providerTurnId),
         }));
 
@@ -9146,11 +9141,13 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           if (clientFileSystem !== undefined) {
             yield* targetRuntime.handleReadTextFile((request) =>
               clientPolicyContext.pipe(
-                Effect.flatMap(({ policy }) =>
+                Effect.flatMap(({ policy, context }) =>
                   clientFileSystem.readTextFile(
                     request,
                     policy.cwd,
-                    policy.workspace?.extraRoots ?? [],
+                    context?.nativeThreadId === request.sessionId
+                      ? [...(policy.workspace?.extraRoots ?? []), ...context.skillReadRoots]
+                      : (policy.workspace?.extraRoots ?? []),
                   ),
                 ),
               ),
@@ -11053,15 +11050,19 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             hasDeviceTools: mcpSession?.capabilities?.has("device") === true,
             ...(toolExposure === undefined ? {} : { toolExposure }),
           } satisfies T3AcpInstructionState;
+          const skillReadRoots = new Set<string>();
           const userText =
             flavor.rewriteUserText === undefined
               ? turnInput.message.text
               : yield* flavor
-                  .rewriteUserText(
-                    turnInput.message.text,
-                    turnInput,
-                    mcpSession?.tools?.disabledSkills,
-                  )
+                  .rewriteUserText(turnInput.message.text, {
+                    cwd: turnInput.runtimePolicy.cwd ?? process.cwd(),
+                    ...(turnInput.inlineContextLength === undefined
+                      ? {}
+                      : { mentionsFrom: turnInput.inlineContextLength }),
+                    disabledSkills: mcpSession?.tools?.disabledSkills ?? [],
+                    skillReadRoots,
+                  })
                   .pipe(
                     Effect.provideService(
                       ChildProcessSpawner.ChildProcessSpawner,
@@ -11146,6 +11147,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               previousInstructionState.interactionMode !== instructionState.interactionMode);
           return {
             prompt,
+            skillReadRoots,
             instructionState: shouldRecordInstructionState ? instructionState : undefined,
             runtimeInstructions: sendRuntimeInstructions ? runtimeInstructions : undefined,
             appContextEntries,
@@ -11672,6 +11674,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             }
             const context: ActiveAcpTurn = {
               input: turnInput,
+              skillReadRoots: promptParts?.skillReadRoots ?? new Set(),
               providerTurnId,
               nativeThreadId: requestedSessionId,
               nativeTurnId,
@@ -11994,14 +11997,16 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           turnInput: ProviderAdapter.ProviderAdapterV2SteerInput,
           trackSteer = true,
         ) {
-          const mcpSession = yield* mcpSessions.read(turnInput.threadId);
+          const skillReadRoots = new Set<string>();
           const steerUserText =
-            flavor.rewriteSteerText === undefined
+            flavor.rewriteUserText === undefined
               ? turnInput.message.text
               : yield* flavor
-                  .rewriteSteerText(turnInput.message.text, turnInput, {
-                    cwd: input.runtimePolicy.cwd ?? process.cwd(),
-                    disabledSkills: mcpSession?.tools?.disabledSkills,
+                  .rewriteUserText(turnInput.message.text, {
+                    cwd: latestRuntimePolicy.cwd ?? process.cwd(),
+                    disabledSkills:
+                      (yield* mcpSessions.read(turnInput.threadId))?.tools?.disabledSkills ?? [],
+                    skillReadRoots,
                   })
                   .pipe(
                     Effect.provideService(
@@ -12077,6 +12082,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   if (appContextOffered !== undefined) {
                     context.appContextOffered = appContextOffered;
                   }
+                  for (const root of skillReadRoots) context.skillReadRoots.add(root);
                   const steerPrompt: Array<EffectAcpSchema.ContentBlock> = [
                     ...appContextEntries.map((entry) => ({
                       type: "text" as const,

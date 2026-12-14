@@ -88,9 +88,23 @@ describe("planAntigravitySkillDispatch", () => {
 
     assert.isUndefined(
       planAntigravitySkillDispatch("Run $webterminal", skills, {
-        disabledSkills: new Set(["webterminal"]),
+        disabledSkills: ["webterminal"],
       }),
     );
+
+    assert.isUndefined(
+      planAntigravitySkillDispatch("Run $webterminal", skills, {
+        disabledSkills: ["WebTerminal"],
+      }),
+    );
+    assert.isUndefined(planAntigravitySkillDispatch("  ~~~sh\n$webterminal\n  ~~~", skills));
+    const truncated = "Earlier example:\n```\n";
+    assert.isDefined(
+      planAntigravitySkillDispatch(truncated + "请用$webterminal", skills, {
+        mentionsFrom: truncated.length,
+      }),
+    );
+    assert.isDefined(planAntigravitySkillDispatch("用$webterminal: 检查", skills));
 
     // Supports CJK punctuation & parentheses naturally
     const cjk = planAntigravitySkillDispatch(

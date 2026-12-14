@@ -1,4 +1,5 @@
 import type { ServerProviderSkill } from "@t3tools/contracts";
+import { isSkillDisabled } from "@t3tools/shared/agentTools";
 
 // Match `$skill` preceded by start/whitespace/CJK/opening punctuation and followed by
 // whitespace, end-of-string, or sentence punctuation (never `/` or identifier chars like `$HOME/cache`).
@@ -22,6 +23,10 @@ function maskCodeRegions(input: string): string {
   while (i < chars.length) {
     // Fenced code block (``` or ~~~) at start of line
     const atLineStart = i === 0 || chars[i - 1] === "\n";
+    if (atLineStart) {
+      const indent = i;
+      while (i - indent < 3 && chars[i] === " ") i += 1;
+    }
     if (atLineStart && (chars[i] === "`" || chars[i] === "~")) {
       const fenceChar = chars[i];
       let fenceLen = 0;
@@ -32,14 +37,20 @@ function maskCodeRegions(input: string): string {
         const start = i;
         i += fenceLen;
         while (i < chars.length) {
-          if (chars[i - 1] === "\n" && chars[i] === fenceChar) {
+          if (chars[i - 1] === "\n") {
+            const indent = i;
+            while (i - indent < 3 && chars[i] === " ") i += 1;
             let closeLen = 0;
             while (i + closeLen < chars.length && chars[i + closeLen] === fenceChar) {
               closeLen += 1;
             }
             if (closeLen >= fenceLen) {
-              i += closeLen;
-              break;
+              let end = i + closeLen;
+              while (end < chars.length && /[ \t\r]/.test(chars[end]!)) end += 1;
+              if (end === chars.length || chars[end] === "\n") {
+                i = end;
+                break;
+              }
             }
           }
           i += 1;
@@ -100,25 +111,23 @@ export function planAntigravitySkillDispatch(
   options?: {
     /** Leading characters belonging to inline handoff context, not the user's words. */
     readonly mentionsFrom?: number;
-    readonly disabledSkills?: ReadonlySet<string>;
+    readonly disabledSkills?: ReadonlyArray<string>;
   },
 ): AntigravitySkillDispatch | undefined {
-  if (prompt.trimStart().startsWith("/")) {
+  const authored = prompt.slice(options?.mentionsFrom ?? 0);
+  if (authored.trimStart().startsWith("/")) {
     return undefined;
   }
-  const mentionsFrom = options?.mentionsFrom ?? 0;
   const disabledSkills = options?.disabledSkills;
-  const masked = maskCodeRegions(prompt);
+  const masked = maskCodeRegions(authored);
 
   const seenNames = new Set<string>();
   const seenPaths = new Set<string>();
   const resolved: Array<{ readonly name: string; readonly path: string }> = [];
 
   for (const match of masked.matchAll(ANTIGRAVITY_SKILL_MENTION_PATTERN)) {
-    const name = match[2] ?? "";
-    const start = (match.index ?? 0) + (match[1]?.length ?? 0);
-    if (start < mentionsFrom || name.length === 0) continue;
-    if (disabledSkills?.has(name)) continue;
+    const name = (match[2] ?? "").replace(/:$/, "");
+    if (isSkillDisabled(disabledSkills ?? [], name)) continue;
     const skill = skills.get(name);
     if (!skill || skill.enabled === false) continue;
     if (seenNames.has(skill.name) || seenPaths.has(skill.path)) continue;

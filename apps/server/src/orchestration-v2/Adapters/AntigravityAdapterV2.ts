@@ -17,7 +17,6 @@ import * as Semaphore from "effect/Semaphore";
 import * as Scope from "effect/Scope";
 import * as EffectAcpErrors from "effect-acp/errors";
 
-import * as NodeOS from "node:os";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import { PULL_REQUEST_LINKING_INSTRUCTIONS } from "@t3tools/provider-core/server/runtimeInstructions";
 import { discoverAntigravitySkills } from "../../provider/Drivers/AntigravitySkills.ts";
@@ -121,6 +120,7 @@ export interface AntigravityAdapterV2Options {
   readonly continuationRequests?: Parameters<typeof makeAcpAdapterV2>[0]["continuationRequests"];
   /** The agent's GEMINI_HOME. Its session logs show turns that ended on an upstream error. */
   readonly profileDirectory?: string;
+  readonly userHome?: string;
 }
 
 /**
@@ -164,52 +164,11 @@ export function makeAntigravityAcpAdapterFlavor(
   options: AntigravityAdapterV2Options & AntigravityFlavorServices,
 ): AcpAdapterV2Flavor {
   const { profileDirectory } = options;
-  const approvedSkillFiles = new Set<string>();
   const antigravityClientFileRoots = (cwd: string | null, extraRoots: ReadonlyArray<string>) => [
     ...(cwd === null ? [] : [cwd]),
     ...extraRoots,
     options.host.paths.attachmentsDir,
-    ...approvedSkillFiles,
   ];
-  const rewriteAntigravitySkillText = Effect.fn("AntigravityAdapterV2.rewriteAntigravitySkillText")(
-    function* (params: {
-      readonly text: string;
-      readonly cwd: string;
-      readonly mentionsFrom?: number;
-      readonly disabledSkills?: ReadonlyArray<string>;
-    }) {
-      if (!params.text.includes("$") || params.text.trimStart().startsWith("/")) {
-        return params.text;
-      }
-      const userHome = NodeOS.homedir();
-      const effectiveProfileDir = profileDirectory ?? options.path.join(userHome, ".gemini");
-      const discovered = yield* discoverAntigravitySkills({
-        cwd: params.cwd,
-        userHome,
-        profileDirectory: effectiveProfileDir,
-      }).pipe(
-        Effect.provideService(FileSystem.FileSystem, options.fileSystem),
-        Effect.provideService(Path.Path, options.path),
-        Effect.orElseSucceed(() => []),
-      );
-      if (discovered.length === 0) return params.text;
-      const skillsByName = new Map(discovered.map((skill) => [skill.name, skill] as const));
-      const dispatched = planAntigravitySkillDispatch(params.text, skillsByName, {
-        ...(params.mentionsFrom === undefined ? {} : { mentionsFrom: params.mentionsFrom }),
-        ...(params.disabledSkills === undefined
-          ? {}
-          : { disabledSkills: new Set(params.disabledSkills) }),
-      });
-      if (dispatched === undefined) return params.text;
-      for (const skillPath of dispatched.invokedPaths) {
-        approvedSkillFiles.add(skillPath);
-        if (options.path.basename(skillPath).toLowerCase() === "skill.md") {
-          approvedSkillFiles.add(options.path.dirname(skillPath));
-        }
-      }
-      return dispatched.text;
-    },
-  );
   const makeRuntime = Effect.fn("AntigravityAdapterV2.makeRuntime")(
     function* (input: AcpAdapterV2RuntimeInput) {
       const scope = yield* Scope.fork(yield* Effect.scope);
@@ -333,21 +292,46 @@ export function makeAntigravityAcpAdapterFlavor(
     deferMcpTools: "proxy",
     sessionCarriesPullRequestLinking: antigravityAppendsSystemPrompt,
     sessionCarriesT3Instructions: antigravityAppendsSystemPrompt,
-    rewriteUserText: (text, turnInput, disabledSkills) =>
-      rewriteAntigravitySkillText({
-        text,
-        cwd: turnInput.runtimePolicy.cwd ?? process.cwd(),
-        ...(turnInput.inlineContextLength === undefined
-          ? {}
-          : { mentionsFrom: turnInput.inlineContextLength }),
-        ...(disabledSkills === undefined ? {} : { disabledSkills }),
-      }),
-    rewriteSteerText: (text, _steerInput, context) =>
-      rewriteAntigravitySkillText({
-        text,
+    rewriteUserText: Effect.fn("AntigravityAdapterV2.rewriteUserText")(function* (text, context) {
+      const { userHome } = options;
+      if (
+        !userHome ||
+        !profileDirectory ||
+        !text.includes("$") ||
+        text.trimStart().startsWith("/")
+      ) {
+        return text;
+      }
+      const skills = yield* discoverAntigravitySkills({
         cwd: context.cwd,
-        ...(context.disabledSkills === undefined ? {} : { disabledSkills: context.disabledSkills }),
-      }),
+        userHome,
+        profileDirectory,
+      }).pipe(
+        Effect.provideService(FileSystem.FileSystem, options.fileSystem),
+        Effect.provideService(Path.Path, options.path),
+        Effect.tapError((error) => Effect.logWarning(error.message)),
+        Effect.orElseSucceed(() => []),
+      );
+      const dispatched = planAntigravitySkillDispatch(
+        text,
+        new Map(skills.map((skill) => [skill.name, skill])),
+        context,
+      );
+      if (!dispatched) return text;
+      // Project manifests and symlinks must never widen workspace permissions.
+      for (const skill of skills) {
+        if (skill.scope === "user" && dispatched.invokedPaths.includes(skill.path)) {
+          // A linked SKILL.md grants the exact file, never its target's parent.
+          for (const entry of [options.path.dirname(skill.path), skill.path]) {
+            const root = yield* options.fileSystem
+              .realPath(entry)
+              .pipe(Effect.orElseSucceed(() => undefined));
+            if (root) context.skillReadRoots.add(root);
+          }
+        }
+      }
+      return dispatched.text;
+    }),
     makeRuntime,
     buildAttachmentPrompt: ({ text, attachments, resolveAttachmentPath, promptCapabilities }) =>
       buildAntigravityPrompt({
