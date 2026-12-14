@@ -49,7 +49,7 @@ import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
-import { makeAcpAdapterV2 } from "@t3tools/provider-acp/server/adapter";
+import { type AcpAdapterV2Flavor, makeAcpAdapterV2 } from "@t3tools/provider-acp/server/adapter";
 import { makeAntigravityAcpRuntime } from "../../provider/acp/AntigravityAcpSupport.ts";
 import { normalizeAntigravitySessionUpdate } from "../../provider/acp/AntigravityProtocol.ts";
 import { ANTIGRAVITY_SIGN_IN_REQUIRED_MESSAGE } from "../../provider/antigravityAuthSupport.ts";
@@ -1960,6 +1960,7 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
     readonly humanTurnCueEnabled?: boolean;
     readonly idleTimeoutMs?: number;
     readonly userHome?: string;
+    readonly watchPromptOutcome?: AcpAdapterV2Flavor["watchPromptOutcome"];
     readonly steerDispatchGate?: {
       readonly reached: Deferred.Deferred<void>;
       readonly release: Deferred.Deferred<void>;
@@ -2128,6 +2129,9 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
           instanceId,
           flavor: {
             ...baseFlavor,
+            ...(options?.watchPromptOutcome === undefined
+              ? {}
+              : { watchPromptOutcome: options.watchPromptOutcome }),
             ...(options?.hasPendingReply === undefined
               ? {}
               : { hasPendingReply: () => options.hasPendingReply!() }),
@@ -2227,6 +2231,7 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
     ordinal: number,
     continuation: boolean,
     message: Partial<ProviderAdapter.ProviderAdapterV2TurnMessage> = {},
+    inlineContextLength?: number,
   ) =>
     session.startTurn({
       appThread: {
@@ -2268,6 +2273,7 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
         attachments: [],
         ...message,
       },
+      ...(inlineContextLength === undefined ? {} : { inlineContextLength }),
       modelSelection,
       runtimePolicy,
     });
@@ -4822,9 +4828,14 @@ describe("AntigravityAdapterV2 command exits", () => {
 });
 
 describe("AntigravityAdapterV2 human turn cue", () => {
+  const cueCount = (prompt: ReadonlyArray<EffectAcpSchema.ContentBlock>) =>
+    prompt.filter(
+      (block) => block.type === "text" && block.text.includes(ANTIGRAVITY_HUMAN_TURN_CUE),
+    ).length;
   const captureFirstPrompt = (input: {
     readonly humanTurnCueEnabled: boolean;
     readonly overrides?: Partial<ProviderAdapter.ProviderAdapterV2TurnMessage>;
+    readonly inlineContextLength?: number;
     readonly userHome?: string;
     readonly profileDirectory?: string;
   }) =>
@@ -4838,7 +4849,7 @@ describe("AntigravityAdapterV2 human turn cue", () => {
           ? {}
           : { profileDirectory: input.profileDirectory }),
       });
-      yield* opened.startTurn(1, false, input.overrides ?? {});
+      yield* opened.startTurn(1, false, input.overrides ?? {}, input.inlineContextLength);
       yield* opened.until(
         (event) =>
           event.type === "turn_item.updated" &&
@@ -4854,14 +4865,10 @@ describe("AntigravityAdapterV2 human turn cue", () => {
       Effect.gen(function* () {
         const off = yield* captureFirstPrompt({ humanTurnCueEnabled: false });
         const on = yield* captureFirstPrompt({ humanTurnCueEnabled: true });
-        assert.notInclude(JSON.stringify(off), ANTIGRAVITY_HUMAN_TURN_CUE);
+        assert.equal(cueCount(off), 0);
         assert.deepEqual(on.slice(0, -1), off);
         assert.deepEqual(on.at(-1), { type: "text", text: ANTIGRAVITY_HUMAN_TURN_CUE });
-        assert.equal(
-          on.filter((block) => block.type === "text" && block.text === ANTIGRAVITY_HUMAN_TURN_CUE)
-            .length,
-          1,
-        );
+        assert.equal(cueCount(on), 1);
       }).pipe(Effect.provide(layerSession)),
   );
 
@@ -4872,7 +4879,10 @@ describe("AntigravityAdapterV2 human turn cue", () => {
         overrides: { creationSource: "mobile", text: "mobile question" },
       });
       assert.deepEqual(prompt.at(-1), { type: "text", text: ANTIGRAVITY_HUMAN_TURN_CUE });
-      assert.include(JSON.stringify(prompt), "mobile question");
+      assert.equal(cueCount(prompt), 1);
+      assert.isTrue(
+        prompt.some((block) => block.type === "text" && block.text.includes("mobile question")),
+      );
     }).pipe(Effect.provide(layerSession)),
   );
 
@@ -4896,7 +4906,155 @@ describe("AntigravityAdapterV2 human turn cue", () => {
         humanTurnCueEnabled: true,
         overrides,
       });
-      assert.notInclude(JSON.stringify(prompt), ANTIGRAVITY_HUMAN_TURN_CUE);
+      assert.equal(cueCount(prompt), 0);
+      assert.isFalse(
+        prompt.some(
+          (block) => block.type === "text" && block.text.includes(ANTIGRAVITY_HUMAN_TURN_CUE),
+        ),
+      );
+    }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect("skips the cue for a pure inline handoff history turn", () =>
+    Effect.gen(function* () {
+      const history = "Earlier handoff context with no new question.";
+      const prompt = yield* captureFirstPrompt({
+        humanTurnCueEnabled: true,
+        overrides: { text: history },
+        inlineContextLength: history.length,
+      });
+      assert.equal(cueCount(prompt), 0);
+      assert.isTrue(prompt.some((block) => block.type === "text" && block.text.includes(history)));
+    }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect("appends the cue when inline handoff history is followed by a real question", () =>
+    Effect.gen(function* () {
+      const prefix = "Earlier handoff context.\n\n";
+      const question = "Now check the current branch.";
+      const prompt = yield* captureFirstPrompt({
+        humanTurnCueEnabled: true,
+        overrides: { text: `${prefix}${question}` },
+        inlineContextLength: prefix.length,
+      });
+      assert.equal(cueCount(prompt), 1);
+      assert.deepEqual(prompt.at(-1), { type: "text", text: ANTIGRAVITY_HUMAN_TURN_CUE });
+      assert.isTrue(prompt.some((block) => block.type === "text" && block.text.includes(question)));
+    }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect("appends the cue for an attachment-only human turn with no text", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const host = yield* ProviderHost.ProviderHost;
+      const document = ChatFileAttachment.make({
+        type: "file",
+        id: "cue-attachment-pdf",
+        name: "diagram.pdf",
+        mimeType: "application/pdf",
+        sizeBytes: 9,
+      });
+      const documentPath = host.resolveAttachmentPath(document)!;
+      yield* fileSystem.writeFileString(documentPath, "%PDF-1.7");
+      const prompt = yield* captureFirstPrompt({
+        humanTurnCueEnabled: true,
+        overrides: { text: "", attachments: [document] },
+      });
+      assert.equal(cueCount(prompt), 1);
+      assert.deepEqual(prompt.at(-1), { type: "text", text: ANTIGRAVITY_HUMAN_TURN_CUE });
+      assert.isTrue(
+        prompt.some((block) => block.type === "text" && block.text.includes("diagram.pdf")),
+      );
+    }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect("skips the cue on the automatic 404 continue recovery prompt", () =>
+    Effect.gen(function* () {
+      const notFound = {
+        class: "provider_error",
+        message: "Requested entity was not found.",
+        code: "NOT_FOUND",
+        retryable: true,
+      } as const;
+      let checks = 0;
+      const recoveredPrompt = yield* Deferred.make<ReadonlyArray<EffectAcpSchema.ContentBlock>>();
+      const opened = yield* openSessionWithRunningCommand(
+        {},
+        undefined,
+        { agentVersion: "1.5.11", holdsFirstPrompt: false },
+        {
+          humanTurnCueEnabled: true,
+          initialToolCalls: [],
+          skipInitialReply: true,
+          skipInitialUsage: true,
+          watchPromptOutcome: () =>
+            Effect.sync(() => {
+              checks += 1;
+              const outcome =
+                checks === 1
+                  ? {
+                      failure: notFound,
+                      threadDisposition: "reusable" as const,
+                      resumeWith: "continue",
+                    }
+                  : undefined;
+              return () => Effect.succeed(outcome);
+            }),
+          onSteerPrompt: ({ prompt }) =>
+            Deferred.succeed(recoveredPrompt, prompt).pipe(
+              Effect.as({ stopReason: "end_turn" as const }),
+            ),
+        },
+      );
+      yield* opened.startTurn(1, false);
+      const prompt = yield* Deferred.await(recoveredPrompt);
+      assert.deepEqual(prompt, [{ type: "text", text: "continue" }]);
+      assert.equal(cueCount(prompt), 0);
+    }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect("appends exactly one cue when a human steer sends the same continue text", () =>
+    Effect.gen(function* () {
+      const opened = yield* openSessionWithRunningCommand(
+        {},
+        undefined,
+        { agentVersion: "1.5.11", holdsFirstPrompt: true },
+        {
+          humanTurnCueEnabled: true,
+          skipInitialReply: true,
+          skipInitialUsage: true,
+        },
+      );
+      const { session, providerThread, command, startTurn, until } = opened;
+      yield* startTurn(1, false);
+      const started = yield* until(
+        (event) =>
+          event.type === "turn_item.updated" &&
+          event.turnItem.nativeItemRef?.nativeId === command.toolCallId,
+      );
+      const providerTurnId = started.flatMap((event) =>
+        event.type === "provider_turn.updated" ? [event.providerTurn.id] : [],
+      )[0]!;
+      yield* session.steerTurn({
+        threadId: ThreadId.make("thread-antigravity-wake"),
+        runId: RunId.make("run-antigravity-wake-1"),
+        providerThread,
+        providerTurnId,
+        message: {
+          messageId: MessageId.make("message-antigravity-cue-human-continue"),
+          text: "continue",
+          attachments: [],
+          createdBy: "user",
+          creationSource: "web",
+        },
+      });
+      assert.lengthOf(opened.prompts, 2);
+      assert.deepEqual(opened.prompts[1]!.prompt, [
+        { type: "text", text: "continue" },
+        { type: "text", text: ANTIGRAVITY_HUMAN_TURN_CUE },
+      ]);
+      assert.equal(cueCount(opened.prompts[1]!.prompt), 1);
+      yield* opened.releaseSteer;
     }).pipe(Effect.provide(layerSession)),
   );
 

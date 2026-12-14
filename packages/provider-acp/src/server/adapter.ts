@@ -11148,9 +11148,17 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           if (sendRuntimeInstructions) {
             prompt.push({ type: "text", text: runtimeInstructions });
           }
-          const humanTurnCue = flavor.humanTurnCue?.(turnInput.message, {
-            isNativeSlashCommand,
-          });
+          // A turn carrying only inline handoff history (no authored text or attachments)
+          // is not a new human message.
+          const hasOnlyInlineContextHistory =
+            turnInput.inlineContextLength !== undefined &&
+            turnInput.message.text.slice(turnInput.inlineContextLength).trim().length === 0 &&
+            turnInput.message.attachments.length === 0;
+          const humanTurnCue = hasOnlyInlineContextHistory
+            ? undefined
+            : flavor.humanTurnCue?.(turnInput.message, {
+                isNativeSlashCommand,
+              });
           if (humanTurnCue !== undefined && humanTurnCue.length > 0) {
             prompt.push({ type: "text", text: humanTurnCue });
           }
@@ -11362,6 +11370,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                         message: { ...context.input.message, text: resumeWith, attachments: [] },
                       },
                       false,
+                      { skipHumanTurnCue: true },
                     ).pipe(
                       Effect.catchCause(() =>
                         runRuntimeCallbackAtGeneration(
@@ -12012,6 +12021,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         const steerWithPrompt = Effect.fn("AcpAdapterV2.steerWithPrompt")(function* (
           turnInput: ProviderAdapter.ProviderAdapterV2SteerInput,
           trackSteer = true,
+          options: { readonly skipHumanTurnCue?: boolean } = {},
         ) {
           const skillReadRoots = new Set<string>();
           const steerUserText =
@@ -12031,9 +12041,12 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     ),
                   );
           const isNativeSlashCommand = steerUserText.trimStart().startsWith("/");
-          const humanTurnCue = flavor.humanTurnCue?.(turnInput.message, {
-            isNativeSlashCommand,
-          });
+          const humanTurnCue =
+            options.skipHumanTurnCue === true
+              ? undefined
+              : flavor.humanTurnCue?.(turnInput.message, {
+                  isNativeSlashCommand,
+                });
           const text = yield* providerMessageTextWithAttachmentPaths({
             text: steerUserText,
             attachments: turnInput.message.attachments,
