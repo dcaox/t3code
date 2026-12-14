@@ -494,6 +494,14 @@ export interface AcpAdapterV2Flavor {
       readonly skillReadRoots: Set<string>;
     },
   ) => Effect.Effect<string, never, ChildProcessSpawner.ChildProcessSpawner>;
+  /**
+   * Optional cue for a real human turn, appended after `rewriteUserText` and
+   * native slash-command detection as its own trailing text block.
+   */
+  readonly humanTurnCue?: (
+    message: ProviderAdapter.ProviderAdapterV2TurnMessage,
+    context: { readonly isNativeSlashCommand: boolean },
+  ) => string | undefined;
   readonly driver: ProviderDriverKind;
   readonly capabilities: OrchestrationV2ProviderCapabilities;
   readonly supportsNativeGoals?: Effect.Effect<boolean>;
@@ -11140,6 +11148,12 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           if (sendRuntimeInstructions) {
             prompt.push({ type: "text", text: runtimeInstructions });
           }
+          const humanTurnCue = flavor.humanTurnCue?.(turnInput.message, {
+            isNativeSlashCommand,
+          });
+          if (humanTurnCue !== undefined && humanTurnCue.length > 0) {
+            prompt.push({ type: "text", text: humanTurnCue });
+          }
           const shouldRecordInstructionState =
             !isNativeSlashCommand &&
             (text !== messageText ||
@@ -12017,6 +12031,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     ),
                   );
           const isNativeSlashCommand = steerUserText.trimStart().startsWith("/");
+          const humanTurnCue = flavor.humanTurnCue?.(turnInput.message, {
+            isNativeSlashCommand,
+          });
           const text = yield* providerMessageTextWithAttachmentPaths({
             text: steerUserText,
             attachments: turnInput.message.attachments,
@@ -12093,6 +12110,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     { type: "text", text },
                     ...attachmentBlocks,
                   ];
+                  if (humanTurnCue !== undefined && humanTurnCue.length > 0) {
+                    steerPrompt.push({ type: "text", text: humanTurnCue });
+                  }
                   // The steer prompt carries the turn on, also past a prompt that already settled.
                   context.turnOutcomeCheck ??= checkPromptOutcome;
                   const released = context.foregroundIdle;

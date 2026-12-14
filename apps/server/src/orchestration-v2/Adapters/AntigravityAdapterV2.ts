@@ -18,6 +18,7 @@ import * as Scope from "effect/Scope";
 import * as EffectAcpErrors from "effect-acp/errors";
 
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
+import type { ProviderAdapterV2TurnMessage } from "@t3tools/provider-core/server/ProviderAdapter";
 import { PULL_REQUEST_LINKING_INSTRUCTIONS } from "@t3tools/provider-core/server/runtimeInstructions";
 import { discoverAntigravitySkills } from "../../provider/Drivers/AntigravitySkills.ts";
 import { planAntigravitySkillDispatch } from "../../provider/Drivers/AntigravitySkillDispatch.ts";
@@ -123,6 +124,32 @@ export interface AntigravityAdapterV2Options {
   readonly userHome?: string;
   /** Overrides the environment's bounded idle reuse window; invalid values fall back. */
   readonly idleTimeoutMs?: number;
+  /** Overrides the environment switch for the experimental two-line human-turn cue. */
+  readonly humanTurnCueEnabled?: boolean;
+}
+
+/** Experimental two-line cue appended only to real human turns when explicitly enabled. */
+export const ANTIGRAVITY_HUMAN_TURN_CUE = [
+  "本轮动手或下结论前，先判断涉及哪些技能；只要决定依赖某份技能细则（含 `references/`）、代码分支或原始数据，未亲眼核过原文就先深入读到能直接执行的深度，简单事实直接答。",
+  "不凭摘要、印象或用户猜测拍板：面对质疑先查能改变结论的证据，重大方案先经独立方挑战再交。",
+].join("\n");
+
+export function antigravityHumanTurnCueEnabled(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): boolean {
+  return env.T3CODE_ANTIGRAVITY_HUMAN_TURN_CUE?.trim() === "1";
+}
+
+export function antigravityHumanTurnCue(
+  message: ProviderAdapterV2TurnMessage,
+  options: { readonly isNativeSlashCommand?: boolean; readonly enabled?: boolean } = {},
+): string | undefined {
+  if (options.enabled === false || options.isNativeSlashCommand === true) return undefined;
+  if (message.createdBy !== "user") return undefined;
+  if (message.creationSource !== "web" && message.creationSource !== "mobile") return undefined;
+  if (message.scheduledTaskId != null) return undefined;
+  if (message.senderThreadId != null) return undefined;
+  return ANTIGRAVITY_HUMAN_TURN_CUE;
 }
 
 /** Idle reuse window before ProviderSessionManager closes an Antigravity ACP runtime. */
@@ -193,6 +220,8 @@ export function makeAntigravityAcpAdapterFlavor(
     options.idleTimeoutMs === undefined
       ? antigravityIdleTimeoutMs(process.env)
       : normalizeAntigravityIdleTimeoutMs(options.idleTimeoutMs);
+  const humanTurnCueEnabled =
+    options.humanTurnCueEnabled ?? antigravityHumanTurnCueEnabled(process.env);
   const antigravityClientFileRoots = (cwd: string | null, extraRoots: ReadonlyArray<string>) => [
     ...(cwd === null ? [] : [cwd]),
     ...extraRoots,
@@ -362,6 +391,11 @@ export function makeAntigravityAcpAdapterFlavor(
       }
       return dispatched.text;
     }),
+    humanTurnCue: (message, cueContext) =>
+      antigravityHumanTurnCue(message, {
+        isNativeSlashCommand: cueContext.isNativeSlashCommand,
+        enabled: humanTurnCueEnabled,
+      }),
     makeRuntime,
     buildAttachmentPrompt: ({ text, attachments, resolveAttachmentPath, promptCapabilities }) =>
       buildAntigravityPrompt({

@@ -15,6 +15,7 @@ import {
   ProviderSessionId,
   RunAttemptId,
   RunId,
+  ScheduledTaskId,
   ThreadId,
 } from "@t3tools/contracts";
 import { resolveSelfInvocation } from "@t3tools/shared/nodeRuntime";
@@ -66,7 +67,10 @@ import * as ThreadCommandExecutor from "../ThreadCommandExecutor.ts";
 import { makeTurnInput } from "./AcpAdapterV2.testkit.ts";
 import type * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import {
+  ANTIGRAVITY_HUMAN_TURN_CUE,
   DEFAULT_ANTIGRAVITY_IDLE_TIMEOUT_MS,
+  antigravityHumanTurnCue,
+  antigravityHumanTurnCueEnabled,
   antigravityIdleTimeoutMs,
   type AntigravityAdapterV2Options,
   type AntigravityAdapterV2RuntimeInput,
@@ -179,6 +183,76 @@ describe("AntigravityAdapterV2 flavor", () => {
         idleTimeoutMs,
       });
       assert.equal(configured.idleTimeoutMs, idleTimeoutMs);
+    }
+  });
+
+  it("gates and filters the two-line human-turn cue by structured message metadata", () => {
+    assert.equal(
+      ANTIGRAVITY_HUMAN_TURN_CUE,
+      [
+        "本轮动手或下结论前，先判断涉及哪些技能；只要决定依赖某份技能细则（含 `references/`）、代码分支或原始数据，未亲眼核过原文就先深入读到能直接执行的深度，简单事实直接答。",
+        "不凭摘要、印象或用户猜测拍板：面对质疑先查能改变结论的证据，重大方案先经独立方挑战再交。",
+      ].join("\n"),
+    );
+    assert.isFalse(antigravityHumanTurnCueEnabled({}));
+    assert.isFalse(antigravityHumanTurnCueEnabled({ T3CODE_ANTIGRAVITY_HUMAN_TURN_CUE: "0" }));
+    assert.isFalse(antigravityHumanTurnCueEnabled({ T3CODE_ANTIGRAVITY_HUMAN_TURN_CUE: "true" }));
+    assert.isTrue(antigravityHumanTurnCueEnabled({ T3CODE_ANTIGRAVITY_HUMAN_TURN_CUE: "1" }));
+    assert.isTrue(antigravityHumanTurnCueEnabled({ T3CODE_ANTIGRAVITY_HUMAN_TURN_CUE: " 1 " }));
+    const message = {
+      messageId: MessageId.make("message-cue-test"),
+      text: "hello",
+      attachments: [],
+      createdBy: "user" as const,
+      creationSource: "web" as const,
+    };
+    assert.equal(antigravityHumanTurnCue(message), ANTIGRAVITY_HUMAN_TURN_CUE);
+    assert.equal(
+      antigravityHumanTurnCue({ ...message, creationSource: "mobile" }),
+      ANTIGRAVITY_HUMAN_TURN_CUE,
+    );
+    assert.isUndefined(
+      antigravityHumanTurnCue({ ...message, createdBy: "agent" }),
+      "agent messages never get the human cue",
+    );
+    for (const creationSource of ["mcp", "provider", "server"] as const) {
+      assert.isUndefined(antigravityHumanTurnCue({ ...message, creationSource }), creationSource);
+    }
+    assert.isUndefined(
+      antigravityHumanTurnCue({
+        ...message,
+        scheduledTaskId: ScheduledTaskId.make("scheduled-task-cue"),
+      }),
+    );
+    assert.isUndefined(
+      antigravityHumanTurnCue({
+        ...message,
+        senderThreadId: ThreadId.make("thread-cue-sender"),
+      }),
+    );
+    assert.isUndefined(antigravityHumanTurnCue(message, { isNativeSlashCommand: true }));
+    assert.isUndefined(antigravityHumanTurnCue(message, { enabled: false }));
+    for (const humanTurnCueEnabled of [false, true]) {
+      const configured = makeAntigravityAcpAdapterFlavor({
+        instanceId: ProviderInstanceId.make("antigravity-cue-flavor-test"),
+        random: undefined as never,
+        fileSystem: undefined as never,
+        path: undefined as never,
+        host: undefined as never,
+        selfInvocation: undefined as never,
+        makeRuntime: () => Effect.die("not spawned in this test"),
+        withProcess: (_stop, task) => task,
+        defaultModel: Effect.undefined,
+        humanTurnCueEnabled,
+      });
+      assert.equal(
+        configured.humanTurnCue?.(message, { isNativeSlashCommand: false }),
+        humanTurnCueEnabled ? ANTIGRAVITY_HUMAN_TURN_CUE : undefined,
+      );
+      assert.isUndefined(
+        configured.humanTurnCue?.(message, { isNativeSlashCommand: true }),
+        "flavor callback skips native slash commands",
+      );
     }
   });
 
@@ -1883,6 +1957,9 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
         update: EffectAcpSchema.SessionUpdate,
       ) => Effect.Effect<void, EffectAcpErrors.AcpError>;
     }) => Effect.Effect<EffectAcpSchema.PromptResponse | undefined, EffectAcpErrors.AcpError>;
+    readonly humanTurnCueEnabled?: boolean;
+    readonly idleTimeoutMs?: number;
+    readonly userHome?: string;
     readonly steerDispatchGate?: {
       readonly reached: Deferred.Deferred<void>;
       readonly release: Deferred.Deferred<void>;
@@ -2026,6 +2103,11 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
     withProcess: (_stop, task) => task,
     defaultModel: Effect.undefined,
     ...(profileDirectory === undefined ? {} : { profileDirectory }),
+    ...(options?.userHome === undefined ? {} : { userHome: options.userHome }),
+    ...(options?.idleTimeoutMs === undefined ? {} : { idleTimeoutMs: options.idleTimeoutMs }),
+    ...(options?.humanTurnCueEnabled === undefined
+      ? {}
+      : { humanTurnCueEnabled: options.humanTurnCueEnabled }),
   };
   const finalizeGate = options?.finalizeGate;
   const trailingTranscriptGate = options?.trailingTranscriptGate;
@@ -2141,7 +2223,11 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
     runtimePolicy,
   });
   const now = yield* DateTime.now;
-  const startTurn = (ordinal: number, continuation: boolean) =>
+  const startTurn = (
+    ordinal: number,
+    continuation: boolean,
+    message: Partial<ProviderAdapter.ProviderAdapterV2TurnMessage> = {},
+  ) =>
     session.startTurn({
       appThread: {
         createdBy: "user",
@@ -2180,6 +2266,7 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
         messageId: MessageId.make(`message-antigravity-wake-${ordinal}`),
         text: "chart the throughput",
         attachments: [],
+        ...message,
       },
       modelSelection,
       runtimePolicy,
@@ -4730,6 +4817,189 @@ describe("AntigravityAdapterV2 command exits", () => {
 
       const terminal = events.findLast((event) => event.type === "turn.terminal");
       assert.equal(terminal?.type === "turn.terminal" ? terminal.status : undefined, "completed");
+    }).pipe(Effect.provide(layerSession)),
+  );
+});
+
+describe("AntigravityAdapterV2 human turn cue", () => {
+  const captureFirstPrompt = (input: {
+    readonly humanTurnCueEnabled: boolean;
+    readonly overrides?: Partial<ProviderAdapter.ProviderAdapterV2TurnMessage>;
+    readonly userHome?: string;
+    readonly profileDirectory?: string;
+  }) =>
+    Effect.gen(function* () {
+      const opened = yield* openSessionWithRunningCommand({}, undefined, undefined, {
+        humanTurnCueEnabled: input.humanTurnCueEnabled,
+        skipInitialReply: true,
+        skipInitialUsage: true,
+        ...(input.userHome === undefined ? {} : { userHome: input.userHome }),
+        ...(input.profileDirectory === undefined
+          ? {}
+          : { profileDirectory: input.profileDirectory }),
+      });
+      yield* opened.startTurn(1, false, input.overrides ?? {});
+      yield* opened.until(
+        (event) =>
+          event.type === "turn_item.updated" &&
+          event.turnItem.nativeItemRef?.nativeId === opened.command.toolCallId,
+      );
+      assert.isDefined(opened.prompts[0]);
+      return opened.prompts[0]!.prompt;
+    });
+
+  it.effect(
+    "leaves prompt blocks untouched when disabled and appends only a trailing cue block when enabled",
+    () =>
+      Effect.gen(function* () {
+        const off = yield* captureFirstPrompt({ humanTurnCueEnabled: false });
+        const on = yield* captureFirstPrompt({ humanTurnCueEnabled: true });
+        assert.notInclude(JSON.stringify(off), ANTIGRAVITY_HUMAN_TURN_CUE);
+        assert.deepEqual(on.slice(0, -1), off);
+        assert.deepEqual(on.at(-1), { type: "text", text: ANTIGRAVITY_HUMAN_TURN_CUE });
+        assert.equal(
+          on.filter((block) => block.type === "text" && block.text === ANTIGRAVITY_HUMAN_TURN_CUE)
+            .length,
+          1,
+        );
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect("appends the cue to a normal mobile turn", () =>
+    Effect.gen(function* () {
+      const prompt = yield* captureFirstPrompt({
+        humanTurnCueEnabled: true,
+        overrides: { creationSource: "mobile", text: "mobile question" },
+      });
+      assert.deepEqual(prompt.at(-1), { type: "text", text: ANTIGRAVITY_HUMAN_TURN_CUE });
+      assert.include(JSON.stringify(prompt), "mobile question");
+    }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect.each([
+    {
+      label: "scheduled task",
+      overrides: { scheduledTaskId: ScheduledTaskId.make("scheduled-task-cue") },
+    },
+    {
+      label: "sender thread",
+      overrides: { senderThreadId: ThreadId.make("thread-cue-sender") },
+    },
+    { label: "agent actor", overrides: { createdBy: "agent" as const } },
+    {
+      label: "mobile slash command",
+      overrides: { text: "/repro-skill", creationSource: "mobile" as const },
+    },
+  ])("skips the cue for $label", ({ overrides }) =>
+    Effect.gen(function* () {
+      const prompt = yield* captureFirstPrompt({
+        humanTurnCueEnabled: true,
+        overrides,
+      });
+      assert.notInclude(JSON.stringify(prompt), ANTIGRAVITY_HUMAN_TURN_CUE);
+    }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect("leaves mid-turn steers untouched when disabled", () =>
+    Effect.gen(function* () {
+      const opened = yield* openSessionWithRunningCommand(
+        {},
+        undefined,
+        { agentVersion: "1.5.11", holdsFirstPrompt: true },
+        {
+          humanTurnCueEnabled: false,
+          skipInitialReply: true,
+          skipInitialUsage: true,
+        },
+      );
+      const { session, providerThread, command, startTurn, until } = opened;
+      yield* startTurn(1, false);
+      const started = yield* until(
+        (event) =>
+          event.type === "turn_item.updated" &&
+          event.turnItem.nativeItemRef?.nativeId === command.toolCallId,
+      );
+      const providerTurnId = started.flatMap((event) =>
+        event.type === "provider_turn.updated" ? [event.providerTurn.id] : [],
+      )[0]!;
+      yield* session.steerTurn({
+        threadId: ThreadId.make("thread-antigravity-wake"),
+        runId: RunId.make("run-antigravity-wake-1"),
+        providerThread,
+        providerTurnId,
+        message: {
+          messageId: MessageId.make("message-antigravity-cue-off-steer"),
+          text: "plain steer",
+          attachments: [],
+          createdBy: "user",
+          creationSource: "web",
+        },
+      });
+      assert.lengthOf(opened.prompts, 2);
+      assert.deepEqual(opened.prompts[1]!.prompt, [{ type: "text", text: "plain steer" }]);
+      yield* opened.releaseSteer;
+    }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect("appends the cue after explicit $skill rewriting and on mid-turn steers", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const userHome = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-ag-cue-home-" });
+      const profileDirectory = path.join(userHome, ".gemini");
+      const skillDir = path.join(profileDirectory, "config", "skills", "probe");
+      const skillFile = path.join(skillDir, "SKILL.md");
+      yield* fileSystem.makeDirectory(skillDir, { recursive: true });
+      yield* fileSystem.writeFileString(
+        skillFile,
+        "---\nname: probe\ndescription: Test cue\n---\nRead this.",
+      );
+      const opened = yield* openSessionWithRunningCommand(
+        {},
+        undefined,
+        { agentVersion: "1.5.11", holdsFirstPrompt: true },
+        {
+          humanTurnCueEnabled: true,
+          userHome,
+          profileDirectory,
+          skipInitialReply: true,
+          skipInitialUsage: true,
+        },
+      );
+      const { session, providerThread, command, startTurn, until } = opened;
+      yield* startTurn(1, false, { text: "read b.txt with $probe" });
+      const started = yield* until(
+        (event) =>
+          event.type === "turn_item.updated" &&
+          event.turnItem.nativeItemRef?.nativeId === command.toolCallId,
+      );
+      const providerTurnId = started.flatMap((event) =>
+        event.type === "provider_turn.updated" ? [event.providerTurn.id] : [],
+      )[0]!;
+      assert.lengthOf(opened.prompts, 1);
+      const firstPrompt = opened.prompts[0]!.prompt;
+      assert.include(JSON.stringify(firstPrompt), JSON.stringify(skillFile).slice(1, -1));
+      assert.deepEqual(firstPrompt.at(-1), { type: "text", text: ANTIGRAVITY_HUMAN_TURN_CUE });
+
+      yield* session.steerTurn({
+        threadId: ThreadId.make("thread-antigravity-wake"),
+        runId: RunId.make("run-antigravity-wake-1"),
+        providerThread,
+        providerTurnId,
+        message: {
+          messageId: MessageId.make("message-antigravity-cue-steer"),
+          text: "also check mobile",
+          attachments: [],
+          createdBy: "user",
+          creationSource: "mobile",
+        },
+      });
+      assert.lengthOf(opened.prompts, 2);
+      assert.deepEqual(opened.prompts[1]!.prompt, [
+        { type: "text", text: "also check mobile" },
+        { type: "text", text: ANTIGRAVITY_HUMAN_TURN_CUE },
+      ]);
+      yield* opened.releaseSteer;
     }).pipe(Effect.provide(layerSession)),
   );
 });
