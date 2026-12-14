@@ -479,6 +479,8 @@ export interface AcpAdapterV2Flavor {
     turnStart?: AcpPromptOutcomeCheck,
   ) => Effect.Effect<AcpPromptOutcomeCheck>;
   readonly requiresSignIn?: (cause: unknown) => boolean;
+  /** How long an idle session stays open, when this flavor benefits from bounded reuse. */
+  readonly idleTimeoutMs?: number;
   /**
    * Runs before attachment paths, T3 instructions and native slash-command detection,
    * so a rewrite can turn the user's text into a native command.
@@ -12415,6 +12417,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             return providerSession;
           },
           canResumeAfterRestart: canLoadSession || canResumeSession,
+          ...(flavor.idleTimeoutMs === undefined ? {} : { idleTimeoutMs: flavor.idleTimeoutMs }),
           events: Stream.fromEffectRepeat(Queue.take(events)),
           ...(flavor.getModelContextWindow === undefined
             ? {}

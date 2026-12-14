@@ -121,6 +121,31 @@ export interface AntigravityAdapterV2Options {
   /** The agent's GEMINI_HOME. Its session logs show turns that ended on an upstream error. */
   readonly profileDirectory?: string;
   readonly userHome?: string;
+  /** Overrides the environment's bounded idle reuse window; invalid values fall back. */
+  readonly idleTimeoutMs?: number;
+}
+
+/** Idle reuse window before ProviderSessionManager closes an Antigravity ACP runtime. */
+export const DEFAULT_ANTIGRAVITY_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
+const MIN_ANTIGRAVITY_IDLE_TIMEOUT_MS = 1_000;
+const MAX_ANTIGRAVITY_IDLE_TIMEOUT_MS = 4 * 60 * 60 * 1000;
+
+function normalizeAntigravityIdleTimeoutMs(value: number): number {
+  return Number.isSafeInteger(value) &&
+    value >= MIN_ANTIGRAVITY_IDLE_TIMEOUT_MS &&
+    value <= MAX_ANTIGRAVITY_IDLE_TIMEOUT_MS
+    ? value
+    : DEFAULT_ANTIGRAVITY_IDLE_TIMEOUT_MS;
+}
+
+/** Bounded idle reuse for Antigravity; env overrides must be positive integers within 1s..4h. */
+export function antigravityIdleTimeoutMs(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): number {
+  const raw = env.T3CODE_ANTIGRAVITY_IDLE_TIMEOUT_MS?.trim();
+  if (raw === undefined || raw.length === 0) return DEFAULT_ANTIGRAVITY_IDLE_TIMEOUT_MS;
+  if (!/^[1-9]\d*$/.test(raw)) return DEFAULT_ANTIGRAVITY_IDLE_TIMEOUT_MS;
+  return normalizeAntigravityIdleTimeoutMs(Number(raw));
 }
 
 /**
@@ -164,6 +189,10 @@ export function makeAntigravityAcpAdapterFlavor(
   options: AntigravityAdapterV2Options & AntigravityFlavorServices,
 ): AcpAdapterV2Flavor {
   const { profileDirectory } = options;
+  const idleTimeoutMs =
+    options.idleTimeoutMs === undefined
+      ? antigravityIdleTimeoutMs(process.env)
+      : normalizeAntigravityIdleTimeoutMs(options.idleTimeoutMs);
   const antigravityClientFileRoots = (cwd: string | null, extraRoots: ReadonlyArray<string>) => [
     ...(cwd === null ? [] : [cwd]),
     ...extraRoots,
@@ -285,6 +314,7 @@ export function makeAntigravityAcpAdapterFlavor(
     driver: ANTIGRAVITY_PROVIDER,
     runtimeHarness: "Antigravity",
     capabilities: AntigravityProviderCapabilitiesV2,
+    idleTimeoutMs,
     supportsNativeGoals: options.supportsNativeGoals ?? Effect.succeed(false),
     // Agents that advertise HTTP MCP skip the stdio bridge process; others keep stdio.
     mcpOverHttp: true,

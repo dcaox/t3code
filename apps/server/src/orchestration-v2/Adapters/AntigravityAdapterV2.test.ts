@@ -66,6 +66,8 @@ import * as ThreadCommandExecutor from "../ThreadCommandExecutor.ts";
 import { makeTurnInput } from "./AcpAdapterV2.testkit.ts";
 import type * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import {
+  DEFAULT_ANTIGRAVITY_IDLE_TIMEOUT_MS,
+  antigravityIdleTimeoutMs,
   type AntigravityAdapterV2Options,
   type AntigravityAdapterV2RuntimeInput,
   makeAntigravityAcpAdapterFlavor,
@@ -137,6 +139,47 @@ describe("AntigravityAdapterV2 flavor", () => {
     assert.equal(single?.status, "running");
     assert.equal(single?.title, "Codebase Researcher");
     assert.equal(single?.prompt, "Read README.md");
+  });
+
+  it("bounds idle reuse to 30 minutes by default and validates overrides", () => {
+    assert.equal(DEFAULT_ANTIGRAVITY_IDLE_TIMEOUT_MS, 30 * 60_000);
+    assert.equal(antigravityIdleTimeoutMs({}), 30 * 60_000);
+    assert.equal(
+      antigravityIdleTimeoutMs({ T3CODE_ANTIGRAVITY_IDLE_TIMEOUT_MS: "900000" }),
+      15 * 60_000,
+    );
+    assert.equal(
+      antigravityIdleTimeoutMs({ T3CODE_ANTIGRAVITY_IDLE_TIMEOUT_MS: "1800000" }),
+      30 * 60_000,
+    );
+    assert.equal(antigravityIdleTimeoutMs({ T3CODE_ANTIGRAVITY_IDLE_TIMEOUT_MS: "1000" }), 1_000);
+    assert.equal(
+      antigravityIdleTimeoutMs({ T3CODE_ANTIGRAVITY_IDLE_TIMEOUT_MS: "14400000" }),
+      4 * 60 * 60 * 1000,
+    );
+    for (const invalid of ["0", "-1", "1.5", "abc", "999", "14400001"]) {
+      assert.equal(
+        antigravityIdleTimeoutMs({ T3CODE_ANTIGRAVITY_IDLE_TIMEOUT_MS: invalid }),
+        30 * 60_000,
+        invalid,
+      );
+    }
+    assert.equal(flavor.idleTimeoutMs, antigravityIdleTimeoutMs(process.env));
+    for (const idleTimeoutMs of [15 * 60_000, 30 * 60_000]) {
+      const configured = makeAntigravityAcpAdapterFlavor({
+        instanceId: ProviderInstanceId.make("antigravity-idle-timeout-test"),
+        random: undefined as never,
+        fileSystem: undefined as never,
+        path: undefined as never,
+        host: undefined as never,
+        selfInvocation: undefined as never,
+        makeRuntime: () => Effect.die("not spawned in this test"),
+        withProcess: (_stop, task) => task,
+        defaultModel: Effect.undefined,
+        idleTimeoutMs,
+      });
+      assert.equal(configured.idleTimeoutMs, idleTimeoutMs);
+    }
   });
 
   it("routes interaction_* permission requests to the question card", () => {
@@ -646,6 +689,7 @@ describe("AntigravityAdapterV2 workspace changes", () => {
         instanceId,
         userHome,
         profileDirectory,
+        idleTimeoutMs: 15 * 60_000,
         selfInvocation: yield* resolveSelfInvocation(),
         makeRuntime: (input) =>
           makeAntigravityAcpRuntime({
@@ -705,6 +749,7 @@ describe("AntigravityAdapterV2 workspace changes", () => {
         modelSelection,
         runtimePolicy: policyFor(workspaceA),
       });
+      assert.equal(session.idleTimeoutMs, 15 * 60_000);
       const providerThread = yield* session.ensureThread({
         threadId,
         modelSelection,
@@ -4410,6 +4455,7 @@ describe("AntigravityAdapterV2 session system prompt", () => {
           modelSelection,
           runtimePolicy,
         });
+        assert.equal(session.idleTimeoutMs, antigravityIdleTimeoutMs(process.env));
         const providerThread = yield* session.ensureThread({
           threadId,
           modelSelection,
