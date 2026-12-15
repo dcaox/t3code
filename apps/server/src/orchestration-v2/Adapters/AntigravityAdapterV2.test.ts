@@ -190,8 +190,8 @@ describe("AntigravityAdapterV2 flavor", () => {
     assert.equal(
       ANTIGRAVITY_HUMAN_TURN_CUE,
       [
-        "本轮动手或下结论前，先判断涉及哪些技能；只要决定依赖某份技能细则（含 `references/`）、代码分支或原始数据，未亲眼核过原文就先深入读到能直接执行的深度，简单事实直接答。",
-        "不凭摘要、印象或用户猜测拍板：面对质疑先查能改变结论的证据，重大方案先经独立方挑战再交。",
+        "按本轮问题选用个人技能，任务转向时重新判断。只查会影响决定的细则，已核实的内容按需复用。",
+        "用一手证据核对关键假设，已有做法可以改进。简单事实直接答。",
       ].join("\n"),
     );
     assert.isFalse(antigravityHumanTurnCueEnabled({}));
