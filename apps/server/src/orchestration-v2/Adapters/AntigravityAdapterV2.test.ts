@@ -5651,6 +5651,43 @@ describe("AntigravityAdapterV2 human turn cue", () => {
     }).pipe(Effect.provide(layerSession)),
   );
 
+  it.effect("expands only human skill mentions even with the cue off", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const userHome = yield* fs.makeTempDirectoryScoped();
+      const profileDirectory = path.join(userHome, ".gemini");
+      const dir = path.join(profileDirectory, "config", "skills", "probe");
+      yield* fs.makeDirectory(dir, { recursive: true });
+      const file = path.join(dir, "SKILL.md");
+      yield* fs.writeFileString(file, "---\nname: probe\ndescription: Test skill\n---\n");
+      const text = "Discuss $probe";
+      for (const overrides of [
+        { text, createdBy: "agent" as const, creationSource: "mcp" as const },
+        { text, senderThreadId: ThreadId.make("peer") },
+        { text, scheduledTaskId: ScheduledTaskId.make("schedule") },
+      ]) {
+        const blocks = yield* captureFirstPrompt({
+          userHome,
+          profileDirectory,
+          humanTurnCueEnabled: true,
+          overrides,
+        });
+        assert.include(JSON.stringify(blocks), text);
+        assert.notInclude(JSON.stringify(blocks), "Explicitly invoked skills:");
+        assert.equal(cueCount(blocks), 0);
+      }
+      const direct = yield* captureFirstPrompt({
+        userHome,
+        profileDirectory,
+        humanTurnCueEnabled: false,
+        overrides: { text, creationSource: "mobile" },
+      });
+      assert.include(JSON.stringify(direct), JSON.stringify(file).slice(1, -1));
+      assert.equal(cueCount(direct), 0);
+    }).pipe(Effect.provide(layerSession)),
+  );
+
   it.effect("appends the cue after explicit $skill rewriting and on mid-turn steers", () =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
@@ -5709,6 +5746,21 @@ describe("AntigravityAdapterV2 human turn cue", () => {
         { type: "text", text: "also check mobile" },
         { type: "text", text: ANTIGRAVITY_HUMAN_TURN_CUE },
       ]);
+      yield* session.steerTurn({
+        threadId: ThreadId.make("thread-antigravity-wake"),
+        runId: RunId.make("run-antigravity-wake-1"),
+        providerThread,
+        providerTurnId,
+        message: {
+          messageId: MessageId.make("message-peer-mention"),
+          text: "Discuss $probe",
+          attachments: [],
+          createdBy: "agent",
+          creationSource: "mcp",
+          senderThreadId: ThreadId.make("peer"),
+        },
+      });
+      assert.deepEqual(opened.prompts[2]!.prompt, [{ type: "text", text: "Discuss $probe" }]);
       yield* opened.releaseSteer;
     }).pipe(Effect.provide(layerSession)),
   );

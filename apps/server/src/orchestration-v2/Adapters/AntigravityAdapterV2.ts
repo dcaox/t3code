@@ -144,16 +144,22 @@ export function antigravityHumanTurnCueEnabled(
   return env.T3CODE_ANTIGRAVITY_HUMAN_TURN_CUE?.trim() === "1";
 }
 
+// A peer can discuss a $skill without invoking it or granting a new read root.
+function isDirectHumanMessage(message: ProviderAdapterV2TurnMessage): boolean {
+  return (
+    message.createdBy === "user" &&
+    (message.creationSource === "web" || message.creationSource === "mobile") &&
+    message.scheduledTaskId == null &&
+    message.senderThreadId == null
+  );
+}
+
 export function antigravityHumanTurnCue(
   message: ProviderAdapterV2TurnMessage,
   options: { readonly isNativeSlashCommand?: boolean; readonly enabled?: boolean } = {},
 ): string | undefined {
   if (options.enabled === false || options.isNativeSlashCommand === true) return undefined;
-  if (message.createdBy !== "user") return undefined;
-  if (message.creationSource !== "web" && message.creationSource !== "mobile") return undefined;
-  if (message.scheduledTaskId != null) return undefined;
-  if (message.senderThreadId != null) return undefined;
-  return ANTIGRAVITY_HUMAN_TURN_CUE;
+  return isDirectHumanMessage(message) ? ANTIGRAVITY_HUMAN_TURN_CUE : undefined;
 }
 
 /** Idle reuse window before ProviderSessionManager closes an Antigravity ACP runtime. */
@@ -374,6 +380,7 @@ export function makeAntigravityAcpAdapterFlavor(
         !userHome ||
         !profileDirectory ||
         !text.includes("$") ||
+        !isDirectHumanMessage(context.message) ||
         text.trimStart().startsWith("/")
       ) {
         return text;

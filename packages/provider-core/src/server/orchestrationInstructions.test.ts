@@ -1,15 +1,26 @@
 import { assert, describe, it } from "@effect/vitest";
 
 import {
-  T3_ACP_POST_CHECKPOINT_GUIDANCE,
   T3_CODE_BROWSER_TOOL_INSTRUCTIONS,
   T3_CODE_DEVICE_TOOL_INSTRUCTIONS,
   T3_CODE_ORCHESTRATION_INSTRUCTIONS,
   t3AcpPromptWithInstructions,
   t3AcpSessionStaticInstructions,
+  t3CodeOrchestrationSections,
   t3OrchestrationPrompt,
   t3OrchestrationSystemPrompt,
 } from "./orchestrationInstructions.ts";
+
+describe("T3 agent transport", () => {
+  it.each([true, false])("distinguishes explicit CLI use from fallback (native: %s)", (native) => {
+    const text = t3CodeOrchestrationSections(native).join("\n");
+    assert.include(text, "explicitly requests an independent terminal or agent CLI");
+    assert.include(text, "a failed delegation alone does not select a CLI");
+    assert.include(text, "without user direction");
+    assert.include(text, "task_cancel");
+    assert.notInclude(text, "fall back to native tools, Workflow or CLIs");
+  });
+});
 
 describe("T3 device instructions", () => {
   it.each([
@@ -139,7 +150,7 @@ describe("T3 device instructions", () => {
     const sessionBlock = t3AcpSessionStaticInstructions(state);
     assert.include(sessionBlock, T3_CODE_ORCHESTRATION_INSTRUCTIONS.trim());
     assert.include(sessionBlock, "tool_call({ name, arguments })");
-    assert.include(sessionBlock, T3_ACP_POST_CHECKPOINT_GUIDANCE);
+    assert.equal(t3AcpSessionStaticInstructions({ hasT3Mcp: false }), "");
     assert.notInclude(sessionBlock, "## T3 Code interaction mode:");
     assert.notInclude(sessionBlock, "## T3 Code devices");
     assert.notInclude(sessionBlock, T3_CODE_BROWSER_TOOL_INSTRUCTIONS.trim());

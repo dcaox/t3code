@@ -504,6 +504,7 @@ export interface AcpAdapterV2Flavor {
   readonly rewriteUserText?: (
     text: string,
     context: {
+      readonly message: ProviderAdapter.ProviderAdapterV2TurnMessage;
       readonly cwd: string;
       readonly mentionsFrom?: number;
       readonly disabledSkills: ReadonlyArray<string>;
@@ -11685,6 +11686,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               ? turnInput.message.text
               : yield* flavor
                   .rewriteUserText(turnInput.message.text, {
+                    message: turnInput.message,
                     cwd: turnInput.runtimePolicy.cwd ?? process.cwd(),
                     ...(turnInput.inlineContextLength === undefined
                       ? {}
@@ -12710,6 +12712,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               ? turnInput.message.text
               : yield* flavor
                   .rewriteUserText(turnInput.message.text, {
+                    message: turnInput.message,
                     cwd: latestRuntimePolicy.cwd ?? process.cwd(),
                     disabledSkills:
                       (yield* mcpSessions.read(turnInput.threadId))?.tools?.disabledSkills ?? [],
