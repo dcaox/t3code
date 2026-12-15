@@ -74,6 +74,7 @@ import { readLoginShellVariables } from "../os-jank.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
+import { makeLongTaskContext } from "./LongTaskContext.ts";
 import * as EventSink from "./EventSink.ts";
 import {
   awaitingProviderThreadId,
@@ -548,6 +549,7 @@ export const layerWithOptions = (
       const idAllocator = yield* IdAllocator.IdAllocatorV2;
       const providerEventIngestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
       const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+      const withLongTaskContext = makeLongTaskContext(projectionStore);
       const threadCommands = yield* ThreadCommandExecutor.ThreadCommandExecutor;
       const agentScope = yield* AgentScope;
       const portDiscovery = yield* Effect.serviceOption(PortScanner.PortDiscovery);
@@ -2943,7 +2945,11 @@ export const layerWithOptions = (
           startTurn: (input) =>
             busyTurn(input, () =>
               agentFeedbackMode.pipe(
-                Effect.flatMap((agentFeedback) => runtime.startTurn({ ...input, agentFeedback })),
+                Effect.flatMap((agentFeedback) =>
+                  withLongTaskContext(runtime.driver, input).pipe(
+                    Effect.flatMap((prompt) => runtime.startTurn({ ...prompt, agentFeedback })),
+                  ),
+                ),
                 turnMetrics("send", input.modelSelection.model),
               ),
             ),
@@ -2969,7 +2975,8 @@ export const layerWithOptions = (
               }),
           steerTurn: (input) =>
             observeActivity(providerSessionId, touchActivity(providerSessionId)).pipe(
-              Effect.andThen(runtime.steerTurn(input).pipe(turnMetrics("steer"))),
+              Effect.andThen(withLongTaskContext(runtime.driver, input)),
+              Effect.flatMap((prompt) => runtime.steerTurn(prompt).pipe(turnMetrics("steer"))),
             ),
           // A provider starved of memory can stop answering, so no caller may wait on it unbounded.
           interruptTurn: (input) =>
@@ -3265,6 +3272,9 @@ export const layerWithOptions = (
             const tracked = retryStalls.track(nativeEvent);
             const event = tracked.event;
             const armRetryStall = retryStalls.update(tracked);
+            if (event.type === "turn_item.updated" && event.turnItem.type === "command_execution") {
+              withLongTaskContext.observeCommand(event.turnItem);
+            }
             const releaseLiveOutput =
               event.type === "turn_item.updated" &&
               event.turnItem.type === "command_execution" &&

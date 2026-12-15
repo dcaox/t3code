@@ -15942,7 +15942,16 @@
   "e05df18a60c4310e": "Política compartida",
   "1a242d5421628927": "Controla si el trabajo en segundo plano puede ejecutarse cuando vence un intervalo suscrito.",
   "77fdf9a4e5c0285d": "Actualiza en segundo plano el estado de las ramas remotas.",
-  "f611fca39aa67e8f": [["count", "plural", { "one": "segundo", "other": "segundos" }]],
+  "f611fca39aa67e8f": [
+    [
+      "count",
+      "plural",
+      {
+        "one": "segundo",
+        "other": "segundos"
+      }
+    ]
+  ],
   "ec045fc4902f8611": "Intervalo de estado de los proveedores",
   "bae66b38e31db722": "Actualiza la disponibilidad, las versiones y el estado de autenticación de los proveedores. Las actualizaciones del catálogo de modelos siguen a las comprobaciones de actualización de proveedores.",
   "4105164e21ea3baf": "Monitor de energía del host",
@@ -18635,8 +18644,6 @@
   "6a7f69bef2f46ade": ["en ", ["hours"], " h"],
   "1f2255cd761b5a11": ["en ", ["days"], " d"],
   "c234d189cb320d47": "Nunca ejecutada",
-  "fc52382a95ac165d": "En ejecución",
-  "5ff891d376a6312e": "Completada",
   "3151fa577f0a6433": "Falló",
   "dd23ffb4bc888868": "La API del portapapeles no está disponible al copiar la URL del webhook.",
   "8a239b0b1a372440": "No se pudo copiar la URL del webhook al portapapeles.",
@@ -23421,5 +23428,77 @@
   "020d18c320e5dd3f": "Bajar",
   "f706aecb14cff5d5": ["Entrada: ", ["tokens"], ", ", ["cached"], " en caché"],
   "4dfea773d58f15a8": ["Entrada: ", ["tokens"]],
-  "a9de1f058a7e1f55": ["Salida: ", ["tokens"]]
+  "a9de1f058a7e1f55": ["Salida: ", ["tokens"]],
+  "1f4dedab7e6dbb2e": "Mostrar en la lista",
+  "112a9a916ba14122": "Ocultar de la lista",
+  "f53a5a961934f9b4": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Ocultar ", ["count"], " agente finalizado"],
+        "other": ["Ocultar ", ["count"], " agentes finalizados"]
+      }
+    ]
+  ],
+  "f5b17663fa240d6b": "Agentes ocultos",
+  "801c679f70f17d37": "Mostrar todos los agentes ocultos",
+  "96ba5d3b39cba03a": "Mostrar todos los agentes ocultos",
+  "f36a77e3be9cd2ea": "Todos los subagentes están ocultos de esta lista",
+  "ac7a2928d93eef93": "Agentes ocultos",
+  "09fc3237c10900f5": "Ocultar finalizados",
+  "53850ba1eed411cd": "Script de control",
+  "9ff21ec4814dfa6c": "Enviado",
+  "8af6c0fc6a33babf": "Envío aceptado; el estado del hilo vinculado no está disponible.",
+  "b76b112caf9385e5": [
+    "Último envío ",
+    {
+      "t": "ScheduledRelativeLabel",
+      "i": 1
+    }
+  ],
+  "7fcf45a0b2ab2969": "Hilo necesita aprobación",
+  "bdf4fa318c7ac2be": "El hilo vinculado está esperando aprobación.",
+  "0c2fad637f72c5de": "Hilo necesita respuesta",
+  "2c8169b86689118e": "El hilo vinculado está esperando respuesta.",
+  "1a1d93c88dd2cac3": "Hilo en cola",
+  "c6a42ce0e1b8c304": "El hilo vinculado tiene actualmente una ejecución en cola.",
+  "a0f1e02df60812c3": "Hilo esperando",
+  "b84094ed3a31f939": "El hilo vinculado está esperando trabajo en curso.",
+  "92444e8afb90884d": "Hilo en ejecución",
+  "990da2b66e1f94fc": "El hilo vinculado está en ejecución.",
+  "08c0caca7c9d921f": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Hilo: ", ["count"], " tarea en segundo plano"],
+        "other": ["Hilo: ", ["count"], " tareas en segundo plano"]
+      }
+    ]
+  ],
+  "78681a90a20b4b4c": "El hilo vinculado tiene tareas en segundo plano pendientes.",
+  "0fb3531a1e107b56": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Hilo: ", ["count"], " subagente en ejecución"],
+        "other": ["Hilo: ", ["count"], " subagentes en ejecución"]
+      }
+    ]
+  ],
+  "dc89a5a458bb5baf": "El hilo vinculado tiene subagentes en ejecución.",
+  "cfa637ccd9703bfe": "Hilo: trabajo remoto activo",
+  "fa532c0d37c38bba": "El hilo vinculado aún tiene trabajo remoto activo.",
+  "955b7697fc116f28": "Último turno del hilo fallido",
+  "f13665892b6c0720": "Falló el último turno visible del hilo vinculado.",
+  "c9d47dccfb63de3d": "Último turno del hilo interrumpido",
+  "5b16be026538d7bf": "Se interrumpió el último turno visible del hilo vinculado.",
+  "a027d45a7b33b8fb": "Último turno del hilo cancelado",
+  "4c12cc004416e3f7": "Se canceló el último turno visible del hilo vinculado.",
+  "04c792e0088784a9": "Enviando",
+  "6146e2e81d4788d8": "Envío aceptado; abre el hilo de destino para ver el estado de ejecución.",
+  "e48664b32aea7f07": "Envío aceptado; abre el hilo vinculado para verificar si finalizó.",
+  "8b9d5869c779e12d": "Enviando al hilo de destino."
 }

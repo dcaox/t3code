@@ -7,7 +7,7 @@ import type { SideThreadOpenIntent } from "@t3tools/client-runtime/side-thread";
 import { useSideThreadTrigger } from "../../hooks/useSideThreadTrigger";
 import type { ProviderDriverKind, ProviderInstanceId, ServerProvider } from "@t3tools/contracts";
 import { msg, T, useGT, useMessages, plural, part, type Msg } from "gt-react";
-import { ChevronDownIcon, SquareIcon } from "lucide-react";
+import { ChevronDownIcon, EyeIcon, EyeOffIcon, SquareIcon } from "lucide-react";
 import { useState, type ReactNode } from "react";
 
 import { AgentElapsed } from "./AgentElapsed";
@@ -141,6 +141,8 @@ export function ThreadLineageWorkflowRow({
   driver,
   onOpenThread,
   onStop,
+  onHide,
+  onRestore,
   stopping,
   stopDisabled,
 }: {
@@ -153,6 +155,8 @@ export function ThreadLineageWorkflowRow({
   readonly driver: ProviderDriverKind | undefined;
   readonly onOpenThread: (threadId: string, intent: SideThreadOpenIntent) => void;
   readonly onStop?: (() => void) | undefined;
+  readonly onHide?: (() => void) | undefined;
+  readonly onRestore?: (() => void) | undefined;
   readonly stopping: boolean;
   readonly stopDisabled: boolean;
 }) {
@@ -192,6 +196,44 @@ export function ThreadLineageWorkflowRow({
               ) : (
                 <SquareIcon aria-hidden className="size-3 fill-current" />
               )}
+            </SharedTooltipTrigger>
+          </div>
+        ) : onRestore ? (
+          <div className="absolute right-9 top-1/2 z-10 -translate-y-1/2">
+            <SharedTooltipTrigger
+              render={
+                <ThreadDetailsControl
+                  size="icon-xs"
+                  variant="ghost"
+                  part="icon"
+                  tone="muted"
+                  aria-label={gt`Show in list`}
+                  onClick={onRestore}
+                />
+              }
+              label={gt`Show in list`}
+              side="left"
+            >
+              <EyeIcon aria-hidden className="size-3.5" />
+            </SharedTooltipTrigger>
+          </div>
+        ) : onHide ? (
+          <div className="pointer-events-none absolute right-9 top-1/2 z-10 -translate-y-1/2 opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100 pointer-coarse:pointer-events-auto pointer-coarse:opacity-100 [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:opacity-100">
+            <SharedTooltipTrigger
+              render={
+                <ThreadDetailsControl
+                  size="icon-xs"
+                  variant="ghost"
+                  part="icon"
+                  tone="muted"
+                  aria-label={gt`Hide from list`}
+                  onClick={onHide}
+                />
+              }
+              label={gt`Hide from list`}
+              side="left"
+            >
+              <EyeOffIcon aria-hidden className="size-3.5" />
             </SharedTooltipTrigger>
           </div>
         ) : null}

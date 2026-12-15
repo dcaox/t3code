@@ -7,6 +7,7 @@ import {
   ProjectId,
   ProviderInstanceId,
   ProviderDriverKind,
+  RunId,
   type ServerProvider,
   type UnifiedSettings,
   ScheduledTaskId,
@@ -20,6 +21,7 @@ import "~/index.css";
 import { createModelCapabilities } from "@t3tools/shared/model";
 import { act, render } from "../../../test/render";
 import { ScheduledTasksSettings } from "./ScheduledTasksSettings";
+import type { ScheduledTaskRunThreadShell } from "./scheduledTasksSettings.logic";
 import { ConfirmDialogHost } from "../ConfirmDialogHost";
 
 const environmentId = EnvironmentId.make("laptop");
@@ -64,6 +66,7 @@ const state = vi.hoisted(() => ({
   tasksLoaded: true,
   remove: vi.fn(),
   tasks: [] as ScheduledTask[],
+  threadShells: new Map<string, ScheduledTaskRunThreadShell & { readonly title: string }>(),
   secondary: false,
   providers: null as unknown as Atom.Writable<ReadonlyArray<ServerProvider>>,
   settings: null as unknown as UnifiedSettings,
@@ -87,6 +90,7 @@ function setup() {
   state.tasksLoaded = true;
   state.remove.mockReset().mockReturnValue(Effect.succeed({ id: task.id }));
   state.tasks = [task];
+  state.threadShells.clear();
   state.secondary = false;
   state.providers = Atom.make<ReadonlyArray<ServerProvider>>([]);
   state.settings = DEFAULT_UNIFIED_SETTINGS;
@@ -190,6 +194,8 @@ vi.mock(import("../../state/environments"), async (original) => ({
 vi.mock(import("../../state/entities"), async (original) => ({
   ...(await original()),
   useProjects: (() => [{ id: projectId, environmentId, title: "Project" }]) as never,
+  useQuietThreadShell: ((ref: { readonly threadId: ThreadId } | null) =>
+    ref === null ? null : (state.threadShells.get(ref.threadId) ?? null)) as never,
 }));
 vi.mock(import("../../hooks/useSettings"), async (original) => ({
   ...(await original()),
@@ -358,5 +364,149 @@ describe("ScheduledTasksSettings", () => {
     await expect.element(create).toBeEnabled();
     await create.click();
     await expect.element(page.getByLabelText("Runs on")).toHaveTextContent("Secondary");
+  });
+
+  it("separates dispatch status from bound thread state and never shows false Succeeded", async () => {
+    setup();
+    const queuedThreadId = ThreadId.make("queued-thread");
+    const backgroundThreadId = ThreadId.make("background-thread");
+    const remoteThreadId = ThreadId.make("remote-thread");
+    const completedThreadId = ThreadId.make("completed-thread");
+    state.threadShells.set(queuedThreadId, {
+      title: "Queued run thread",
+      latestRun: {
+        runId: RunId.make("run-queued"),
+        status: "queued",
+        requestedAt: "2026-12-15T16:00:01.000Z",
+        startedAt: null,
+        completedAt: null,
+        assistantMessageId: null,
+      },
+      blockedOnThreadWait: false,
+      hasPendingApprovals: false,
+      hasPendingUserInput: false,
+      pendingSubagentRequest: null,
+      pendingBackgroundTasks: [],
+      runningSubagentCount: 0,
+      remoteWorking: false,
+      source: { status: "queued", activityRunStatus: null, activeRunId: null },
+    });
+    state.threadShells.set(backgroundThreadId, {
+      title: "Background work thread",
+      latestRun: {
+        runId: RunId.make("run-bg"),
+        status: "completed",
+        requestedAt: "2026-12-15T16:00:01.000Z",
+        startedAt: "2026-12-15T16:00:02.000Z",
+        completedAt: "2026-12-15T16:00:10.000Z",
+        assistantMessageId: null,
+      },
+      blockedOnThreadWait: false,
+      hasPendingApprovals: false,
+      hasPendingUserInput: false,
+      pendingSubagentRequest: null,
+      pendingBackgroundTasks: [{ taskId: "bg-1", kind: "background_task" }],
+      runningSubagentCount: 0,
+      remoteWorking: false,
+      source: { status: "completed", activityRunStatus: null, activeRunId: null },
+    });
+    state.threadShells.set(remoteThreadId, {
+      title: "Remote work thread",
+      latestRun: {
+        runId: RunId.make("run-remote"),
+        status: "completed",
+        requestedAt: "2026-12-15T16:00:01.000Z",
+        startedAt: "2026-12-15T16:00:02.000Z",
+        completedAt: "2026-12-15T16:00:10.000Z",
+        assistantMessageId: null,
+      },
+      blockedOnThreadWait: false,
+      hasPendingApprovals: false,
+      hasPendingUserInput: false,
+      pendingSubagentRequest: null,
+      pendingBackgroundTasks: [],
+      runningSubagentCount: 0,
+      remoteWorking: true,
+      source: { status: "completed", activityRunStatus: null, activeRunId: null },
+    });
+    state.threadShells.set(completedThreadId, {
+      title: "Completed run thread",
+      latestRun: {
+        runId: RunId.make("run-done"),
+        status: "completed",
+        requestedAt: "2026-12-15T16:00:01.000Z",
+        startedAt: "2026-12-15T16:00:02.000Z",
+        completedAt: "2026-12-15T16:00:10.000Z",
+        assistantMessageId: null,
+      },
+      blockedOnThreadWait: false,
+      hasPendingApprovals: false,
+      hasPendingUserInput: false,
+      pendingSubagentRequest: null,
+      pendingBackgroundTasks: [],
+      runningSubagentCount: 0,
+      remoteWorking: false,
+      source: { status: "completed", activityRunStatus: null, activeRunId: null },
+    });
+    state.tasks = [
+      {
+        ...task,
+        id: ScheduledTaskId.make("task-dispatching"),
+        title: "Dispatching check",
+        threadId: completedThreadId,
+        lastRunStatus: "running",
+        lastRunAt: "2026-12-15T16:00:00.000Z",
+      },
+      {
+        ...task,
+        id: ScheduledTaskId.make("task-queued"),
+        title: "Queued check",
+        threadId: queuedThreadId,
+        lastRunStatus: "succeeded",
+        lastRunAt: "2026-12-15T16:00:00.000Z",
+      },
+      {
+        ...task,
+        id: ScheduledTaskId.make("task-bg"),
+        title: "Background check",
+        threadId: backgroundThreadId,
+        lastRunStatus: "succeeded",
+        lastRunAt: "2026-12-15T16:00:00.000Z",
+      },
+      {
+        ...task,
+        id: ScheduledTaskId.make("task-remote"),
+        title: "Remote check",
+        threadId: remoteThreadId,
+        lastRunStatus: "succeeded",
+        lastRunAt: "2026-12-15T16:00:00.000Z",
+      },
+      {
+        ...task,
+        id: ScheduledTaskId.make("task-failed"),
+        title: "Gated check",
+        threadId: completedThreadId,
+        gateScript: "test -f ready",
+        lastRunStatus: "failed",
+        lastRunAt: "2026-12-15T16:00:00.000Z",
+        lastRunError: "Gate script timed out.",
+      },
+    ];
+
+    await using screen = await render(<ScheduledTasksSettings />);
+    await expect.element(screen.getByText("Dispatching", { exact: true })).toBeVisible();
+    await expect.element(screen.getByText("Thread queued", { exact: true })).toBeVisible();
+    await expect
+      .element(screen.getByText("Thread: 1 background task", { exact: true }))
+      .toBeVisible();
+    await expect
+      .element(screen.getByText("Thread: remote work active", { exact: true }))
+      .toBeVisible();
+    await expect.element(screen.getByText("Failed", { exact: true })).toBeVisible();
+    await expect.element(screen.getByText("Gate script", { exact: true })).toBeVisible();
+    await expect.element(screen.getByText("Gate script timed out.")).toBeVisible();
+    expect(screen.getByText(/Last attempt/).query()).toBeNull();
+    expect(screen.getByText("Succeeded", { exact: true }).query()).toBeNull();
+    expect(screen.getByText("Turn completed", { exact: true }).query()).toBeNull();
   });
 });

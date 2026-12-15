@@ -24,12 +24,16 @@ import {
   type ThreadRelationshipEdge,
   type ThreadRelationshipWalkRow,
 } from "@t3tools/client-runtime/state/thread-relationships";
-import { partitionProjectionSubagents } from "@t3tools/client-runtime/state/thread-subagents";
+import {
+  normalizeSubagentStatus,
+  partitionProjectionSubagents,
+} from "@t3tools/client-runtime/state/thread-subagents";
 import {
   canDetachThreadProviderSession,
   resolveLatestMergeBackRun,
 } from "@t3tools/client-runtime/state/thread-workflows";
 import {
+  isOrchestrationV2WorkActive,
   isProviderNativeSubagentThread,
   NodeId,
   type EnvironmentId,
@@ -50,6 +54,8 @@ import {
   BotIcon,
   ChevronDownIcon,
   CornerLeftUpIcon,
+  EyeIcon,
+  EyeOffIcon,
   GitForkIcon,
   MessagesSquareIcon,
   MoreHorizontalIcon,
@@ -58,7 +64,7 @@ import {
   SquareIcon,
   UnplugIcon,
 } from "lucide-react";
-import { msg, T, useGT, useMessages, Var } from "gt-react";
+import { msg, part, plural, T, useGT, useMessages, Var } from "gt-react";
 import { useRef, useState, type ComponentProps, type ReactNode } from "react";
 import type { MessageResolver } from "~/i18n/messages";
 
@@ -72,6 +78,7 @@ import {
   useQuietThreadShell,
   useThreadRelationshipShells,
   useReopenedRemoteTasks,
+  useRemoteSubagentShells,
   useHiddenThreadKeys,
   useAnyEnvironmentHiding,
 } from "../../state/entities";
@@ -94,8 +101,20 @@ import { useSideThreadTrigger } from "../../hooks/useSideThreadTrigger";
 import { useOwnerWindow } from "../../lib/ownerWindow";
 import { openSideThread, resolveThreadOpenRoute } from "../../lib/sideChatPane";
 import { useRightPanelStore } from "../../rightPanelStore";
+import {
+  EMPTY_HIDDEN_SUBAGENTS,
+  evaluateSubagentVisibility,
+  hiddenSubagentRemoteKey,
+  hiddenSubagentThreadKey,
+  isHiddenEntryEffective,
+  remoteSubagentChildKey,
+  selectLatestRemoteSubagents,
+  useHiddenSubagentsStore,
+  type SubagentVisibilityAssessment,
+  type SubagentVisibilityFingerprint,
+} from "../../hiddenSubagentsStore";
 
-import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../ui/menu";
+import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "../ui/menu";
 import { Tooltip, TooltipPopup, TooltipProvider, TooltipTrigger } from "../ui/tooltip";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { toastManager } from "../ui/toast";
@@ -176,6 +195,9 @@ const isFinishedAgentStatus = (status: string | null | undefined) =>
 
 function ThreadLineageGroup<Row extends LineageRow>(props: {
   readonly label: string | null;
+  readonly icon?: typeof BotIcon | undefined;
+  readonly tone?: "default" | "muted" | undefined;
+  readonly headerAction?: ReactNode | undefined;
   readonly rows: ReadonlyArray<Row>;
   readonly expanded: boolean;
   readonly onExpandedChange?: ((expanded: boolean) => void) | undefined;
@@ -189,43 +211,57 @@ function ThreadLineageGroup<Row extends LineageRow>(props: {
     const status = lineageRowStatus(row);
     return status === "failed" || status === "error";
   }).length;
+  const Icon = props.icon ?? BotIcon;
   if (props.rows.length === 0) return null;
+  const headerButton = props.label ? (
+    <ThreadDetailsControl
+      part={props.headerAction ? "primary" : "row"}
+      tone={props.tone ?? "default"}
+      aria-expanded={expanded}
+      onClick={() => {
+        const next = !expanded;
+        if (props.onExpandedChange) props.onExpandedChange(next);
+        else setUncontrolledExpanded(next);
+      }}
+    >
+      <Icon aria-hidden className={THREAD_DETAILS_PANEL_ICON_CLASS} />
+      <span className={cn(THREAD_DETAILS_PANEL_LABEL_CLASS, "min-w-0 flex-1 truncate")}>
+        {props.label}
+      </span>
+      {failedCount > 0 ? (
+        <SectionHeaderStatus>
+          <T>
+            <Var>{failedCount}</Var> failed
+          </T>
+        </SectionHeaderStatus>
+      ) : null}
+      {expanded ? null : (
+        <span className="shrink-0 text-xs font-normal tabular-nums text-muted-foreground">
+          {props.rows.length}
+        </span>
+      )}
+      <ChevronDownIcon
+        aria-hidden
+        className={cn(
+          THREAD_DETAILS_PANEL_CHEVRON_CLASS,
+          "transition-transform",
+          !expanded && "-rotate-90",
+        )}
+      />
+    </ThreadDetailsControl>
+  ) : null;
   return (
     <div>
-      {props.label ? (
-        <ThreadDetailsControl
-          aria-expanded={expanded}
-          onClick={() => {
-            const next = !expanded;
-            if (props.onExpandedChange) props.onExpandedChange(next);
-            else setUncontrolledExpanded(next);
-          }}
-        >
-          <BotIcon aria-hidden className={THREAD_DETAILS_PANEL_ICON_CLASS} />
-          <span className={cn(THREAD_DETAILS_PANEL_LABEL_CLASS, "min-w-0 flex-1 truncate")}>
-            {props.label}
-          </span>
-          {failedCount > 0 ? (
-            <SectionHeaderStatus>
-              <T>
-                <Var>{failedCount}</Var> failed
-              </T>
-            </SectionHeaderStatus>
-          ) : null}
-          {expanded ? null : (
-            <span className="shrink-0 text-xs font-normal tabular-nums text-muted-foreground">
-              {props.rows.length}
-            </span>
-          )}
-          <ChevronDownIcon
-            aria-hidden
-            className={cn(
-              THREAD_DETAILS_PANEL_CHEVRON_CLASS,
-              "transition-transform",
-              !expanded && "-rotate-90",
-            )}
-          />
-        </ThreadDetailsControl>
+      {headerButton ? (
+        props.headerAction ? (
+          <div className={THREAD_DETAILS_PANEL_SPLIT_GROUP_CLASS}>
+            {headerButton}
+            <span aria-hidden="true" className={THREAD_DETAILS_PANEL_SPLIT_SEPARATOR_CLASS} />
+            {props.headerAction}
+          </div>
+        ) : (
+          headerButton
+        )
       ) : null}
       {expanded ? (
         <ThreadLineageRowList
@@ -318,6 +354,8 @@ function RemoteSubagentRow(props: {
   readonly parentRef: ScopedThreadRef;
   readonly provider: ServerProvider | undefined;
   readonly anyInstanceBadge: boolean;
+  readonly onHide?: (() => void) | undefined;
+  readonly onRestore?: (() => void) | undefined;
 }) {
   const gt = useGT();
   const m = useMessages();
@@ -347,62 +385,115 @@ function RemoteSubagentRow(props: {
   });
   const opener = useLinkedThreadOpener(props.parentRef, remoteChild, title);
   const trigger = useSideThreadTrigger();
+  const trailingVisibilityClass = props.onHide
+    ? "group-hover:opacity-0 group-focus-within:opacity-0 pointer-coarse:opacity-0 [@media(hover:none)]:opacity-0"
+    : "";
+  const link = (
+    <Tooltip>
+      <TooltipTrigger
+        delay={200}
+        render={
+          <ThreadDetailsControl
+            size="sm"
+            variant="ghost"
+            part={props.onRestore ? "primary" : "row"}
+            {...(opener ? trigger(opener.open, { panel: opener.mode === "linked" }) : {})}
+          />
+        }
+      >
+        <ThreadRelationshipIcon
+          // The task's own driver here is only a "remote" label.
+          driver={props.provider?.driver}
+          provider={props.provider}
+          anyInstanceBadge={props.anyInstanceBadge}
+          fallbackIcon={BotIcon}
+          status={status}
+        />
+        <span className="min-w-0 flex-1">
+          <span className="block truncate text-left text-sm font-medium leading-4 text-foreground/85">
+            {title}
+          </span>
+        </span>
+        <span
+          className={cn(
+            "flex max-w-1/2 shrink-0 gap-1 text-2xs",
+            failed ? "text-destructive" : "text-muted-foreground",
+            trailingVisibilityClass,
+          )}
+        >
+          <span className="truncate">
+            <T>
+              on <Var>{remoteChild.label}</Var>
+            </T>
+          </span>
+          <span className="shrink-0 tabular-nums">
+            ·{" "}
+            {showElapsed ? (
+              <AgentElapsed agent={timing} compact />
+            ) : (
+              threadRelationshipStatusLabel(status, m)
+            )}
+          </span>
+        </span>
+      </TooltipTrigger>
+      <TooltipPopup side="left">
+        <LineageTooltipContent
+          title={title}
+          hint={
+            opener?.mode === "linked"
+              ? gt`Read the thread on ${{ label: remoteChild.label }}`
+              : gt`Open on ${{ label: remoteChild.label }}`
+          }
+        />
+      </TooltipPopup>
+    </Tooltip>
+  );
   return (
     <li className="group relative flex h-8 items-center rounded-lg">
-      <Tooltip>
-        <TooltipTrigger
-          delay={200}
-          render={
-            <ThreadDetailsControl
-              size="sm"
-              variant="ghost"
-              part="row"
-              {...(opener ? trigger(opener.open, { panel: opener.mode === "linked" }) : {})}
-            />
-          }
-        >
-          <ThreadRelationshipIcon
-            // The task's own driver here is only a "remote" label.
-            driver={props.provider?.driver}
-            provider={props.provider}
-            anyInstanceBadge={props.anyInstanceBadge}
-            fallbackIcon={BotIcon}
-            status={status}
-          />
-          <span className="min-w-0 flex-1">
-            <span className="block truncate text-left text-sm font-medium leading-4 text-foreground/85">
-              {title}
-            </span>
-          </span>
-          <span
-            className={`flex max-w-1/2 shrink-0 gap-1 text-2xs ${failed ? "text-destructive" : "text-muted-foreground"}`}
-          >
-            <span className="truncate">
-              <T>
-                on <Var>{remoteChild.label}</Var>
-              </T>
-            </span>
-            <span className="shrink-0 tabular-nums">
-              ·{" "}
-              {showElapsed ? (
-                <AgentElapsed agent={timing} compact />
-              ) : (
-                threadRelationshipStatusLabel(status, m)
-              )}
-            </span>
-          </span>
-        </TooltipTrigger>
-        <TooltipPopup side="left">
-          <LineageTooltipContent
-            title={title}
-            hint={
-              opener?.mode === "linked"
-                ? gt`Read the thread on ${{ label: remoteChild.label }}`
-                : gt`Open on ${{ label: remoteChild.label }}`
+      {props.onRestore ? (
+        <div className={THREAD_DETAILS_PANEL_SPLIT_GROUP_CLASS}>
+          {link}
+          <span aria-hidden="true" className={THREAD_DETAILS_PANEL_SPLIT_SEPARATOR_CLASS} />
+          <SharedTooltipTrigger
+            render={
+              <ThreadDetailsControl
+                size="sm"
+                variant="ghost"
+                part="secondary"
+                tone="muted"
+                aria-label={gt`Show in list`}
+                onClick={props.onRestore}
+              >
+                <EyeIcon aria-hidden className="size-3.5" />
+              </ThreadDetailsControl>
             }
+            label={gt`Show in list`}
+            side="left"
           />
-        </TooltipPopup>
-      </Tooltip>
+        </div>
+      ) : (
+        link
+      )}
+      {props.onHide ? (
+        <div className="pointer-events-none absolute right-1 top-1/2 z-10 -translate-y-1/2 opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100 pointer-coarse:pointer-events-auto pointer-coarse:opacity-100 [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:opacity-100">
+          <SharedTooltipTrigger
+            render={
+              <ThreadDetailsControl
+                size="icon-xs"
+                variant="ghost"
+                part="icon"
+                tone="muted"
+                aria-label={gt`Hide from list`}
+                onClick={props.onHide}
+              />
+            }
+            label={gt`Hide from list`}
+            side="left"
+          >
+            <EyeOffIcon aria-hidden className="size-3.5" />
+          </SharedTooltipTrigger>
+        </div>
+      ) : null}
     </li>
   );
 }
@@ -560,8 +651,17 @@ export function ThreadRelationshipsPanel(props: {
   const detachErrorToastId = useRef<string | null>(null);
   const [stoppingId, setStoppingId] = useState<string | null>(null);
   const [expandedPreviousKey, setExpandedPreviousKey] = useState<string | null>(null);
+  const [expandedHiddenKey, setExpandedHiddenKey] = useState<string | null>(null);
   const threadScopeKey = scopedThreadKey(ref);
   const previousExpanded = expandedPreviousKey === threadScopeKey;
+  const hiddenExpanded = expandedHiddenKey === threadScopeKey;
+  const hiddenByItemKey = useHiddenSubagentsStore(
+    (state) => state.byThreadKey[threadScopeKey] ?? EMPTY_HIDDEN_SUBAGENTS,
+  );
+  const hideSubagent = useHiddenSubagentsStore((state) => state.hideSubagent);
+  const hideSubagents = useHiddenSubagentsStore((state) => state.hideSubagents);
+  const restoreSubagent = useHiddenSubagentsStore((state) => state.restoreSubagent);
+  const restoreAllSubagents = useHiddenSubagentsStore((state) => state.restoreAllSubagents);
   // Derive graphs after hooks to preserve their compiler cache.
   const providers = providersByEnvironment.get(props.environmentId);
   const derivedProviderEntries = deriveProviderInstanceEntries(providers ?? []);
@@ -687,10 +787,11 @@ export function ThreadRelationshipsPanel(props: {
       return subagent?.origin === "app_owned" && !liveShellIds.has(threadId);
     });
   // Idle children are omitted from the shell. Load the family once an omitted child row is visible
-  // (typically when Previous agents is expanded).
+  // (typically when Previous agents or Hidden agents is expanded).
   const family = useEnvironmentQuery(
     props.showLineage &&
-      (hasOmittedAppOwnedChild(active) || (previousExpanded && hasOmittedAppOwnedChild(previous)))
+      (hasOmittedAppOwnedChild(active) ||
+        ((previousExpanded || hiddenExpanded) && hasOmittedAppOwnedChild(previous)))
       ? orchestrationEnvironment.threadFamily({
           environmentId: props.environmentId,
           input: { threadId: props.threadId },
@@ -701,17 +802,92 @@ export function ThreadRelationshipsPanel(props: {
     (family.data?.threads ?? []).map((thread) => [thread.id, thread]),
   );
   const reopened = useReopenedRemoteTasks(ref);
-  const { remoteActive = [], remotePrevious = [] } = groupBy(
+  const remoteSubagentShells = useRemoteSubagentShells(ref);
+  const latestRemoteSubagents = selectLatestRemoteSubagents(
     (projection?.subagents ?? [])
       .filter((agent): agent is RemoteSubagent => agent.remoteChild !== undefined)
       // A reopened task runs again; its recorded times belong to the earlier run.
-      .map((remote) => ({
-        remote: reopened.has(remote.id)
+      .map((remote) =>
+        reopened.has(remote.id)
           ? { ...remote, status: "running" as const, startedAt: null }
           : remote,
-      })),
+      ),
+  );
+  const { remoteActive = [], remotePrevious = [] } = groupBy(
+    latestRemoteSubagents.map((remote) => ({ remote })),
     ({ remote }) => (isFinishedAgentStatus(remote.status) ? "remotePrevious" : "remoteActive"),
   );
+  const assessLineageRowVisibility = (row: LineageRow): SubagentVisibilityAssessment => {
+    if ("remote" in row) {
+      const remoteShell =
+        remoteSubagentShells.get(remoteSubagentChildKey(row.remote.remoteChild)) ?? null;
+      return evaluateSubagentVisibility({
+        itemKey: hiddenSubagentRemoteKey(row.remote.remoteChild),
+        status: row.remote.status,
+        origin: row.remote.origin,
+        driver: row.remote.driver,
+        isRemote: true,
+        isReopenedRemote: reopened.has(row.remote.id),
+        subagent: row.remote,
+        childShell: remoteShell,
+      });
+    }
+    const node = graph.nodes.get(row.threadId);
+    const childThread =
+      (liveShellIds.has(row.threadId) ? node?.thread : familyShellById.get(row.threadId)) ??
+      node?.thread ??
+      null;
+    const projectedAgent = subagentsByThreadId.get(row.threadId);
+    const workflowGroup =
+      projectedAgent === undefined ? undefined : workflowGroupsById.get(projectedAgent.id);
+    const agent = workflowGroup
+      ? projectedAgent
+      : (reconcileProjectedSubagent(projectedAgent, childThread) ?? undefined);
+    const rowStatus = threadRelationshipRowStatus(graph, row);
+    const workflowSubtreeActive =
+      workflowGroup !== undefined &&
+      [
+        ...workflowGroup.phases.flatMap((phase) => phase.members),
+        ...workflowGroup.unphasedMembers,
+      ].some((member) => isOrchestrationV2WorkActive(normalizeSubagentStatus(member.status)));
+    return evaluateSubagentVisibility({
+      itemKey: hiddenSubagentThreadKey(row.threadId),
+      status: workflowGroup?.workflow.status ?? agent?.status ?? rowStatus,
+      origin: agent?.origin,
+      driver: agent?.driver ?? projectedAgent?.driver,
+      subtreeActive: workflowSubtreeActive,
+      subagent: agent ?? projectedAgent,
+      childShell: childThread,
+    });
+  };
+  const visibilityByItemKey = new Map<string, SubagentVisibilityAssessment>();
+  const visiblePreviousRows: LineageRow[] = [];
+  const hiddenPreviousRows: LineageRow[] = [];
+  const batchHideableFingerprints: SubagentVisibilityFingerprint[] = [];
+  for (const row of [...previous, ...remotePrevious]) {
+    const assessment = assessLineageRowVisibility(row);
+    visibilityByItemKey.set(assessment.fingerprint.itemKey, assessment);
+    if (
+      isHiddenEntryEffective(
+        hiddenByItemKey[assessment.fingerprint.itemKey],
+        assessment.fingerprint,
+      )
+    ) {
+      hiddenPreviousRows.push(row);
+    } else {
+      visiblePreviousRows.push(row);
+      if (assessment.isDefinitivelyFinished) {
+        batchHideableFingerprints.push(assessment.fingerprint);
+      }
+    }
+  }
+  const hideFinishedLabel = gt`${plural(
+    { count: batchHideableFingerprints.length },
+    {
+      one: part`Hide ${{ count: batchHideableFingerprints.length }} finished agent`,
+      other: part`Hide ${{ count: batchHideableFingerprints.length }} finished agents`,
+    },
+  )}`;
   const groups: ReadonlyArray<{
     id: string;
     label: string | null;
@@ -723,7 +899,7 @@ export function ThreadRelationshipsPanel(props: {
     {
       id: "previous",
       label: gt`Previous agents`,
-      rows: [...previous, ...remotePrevious],
+      rows: visiblePreviousRows,
       expanded: previousExpanded,
     },
   ];
@@ -867,7 +1043,10 @@ export function ThreadRelationshipsPanel(props: {
         ? null
         : (graph.nodes.get(mergeTargetThreadId)?.thread?.title ?? null);
 
-  const renderRelationshipRow = ({ threadId, edge }: ThreadRelationshipWalkRow) => {
+  const renderRelationshipRow = (
+    { threadId, edge }: ThreadRelationshipWalkRow,
+    options?: { readonly hidden?: boolean },
+  ) => {
     const node = graph.nodes.get(threadId);
     // The family read is fresher than an archived snapshot's copy of an omitted child.
     const childThread =
@@ -877,6 +1056,9 @@ export function ThreadRelationshipsPanel(props: {
     const isSubagent = edge.kind === "subagent";
     const isMergeTarget = threadId === mergeTargetThreadId;
     const isParent = isParentThreadRelationship(edge, props.threadId);
+    const isHiddenRow = options?.hidden === true;
+    const itemKey = hiddenSubagentThreadKey(threadId);
+    const visibility = isSubagent && !isParent ? visibilityByItemKey.get(itemKey) : undefined;
     const rowStatus =
       (isParent && threadId === parentRef?.threadId
         ? (node?.thread?.activityRunStatus ?? parentNativeStatus)
@@ -929,9 +1111,16 @@ export function ThreadRelationshipsPanel(props: {
       workflowGroup?.workflow.status === "running" &&
       agent?.origin === "provider_native" &&
       providerDriver === "claudeAgent";
-    const trailingVisibilityClass = (workflowGroup ? canStopWorkflow : canStop)
-      ? "group-hover:opacity-0 group-focus-within:opacity-0 pointer-coarse:opacity-0 [@media(hover:none)]:opacity-0"
-      : "";
+    const canHideRow =
+      !isHiddenRow &&
+      !(workflowGroup ? canStopWorkflow : canStop) &&
+      visibility?.canManuallyHide === true;
+    const trailingVisibilityClass =
+      workflowGroup && isHiddenRow
+        ? "opacity-0"
+        : (workflowGroup ? canStopWorkflow : canStop) || canHideRow
+          ? "group-hover:opacity-0 group-focus-within:opacity-0 pointer-coarse:opacity-0 [@media(hover:none)]:opacity-0"
+          : "";
     const project = projects.find((project) => project.id === childThread?.projectId);
     const isSideChat = node?.thread?.lineage.sideChat === true && !isParent;
     const hint = relationshipHint(edge, props.threadId, isSideChat, m);
@@ -1006,7 +1195,7 @@ export function ThreadRelationshipsPanel(props: {
             <ThreadDetailsControl
               size="sm"
               variant="ghost"
-              part={workflowGroup ? "primary" : "row"}
+              part={workflowGroup || isHiddenRow ? "primary" : "row"}
               {...openProps}
             />
           }
@@ -1030,6 +1219,10 @@ export function ThreadRelationshipsPanel(props: {
             openSideThreadRow(memberThreadId as ThreadId, intent)
           }
           onStop={canStopWorkflow ? () => void stopWorkflow(agent.id) : undefined}
+          onHide={
+            canHideRow && visibility ? () => hideSubagent(ref, visibility.fingerprint) : undefined
+          }
+          onRestore={isHiddenRow ? () => restoreSubagent(ref, itemKey) : undefined}
           stopping={stoppingId === agent.id}
           stopDisabled={stoppingId !== null}
           header={relationshipLink}
@@ -1092,6 +1285,27 @@ export function ThreadRelationshipsPanel(props: {
               {threadRelationshipStatusLabel(rowStatus, m)}
             </span>
           </div>
+        ) : isHiddenRow ? (
+          <div className={THREAD_DETAILS_PANEL_SPLIT_GROUP_CLASS}>
+            {relationshipLink}
+            <span aria-hidden="true" className={THREAD_DETAILS_PANEL_SPLIT_SEPARATOR_CLASS} />
+            <SharedTooltipTrigger
+              render={
+                <ThreadDetailsControl
+                  size="sm"
+                  variant="ghost"
+                  part="secondary"
+                  tone="muted"
+                  aria-label={gt`Show in list`}
+                  onClick={() => restoreSubagent(ref, itemKey)}
+                >
+                  <EyeIcon aria-hidden className="size-3.5" />
+                </ThreadDetailsControl>
+              }
+              label={gt`Show in list`}
+              side="left"
+            />
+          </div>
         ) : (
           relationshipLink
         )}
@@ -1123,6 +1337,25 @@ export function ThreadRelationshipsPanel(props: {
               )}
             </SharedTooltipTrigger>
           </div>
+        ) : canHideRow && visibility ? (
+          <div className="pointer-events-none absolute right-1 top-1/2 z-10 -translate-y-1/2 opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100 pointer-coarse:pointer-events-auto pointer-coarse:opacity-100 [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:opacity-100">
+            <SharedTooltipTrigger
+              render={
+                <ThreadDetailsControl
+                  size="icon-xs"
+                  variant="ghost"
+                  part="icon"
+                  tone="muted"
+                  aria-label={gt`Hide from list`}
+                  onClick={() => hideSubagent(ref, visibility.fingerprint)}
+                />
+              }
+              label={gt`Hide from list`}
+              side="left"
+            >
+              <EyeOffIcon aria-hidden className="size-3.5" />
+            </SharedTooltipTrigger>
+          </div>
         ) : null}
       </li>
     );
@@ -1133,7 +1366,10 @@ export function ThreadRelationshipsPanel(props: {
     previous.length > 0 ||
     remoteActive.length > 0 ||
     remotePrevious.length > 0 ||
+    hiddenPreviousRows.length > 0 ||
     hasProjectionSubagents;
+  const hasMoreMenu =
+    canDetach || batchHideableFingerprints.length > 0 || hiddenPreviousRows.length > 0;
 
   return (
     <TooltipProvider>
@@ -1149,7 +1385,7 @@ export function ThreadRelationshipsPanel(props: {
           showHeading={
             hasSubagents ||
             runningCount > 0 ||
-            canDetach ||
+            hasMoreMenu ||
             related.length > 0 ||
             active.length > 0 ||
             remoteActive.length > 0 ||
@@ -1157,7 +1393,7 @@ export function ThreadRelationshipsPanel(props: {
           }
           data-thread-relationships-panel
           actions={
-            hasSubagents || canDetach ? (
+            hasSubagents || hasMoreMenu ? (
               <div className="flex items-center gap-0.5">
                 {hasSubagents ? (
                   <SharedTooltipTrigger
@@ -1176,7 +1412,7 @@ export function ThreadRelationshipsPanel(props: {
                     <PanelRightIcon className="size-3.5" />
                   </SharedTooltipTrigger>
                 ) : null}
-                {canDetach ? (
+                {hasMoreMenu ? (
                   <Menu>
                     <MenuTrigger
                       render={
@@ -1192,10 +1428,28 @@ export function ThreadRelationshipsPanel(props: {
                       <MoreHorizontalIcon className="size-3.5" />
                     </MenuTrigger>
                     <MenuPopup align="end" className="min-w-60 max-w-(--available-width)">
-                      <MenuItem onClick={() => void detach()}>
-                        <UnplugIcon className="size-3.5" />
-                        <T>Disconnect agent session</T>
-                      </MenuItem>
+                      {batchHideableFingerprints.length > 0 ? (
+                        <MenuItem onClick={() => hideSubagents(ref, batchHideableFingerprints)}>
+                          <EyeOffIcon className="size-3.5" />
+                          {hideFinishedLabel}
+                        </MenuItem>
+                      ) : null}
+                      {hiddenPreviousRows.length > 0 ? (
+                        <MenuItem onClick={() => restoreAllSubagents(ref)}>
+                          <EyeIcon className="size-3.5" />
+                          <T>Show all hidden agents</T>
+                        </MenuItem>
+                      ) : null}
+                      {canDetach &&
+                      (batchHideableFingerprints.length > 0 || hiddenPreviousRows.length > 0) ? (
+                        <MenuSeparator />
+                      ) : null}
+                      {canDetach ? (
+                        <MenuItem onClick={() => void detach()}>
+                          <UnplugIcon className="size-3.5" />
+                          <T>Disconnect agent session</T>
+                        </MenuItem>
+                      ) : null}
                     </MenuPopup>
                   </Menu>
                 ) : null}
@@ -1216,10 +1470,89 @@ export function ThreadRelationshipsPanel(props: {
             <ThreadLineageGroup
               key={`${threadScopeKey}:${group.id}`}
               {...group}
+              headerAction={
+                group.id === "previous" && batchHideableFingerprints.length > 0 ? (
+                  <SharedTooltipTrigger
+                    render={
+                      <ThreadDetailsControl
+                        size="sm"
+                        variant="ghost"
+                        part="secondary"
+                        tone="muted"
+                        aria-label={hideFinishedLabel}
+                        onClick={() => hideSubagents(ref, batchHideableFingerprints)}
+                      >
+                        <EyeOffIcon aria-hidden className="size-3.5" />
+                      </ThreadDetailsControl>
+                    }
+                    label={hideFinishedLabel}
+                    side="left"
+                  />
+                ) : undefined
+              }
               onExpandedChange={
                 group.id === "previous"
                   ? (expanded) => setExpandedPreviousKey(expanded ? threadScopeKey : null)
                   : undefined
+              }
+            >
+              {(visibleRows) =>
+                visibleRows.map((row) => {
+                  if ("remote" in row) {
+                    const assessment = visibilityByItemKey.get(
+                      hiddenSubagentRemoteKey(row.remote.remoteChild),
+                    );
+                    return (
+                      <RemoteSubagentRow
+                        key={row.remote.id}
+                        agent={row.remote}
+                        parentRef={ref}
+                        // Its provider instance belongs to the environment it runs in.
+                        provider={providersByEnvironment
+                          .get(row.remote.remoteChild.environmentId)
+                          ?.find((entry) => entry.instanceId === row.remote.providerInstanceId)}
+                        anyInstanceBadge={hasInstanceBadge(providerEntries)}
+                        onHide={
+                          assessment?.canManuallyHide
+                            ? () => hideSubagent(ref, assessment.fingerprint)
+                            : undefined
+                        }
+                      />
+                    );
+                  }
+                  return renderRelationshipRow(row);
+                })
+              }
+            </ThreadLineageGroup>
+          ))}
+          {hiddenPreviousRows.length > 0 ? (
+            <ThreadLineageGroup
+              key={`${threadScopeKey}:hidden`}
+              icon={EyeOffIcon}
+              tone="muted"
+              label={gt`Hidden agents`}
+              rows={hiddenPreviousRows}
+              expanded={hiddenExpanded}
+              onExpandedChange={(expanded) =>
+                setExpandedHiddenKey(expanded ? threadScopeKey : null)
+              }
+              headerAction={
+                <SharedTooltipTrigger
+                  render={
+                    <ThreadDetailsControl
+                      size="sm"
+                      variant="ghost"
+                      part="secondary"
+                      tone="muted"
+                      aria-label={gt`Show all hidden agents`}
+                      onClick={() => restoreAllSubagents(ref)}
+                    >
+                      <EyeIcon aria-hidden className="size-3.5" />
+                    </ThreadDetailsControl>
+                  }
+                  label={gt`Show all hidden agents`}
+                  side="left"
+                />
               }
             >
               {(visibleRows) =>
@@ -1229,19 +1562,21 @@ export function ThreadRelationshipsPanel(props: {
                       key={row.remote.id}
                       agent={row.remote}
                       parentRef={ref}
-                      // Its provider instance belongs to the environment it runs in.
                       provider={providersByEnvironment
                         .get(row.remote.remoteChild.environmentId)
                         ?.find((entry) => entry.instanceId === row.remote.providerInstanceId)}
                       anyInstanceBadge={hasInstanceBadge(providerEntries)}
+                      onRestore={() =>
+                        restoreSubagent(ref, hiddenSubagentRemoteKey(row.remote.remoteChild))
+                      }
                     />
                   ) : (
-                    renderRelationshipRow(row)
+                    renderRelationshipRow(row, { hidden: true })
                   ),
                 )
               }
             </ThreadLineageGroup>
-          ))}
+          ) : null}
         </ThreadDetailsSection>
       ) : null}
       {sideChatsVisible ? (
@@ -1258,7 +1593,7 @@ export function ThreadRelationshipsPanel(props: {
             rows={sideChats}
             expanded
           >
-            {(visibleRows) => visibleRows.map(renderRelationshipRow)}
+            {(visibleRows) => visibleRows.map((row) => renderRelationshipRow(row))}
           </ThreadLineageGroup>
         </ThreadDetailsSection>
       ) : null}

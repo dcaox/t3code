@@ -3756,7 +3756,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
           if (turnInput.resume) return [];
           const text = trimMessageText(
             yield* providerMessageTextWithAttachmentPaths({
-              text: turnInput.message.text,
+              text: ProviderAdapter.withCurrentTaskSnapshot(turnInput),
               attachments: turnInput.message.attachments,
               resolveAttachmentPath: host.resolveAttachmentPath,
               resolveExtractedTextPath: host.resolveExtractedTextPath,
@@ -4881,7 +4881,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
               }
               const text = trimMessageText(
                 yield* providerMessageTextWithAttachmentPaths({
-                  text: steerInput.message.text,
+                  text: ProviderAdapter.withCurrentTaskSnapshot(steerInput),
                   attachments: steerInput.message.attachments,
                   resolveAttachmentPath: host.resolveAttachmentPath,
                   resolveExtractedTextPath: host.resolveExtractedTextPath,

@@ -10233,7 +10233,10 @@ describe("AcpAdapterV2", () => {
                 ordinal,
                 messageText: input.text,
               }),
-              appContext: [{ key: "mcp_app_item-1", text: input.note, updatedAt: noteSetAt }],
+              appContext: [
+                { key: "mcp_app_item-1", text: input.note, updatedAt: noteSetAt },
+                { key: "t3_current_task_0", text: "current scope", delivery: "current" },
+              ],
             });
             const events = Array.from(
               yield* runtime.events.pipe(
@@ -10314,6 +10317,7 @@ describe("AcpAdapterV2", () => {
         });
         assert.equal(slashTurn.status, "completed");
         assert.notInclude(slashTurn.prompt, "external_mcp_app_item-1");
+        assert.notInclude(slashTurn.prompt, "external_t3_current_task_0");
 
         const deliveredTurn = yield* runTurn({
           text: "What did the app report?",
@@ -10328,6 +10332,11 @@ describe("AcpAdapterV2", () => {
           note: "Created Jira issue PROJ-42",
         });
         assert.notInclude(unchangedTurn.prompt, "external_mcp_app_item-1");
+        // An unreported provider compaction can drop the earlier task snapshot.
+        assert.include(
+          unchangedTurn.prompt,
+          "<external_t3_current_task_0>current scope</external_t3_current_task_0>",
+        );
 
         const changedTurn = yield* runTurn({
           text: "Updated check",

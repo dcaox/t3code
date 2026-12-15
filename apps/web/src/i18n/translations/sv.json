@@ -15867,7 +15867,16 @@
   "e05df18a60c4310e": "Delad policy",
   "1a242d5421628927": "Styr om bakgrundsarbete får köras efter att ett prenumererat intervall har utlösts.",
   "77fdf9a4e5c0285d": "Uppdatera status för fjärrgrenar i bakgrunden.",
-  "f611fca39aa67e8f": [["count", "plural", { "one": "sekund", "other": "sekunder" }]],
+  "f611fca39aa67e8f": [
+    [
+      "count",
+      "plural",
+      {
+        "one": "sekund",
+        "other": "sekunder"
+      }
+    ]
+  ],
   "ec045fc4902f8611": "Intervall för leverantörshälsa",
   "bae66b38e31db722": "Uppdatera leverantörernas tillgänglighet, versioner och autentiseringsstatus. Uppdateringar av modellkatalogen följer leverantörens uppdateringskontroller.",
   "4105164e21ea3baf": "Strömövervakning av värd",
@@ -18530,8 +18539,6 @@
   "6a7f69bef2f46ade": ["om ", ["hours"], " h"],
   "1f2255cd761b5a11": ["om ", ["days"], " d"],
   "c234d189cb320d47": "Aldrig körd",
-  "fc52382a95ac165d": "Körs",
-  "5ff891d376a6312e": "Lyckades",
   "3151fa577f0a6433": "Misslyckades",
   "dd23ffb4bc888868": "Urklipps-API:t är inte tillgängligt vid kopiering av webhook-URL:en.",
   "8a239b0b1a372440": "Kunde inte kopiera webhook-URL:en till urklipp.",
@@ -23262,5 +23269,77 @@
   "020d18c320e5dd3f": "Flytta ned",
   "f706aecb14cff5d5": ["Indata: ", ["tokens"], ", ", ["cached"], " cachade"],
   "4dfea773d58f15a8": ["Indata: ", ["tokens"]],
-  "a9de1f058a7e1f55": ["Utdata: ", ["tokens"]]
+  "a9de1f058a7e1f55": ["Utdata: ", ["tokens"]],
+  "1f4dedab7e6dbb2e": "Visa i listan",
+  "112a9a916ba14122": "Dölj från listan",
+  "f53a5a961934f9b4": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Dölj ", ["count"], " avslutad agent"],
+        "other": ["Dölj ", ["count"], " avslutade agenter"]
+      }
+    ]
+  ],
+  "f5b17663fa240d6b": "Dolda agenter",
+  "801c679f70f17d37": "Visa alla dolda agenter",
+  "96ba5d3b39cba03a": "Visa alla dolda agenter",
+  "f36a77e3be9cd2ea": "Alla underagenter är dolda från den här listan",
+  "ac7a2928d93eef93": "Dolda agenter",
+  "09fc3237c10900f5": "Dölj avslutade",
+  "53850ba1eed411cd": "Kontrollskript",
+  "9ff21ec4814dfa6c": "Skickad",
+  "8af6c0fc6a33babf": "Utskicket accepterat; status för den kopplade tråden är inte tillgänglig.",
+  "b76b112caf9385e5": [
+    "Senast skickad ",
+    {
+      "t": "ScheduledRelativeLabel",
+      "i": 1
+    }
+  ],
+  "7fcf45a0b2ab2969": "Tråd behöver godkännande",
+  "bdf4fa318c7ac2be": "Den kopplade tråden väntar just nu på godkännande.",
+  "0c2fad637f72c5de": "Tråd behöver svar",
+  "2c8169b86689118e": "Den kopplade tråden väntar just nu på svar.",
+  "1a1d93c88dd2cac3": "Tråd i kö",
+  "c6a42ce0e1b8c304": "Den kopplade tråden har just nu en körning i kö.",
+  "a0f1e02df60812c3": "Tråd väntar",
+  "b84094ed3a31f939": "Den kopplade tråden väntar just nu på pågående arbete.",
+  "92444e8afb90884d": "Tråd körs",
+  "990da2b66e1f94fc": "Den kopplade tråden körs just nu.",
+  "08c0caca7c9d921f": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Tråd: ", ["count"], " bakgrundsuppgift"],
+        "other": ["Tråd: ", ["count"], " bakgrundsuppgifter"]
+      }
+    ]
+  ],
+  "78681a90a20b4b4c": "Den kopplade tråden har just nu pågående bakgrundsuppgifter.",
+  "0fb3531a1e107b56": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Tråd: ", ["count"], " underagent körs"],
+        "other": ["Tråd: ", ["count"], " underagenter körs"]
+      }
+    ]
+  ],
+  "dc89a5a458bb5baf": "Den kopplade tråden har just nu underagenter som körs.",
+  "cfa637ccd9703bfe": "Tråd: fjärrarbete aktivt",
+  "fa532c0d37c38bba": "Den kopplade tråden har fortfarande aktivt fjärrarbete.",
+  "955b7697fc116f28": "Trådens senaste omgång misslyckades",
+  "f13665892b6c0720": "Den kopplade trådens senaste synliga omgång misslyckades.",
+  "c9d47dccfb63de3d": "Trådens senaste omgång avbröts",
+  "5b16be026538d7bf": "Den kopplade trådens senaste synliga omgång avbröts.",
+  "a027d45a7b33b8fb": "Trådens senaste omgång annullerades",
+  "4c12cc004416e3f7": "Den kopplade trådens senaste synliga omgång annullerades.",
+  "04c792e0088784a9": "Skickar",
+  "6146e2e81d4788d8": "Utskicket accepterat; öppna måltråden för att kontrollera körstatus.",
+  "e48664b32aea7f07": "Utskicket accepterat; öppna den kopplade tråden för att bekräfta slutförande.",
+  "8b9d5869c779e12d": "Skickar till måltråden."
 }

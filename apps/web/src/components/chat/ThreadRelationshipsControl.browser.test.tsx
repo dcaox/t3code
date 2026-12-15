@@ -18,6 +18,7 @@ const state = vi.hoisted(() => ({
   commandSucceeds: false,
   relatedShells: [] as unknown[],
   remoteShells: new Map<string, { title: string }>(),
+  remoteSubagentShells: new Map<string, unknown>(),
   connectedEnvironment: null as EnvironmentId | null,
   family: null as OrchestrationV2ThreadFamily | null,
   familyQuery: {},
@@ -65,6 +66,7 @@ vi.mock(import("@effect/atom-react"), async (original) => ({
 
 vi.mock(import("../../state/entities"), () => ({
   useReopenedRemoteTasks: () => new Set(),
+  useRemoteSubagentShells: (() => state.remoteSubagentShells) as never,
   useQuietThreadShell: ((ref: { environmentId: EnvironmentId; threadId: ThreadId } | null) =>
     ref ? (state.remoteShells.get(`${ref.environmentId}/${ref.threadId}`) ?? null) : null) as never,
   useQuietThreadProjection: ((ref: unknown) =>
@@ -108,6 +110,7 @@ import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { render } from "../../../test/render";
 import { isMacPlatform } from "../../lib/utils";
 import { selectThreadRightPanelState, useRightPanelStore } from "../../rightPanelStore";
+import { useHiddenSubagentsStore } from "../../hiddenSubagentsStore";
 import { makeThreadProjectionFixture } from "../../test-fixtures";
 import { ToastProvider } from "../ui/toast";
 import { ThreadRelationshipsPanel } from "./ThreadRelationshipsControl";
@@ -117,9 +120,11 @@ const threadId = ThreadId.make("fork");
 
 function setup() {
   useRightPanelStore.setState(useRightPanelStore.getInitialState());
+  useHiddenSubagentsStore.setState(useHiddenSubagentsStore.getInitialState());
   state.commandSucceeds = false;
   state.relatedShells = [];
   state.remoteShells.clear();
+  state.remoteSubagentShells = new Map();
   state.connectedEnvironment = null;
   state.family = null;
   state.providers = new Map();
@@ -279,4 +284,170 @@ it("opens an idle child beside the thread, and in its place with the modifier", 
     expect(screen.router?.state.location.pathname).toBe("/local/omitted-child"),
   );
   expect(panel().surfaces).toHaveLength(1);
+});
+
+it("hides only definitively finished agents in batch, allows manual hide/restore, and auto-reveals on reuse", async () => {
+  setup();
+  const projection = makeThreadProjectionFixture();
+  const environmentId = EnvironmentId.make("local");
+  const nativeStoppedId = ThreadId.make("native-stopped");
+  const codexNativeCompletedId = ThreadId.make("codex-native-completed");
+  const reviewerId = ThreadId.make("reviewer-idle");
+  const runningId = ThreadId.make("active-worker");
+  const baseSubagents = [
+    {
+      id: NodeId.make("agent-running"),
+      threadId: projection.thread.id,
+      runId: null,
+      parentNodeId: NodeId.make("parent"),
+      origin: "app_owned" as const,
+      createdBy: "agent" as const,
+      driver: "codex" as const,
+      providerInstanceId: projection.thread.providerInstanceId,
+      providerThreadId: null,
+      childThreadId: runningId,
+      nativeTaskRef: null,
+      prompt: "Implement change",
+      title: "Active worker",
+      model: null,
+      status: "running" as const,
+      result: null,
+      startedAt: projection.thread.updatedAt,
+      completedAt: null,
+      updatedAt: projection.thread.updatedAt,
+    },
+    {
+      id: NodeId.make("agent-native-stopped"),
+      threadId: projection.thread.id,
+      runId: null,
+      parentNodeId: NodeId.make("parent"),
+      origin: "provider_native" as const,
+      createdBy: "provider" as const,
+      driver: "codex" as const,
+      providerInstanceId: projection.thread.providerInstanceId,
+      providerThreadId: null,
+      childThreadId: nativeStoppedId,
+      nativeTaskRef: null,
+      prompt: "Read files",
+      title: "Stopped native helper",
+      model: null,
+      status: "cancelled" as const,
+      result: null,
+      startedAt: null,
+      completedAt: projection.thread.updatedAt,
+      updatedAt: projection.thread.updatedAt,
+    },
+    {
+      id: NodeId.make("agent-codex-native-completed"),
+      threadId: projection.thread.id,
+      runId: null,
+      parentNodeId: NodeId.make("parent"),
+      origin: "provider_native" as const,
+      createdBy: "provider" as const,
+      driver: "codex" as const,
+      providerInstanceId: projection.thread.providerInstanceId,
+      providerThreadId: null,
+      childThreadId: codexNativeCompletedId,
+      nativeTaskRef: null,
+      prompt: "Explore codebase",
+      title: "Resumable codex native",
+      model: null,
+      status: "completed" as const,
+      result: null,
+      startedAt: null,
+      completedAt: projection.thread.updatedAt,
+      updatedAt: projection.thread.updatedAt,
+    },
+    {
+      id: NodeId.make("agent-reviewer"),
+      threadId: projection.thread.id,
+      runId: null,
+      parentNodeId: NodeId.make("parent"),
+      origin: "app_owned" as const,
+      createdBy: "agent" as const,
+      driver: "codex" as const,
+      providerInstanceId: projection.thread.providerInstanceId,
+      providerThreadId: null,
+      childThreadId: reviewerId,
+      nativeTaskRef: null,
+      prompt: "Review diff",
+      title: "Reusable reviewer",
+      model: null,
+      status: "completed" as const,
+      result: null,
+      startedAt: null,
+      completedAt: projection.thread.updatedAt,
+      updatedAt: projection.thread.updatedAt,
+    },
+  ];
+  state.projection = { ...projection, subagents: baseSubagents };
+
+  await using screen = await render(
+    <ThreadRelationshipsPanel
+      environmentId={environmentId}
+      threadId={projection.thread.id}
+      showLineage
+      showSideChats
+    />,
+  );
+
+  // Batch hide only hides the stopped native agent, keeping active, resumable codex native, and reusable reviewer visible.
+  await screen.getByRole("button", { name: "Hide 1 finished agent" }).click();
+  await expect.element(screen.getByRole("button", { name: /^Active worker/ })).toBeVisible();
+  await expect.element(screen.getByRole("button", { name: /Hidden agents/ })).toBeVisible();
+
+  await screen.getByRole("button", { name: /Previous agents/ }).click();
+  await expect.element(screen.getByRole("button", { name: /^Reusable reviewer/ })).toBeVisible();
+  await expect
+    .element(screen.getByRole("button", { name: /^Resumable codex native/ }))
+    .toBeVisible();
+  await expect
+    .element(screen.getByRole("button", { name: /^Stopped native helper/ }))
+    .not.toBeInTheDocument();
+
+  // Manually hide the reusable reviewer, then restore only the stopped helper individually.
+  const reviewerRow = screen.getByRole("listitem").filter({ hasText: "Reusable reviewer" });
+  await reviewerRow.hover();
+  await reviewerRow.getByRole("button", { name: "Hide from list" }).click();
+  await expect
+    .element(screen.getByRole("button", { name: /^Reusable reviewer/ }))
+    .not.toBeInTheDocument();
+
+  await screen.getByRole("button", { name: /Hidden agents/ }).click();
+  await expect
+    .element(screen.getByRole("button", { name: /^Stopped native helper/ }))
+    .toBeVisible();
+  await expect.element(screen.getByRole("button", { name: /^Reusable reviewer/ })).toBeVisible();
+
+  await screen
+    .getByRole("listitem")
+    .filter({ hasText: "Stopped native helper" })
+    .getByRole("button", { name: "Show in list" })
+    .click();
+  await expect.element(screen.getByRole("button", { name: /Previous agents/ })).toBeVisible();
+
+  // Reusing the still-hidden reviewer (a newer follow-up subagent record) auto-reveals it.
+  state.projection = {
+    ...projection,
+    subagents: [
+      ...baseSubagents,
+      {
+        ...baseSubagents[3]!,
+        id: NodeId.make("agent-reviewer-followup"),
+        status: "running" as const,
+      },
+    ],
+  };
+  await screen.rerender(
+    <ThreadRelationshipsPanel
+      environmentId={environmentId}
+      threadId={projection.thread.id}
+      showLineage
+      showSideChats
+    />,
+  );
+  await expect.element(screen.getByRole("button", { name: /^Reusable reviewer/ })).toBeVisible();
+  await expect
+    .element(screen.getByRole("button", { name: /Hidden agents/ }))
+    .not.toBeInTheDocument();
 });

@@ -612,6 +612,8 @@ export interface ProviderAdapterV2TurnInput {
   readonly appContext?: ReadonlyArray<{
     readonly key: string;
     readonly text: string;
+    /** Only server-generated task snapshots travel on each eligible prompt, even after silent compaction. */
+    readonly delivery?: "current";
     /** ISO time the note was last set, so a resent note reads as earlier state, not news. */
     readonly updatedAt?: string;
   }>;
@@ -638,6 +640,20 @@ export function resumeTurnInput(
     resume: true,
     message: { messageId, text: "", attachments: [], createdBy: "user", creationSource: "server" },
   };
+}
+
+/** Text-only providers have no additionalContext channel. Keep notes out of command parsing. */
+export function withCurrentTaskSnapshot(
+  input: Pick<ProviderAdapterV2SteerInput, "message" | "appContext">,
+): string {
+  const text = input.message.text;
+  if (text.trimStart().startsWith("/")) return text;
+  const notes = input.appContext?.filter((entry) => entry.delivery === "current");
+  if (!notes?.length) return text;
+  return [
+    ...notes.map((note) => `<external_${note.key}>${note.text}</external_${note.key}>`),
+    text,
+  ].join("\n\n");
 }
 
 export interface ProviderAdapterV2SteerInput {

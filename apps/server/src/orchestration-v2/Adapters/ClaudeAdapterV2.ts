@@ -3872,7 +3872,9 @@ const unseenClaudeAppContext = (
   seen: ReadonlyMap<string, string> | undefined,
 ): ClaudeAppContext => {
   const digests = claudeAppContextDigests(appContext);
-  return appContext.filter((entry) => seen?.get(entry.key) !== digests.get(entry.key));
+  return appContext.filter(
+    (entry) => entry.delivery === "current" || seen?.get(entry.key) !== digests.get(entry.key),
+  );
 };
 
 // MCP app notes are app-written, so they go as quoted user input like Codex's untrusted context.

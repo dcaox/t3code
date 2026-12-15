@@ -2,6 +2,7 @@ import {
   EnvironmentId,
   ProjectId,
   ProviderInstanceId,
+  RunId,
   ScheduledTaskId,
   ThreadId,
   type ScheduledTask,
@@ -16,8 +17,10 @@ import { resolveSettingsScope, type SettingsScopeSearch } from "./settingsScope"
 import {
   changeDraftProject,
   matchesScheduledTaskScope,
+  resolveScheduledTaskRunDisplay,
   scheduleFromDraft,
   taskToDraft,
+  type ScheduledTaskRunThreadShell,
 } from "./scheduledTasksSettings.logic";
 
 const laptopId = EnvironmentId.make("laptop");
@@ -233,5 +236,328 @@ describe("webhook scheduled tasks", () => {
         filters: [{ id: "f1", path: "body.action", op: "in", value: " , " }],
       }),
     ).toBeNull();
+  });
+});
+
+describe("resolveScheduledTaskRunDisplay", () => {
+  const boundThreadId = ThreadId.make("bound-thread");
+  const baseTask: Pick<
+    ScheduledTask,
+    "lastRunStatus" | "lastRunAt" | "lastRunError" | "threadId" | "threadMode"
+  > = {
+    lastRunStatus: "succeeded",
+    lastRunAt: "2026-12-15T16:00:00.000Z",
+    lastRunError: null,
+    threadId: boundThreadId,
+    threadMode: "continue",
+  };
+
+  function makeShell(
+    overrides: Partial<Omit<ScheduledTaskRunThreadShell, "source">> & {
+      readonly source?: Partial<ScheduledTaskRunThreadShell["source"]>;
+    } = {},
+  ): ScheduledTaskRunThreadShell {
+    const { source, ...rest } = overrides;
+    return {
+      latestRun: {
+        runId: RunId.make("run-1"),
+        status: "completed",
+        requestedAt: "2026-12-15T16:00:01.000Z",
+        startedAt: "2026-12-15T16:00:02.000Z",
+        completedAt: "2026-12-15T16:00:10.000Z",
+        assistantMessageId: null,
+      },
+      blockedOnThreadWait: false,
+      hasPendingApprovals: false,
+      hasPendingUserInput: false,
+      pendingSubagentRequest: null,
+      pendingBackgroundTasks: [],
+      runningSubagentCount: 0,
+      remoteWorking: false,
+      ...rest,
+      source: {
+        status: "completed",
+        activityRunStatus: null,
+        activeRunId: null,
+        ...source,
+      },
+    };
+  }
+
+  it("preserves explicit never, dispatching, and failed task statuses over bound thread state", () => {
+    const completedShell = makeShell();
+    expect(
+      resolveScheduledTaskRunDisplay(
+        { ...baseTask, lastRunStatus: "never", lastRunAt: null },
+        completedShell,
+      ),
+    ).toMatchObject({
+      dispatch: { kind: "never", tone: "neutral", label: "Never run" },
+      boundThread: null,
+      dotTone: "neutral",
+    });
+
+    expect(
+      resolveScheduledTaskRunDisplay({ ...baseTask, lastRunStatus: "running" }, completedShell),
+    ).toMatchObject({
+      dispatch: {
+        kind: "dispatching",
+        tone: "info",
+        label: "Dispatching",
+        detail: "Dispatching to the target thread.",
+      },
+      boundThread: null,
+      dotTone: "info",
+    });
+
+    expect(
+      resolveScheduledTaskRunDisplay(
+        {
+          ...baseTask,
+          lastRunStatus: "failed",
+          lastRunError: "Gate script timed out after 30s.",
+        },
+        completedShell,
+      ),
+    ).toMatchObject({
+      dispatch: {
+        kind: "failed",
+        tone: "error",
+        label: "Failed",
+        detail: "Gate script timed out after 30s.",
+      },
+      boundThread: null,
+      dotTone: "error",
+    });
+  });
+
+  it("keeps unbound tasks and unavailable bound shells as neutral Dispatched", () => {
+    expect(
+      resolveScheduledTaskRunDisplay({ ...baseTask, threadId: null }, makeShell()),
+    ).toMatchObject({
+      dispatch: {
+        kind: "dispatched",
+        tone: "neutral",
+        label: "Dispatched",
+        detail: "Dispatch accepted; open the target thread to check run status.",
+      },
+      boundThread: null,
+      dotTone: "neutral",
+    });
+
+    expect(
+      resolveScheduledTaskRunDisplay({ ...baseTask, threadMode: "new_thread" }, makeShell()),
+    ).toMatchObject({
+      dispatch: { kind: "dispatched", tone: "neutral", label: "Dispatched" },
+      boundThread: null,
+      dotTone: "neutral",
+    });
+
+    expect(resolveScheduledTaskRunDisplay(baseTask, null)).toMatchObject({
+      dispatch: { kind: "dispatched", tone: "neutral", label: "Dispatched" },
+      boundThread: null,
+      dotTone: "neutral",
+    });
+  });
+
+  it("separates Dispatched from bound thread queued state", () => {
+    const queuedShell = makeShell({
+      source: { status: "queued" },
+      latestRun: {
+        runId: RunId.make("run-q"),
+        status: "queued",
+        requestedAt: "2026-12-15T16:00:01.000Z",
+        startedAt: null,
+        completedAt: null,
+        assistantMessageId: null,
+      },
+    });
+    expect(resolveScheduledTaskRunDisplay(baseTask, queuedShell)).toMatchObject({
+      dispatch: { kind: "dispatched", tone: "neutral", label: "Dispatched" },
+      boundThread: { kind: "queued", tone: "warning", label: "Thread queued" },
+      dotTone: "warning",
+    });
+
+    const queuedBehindActive = makeShell({
+      source: { status: "running", activityRunStatus: "running" },
+      latestRun: queuedShell.latestRun,
+    });
+    expect(resolveScheduledTaskRunDisplay(baseTask, queuedBehindActive)).toMatchObject({
+      dispatch: { kind: "dispatched", tone: "neutral", label: "Dispatched" },
+      boundThread: { kind: "queued", tone: "warning", label: "Thread queued" },
+      dotTone: "warning",
+    });
+  });
+
+  it("reports active, waiting, approval, and input states scoped to the bound thread", () => {
+    expect(
+      resolveScheduledTaskRunDisplay(baseTask, makeShell({ hasPendingApprovals: true })),
+    ).toMatchObject({
+      dispatch: { kind: "dispatched", tone: "neutral", label: "Dispatched" },
+      boundThread: { kind: "needs_approval", tone: "warning", label: "Thread needs approval" },
+      dotTone: "warning",
+    });
+
+    expect(
+      resolveScheduledTaskRunDisplay(baseTask, makeShell({ pendingSubagentRequest: "user_input" })),
+    ).toMatchObject({
+      boundThread: { kind: "needs_input", tone: "warning", label: "Thread needs input" },
+      dotTone: "warning",
+    });
+
+    expect(
+      resolveScheduledTaskRunDisplay(
+        baseTask,
+        makeShell({
+          pendingBackgroundTasks: [
+            { taskId: "bg-auth", kind: "background_task", needsUserAction: true },
+          ],
+        }),
+      ),
+    ).toMatchObject({
+      boundThread: { kind: "needs_input", tone: "warning", label: "Thread needs input" },
+      dotTone: "warning",
+    });
+
+    expect(
+      resolveScheduledTaskRunDisplay(
+        baseTask,
+        makeShell({ source: { status: "running", activityRunStatus: "running" } }),
+      ),
+    ).toMatchObject({
+      dispatch: { kind: "dispatched", tone: "neutral", label: "Dispatched" },
+      boundThread: { kind: "running", tone: "info", label: "Thread running" },
+      dotTone: "info",
+    });
+
+    expect(
+      resolveScheduledTaskRunDisplay(
+        baseTask,
+        makeShell({
+          blockedOnThreadWait: true,
+          source: { status: "running", activityRunStatus: "running" },
+        }),
+      ),
+    ).toMatchObject({
+      boundThread: { kind: "waiting", tone: "info", label: "Thread waiting" },
+      dotTone: "info",
+    });
+  });
+
+  it("reports pending background tasks, running subagents, and remote work on the bound thread", () => {
+    expect(
+      resolveScheduledTaskRunDisplay(
+        baseTask,
+        makeShell({
+          pendingBackgroundTasks: [{ taskId: "bg-1", kind: "command" }],
+        }),
+      ),
+    ).toMatchObject({
+      dispatch: { kind: "dispatched", tone: "neutral", label: "Dispatched" },
+      boundThread: {
+        kind: "background_tasks",
+        tone: "warning",
+        label: "Thread: 1 background task",
+      },
+      dotTone: "warning",
+    });
+
+    expect(
+      resolveScheduledTaskRunDisplay(
+        baseTask,
+        makeShell({
+          pendingBackgroundTasks: [
+            { taskId: "bg-1", kind: "command" },
+            { taskId: "bg-2", kind: "subagent" },
+          ],
+          runningSubagentCount: 1,
+        }),
+      ),
+    ).toMatchObject({
+      boundThread: {
+        kind: "background_tasks",
+        tone: "warning",
+        label: "Thread: 2 background tasks",
+      },
+      dotTone: "warning",
+    });
+
+    expect(
+      resolveScheduledTaskRunDisplay(baseTask, makeShell({ runningSubagentCount: 1 })),
+    ).toMatchObject({
+      boundThread: {
+        kind: "running_subagents",
+        tone: "warning",
+        label: "Thread: 1 subagent running",
+      },
+      dotTone: "warning",
+    });
+
+    expect(
+      resolveScheduledTaskRunDisplay(baseTask, makeShell({ remoteWorking: true })),
+    ).toMatchObject({
+      dispatch: { kind: "dispatched", tone: "neutral", label: "Dispatched" },
+      boundThread: {
+        kind: "remote_working",
+        tone: "warning",
+        label: "Thread: remote work active",
+      },
+      dotTone: "warning",
+    });
+  });
+
+  it("never infers green task completion or task failure from another turn on the bound thread", () => {
+    // Even when the bound thread's latest visible turn completed after lastRunAt (e.g. an earlier
+    // turn finishing while the scheduled run is queueHeld, or another task completing), keep
+    // neutral Dispatched without claiming task completion.
+    expect(resolveScheduledTaskRunDisplay(baseTask, makeShell())).toMatchObject({
+      dispatch: { kind: "dispatched", tone: "neutral", label: "Dispatched" },
+      boundThread: null,
+      dotTone: "neutral",
+    });
+
+    const latestRun = makeShell().latestRun!;
+    expect(
+      resolveScheduledTaskRunDisplay(
+        baseTask,
+        makeShell({ latestRun: { ...latestRun, status: "failed" } }),
+      ),
+    ).toMatchObject({
+      dispatch: { kind: "dispatched", tone: "neutral", label: "Dispatched" },
+      boundThread: {
+        kind: "latest_turn_failed",
+        tone: "neutral",
+        label: "Thread latest turn failed",
+      },
+      dotTone: "neutral",
+    });
+
+    expect(
+      resolveScheduledTaskRunDisplay(
+        baseTask,
+        makeShell({ latestRun: { ...latestRun, status: "interrupted" } }),
+      ),
+    ).toMatchObject({
+      boundThread: {
+        kind: "latest_turn_interrupted",
+        tone: "neutral",
+        label: "Thread latest turn interrupted",
+      },
+      dotTone: "neutral",
+    });
+
+    expect(
+      resolveScheduledTaskRunDisplay(
+        baseTask,
+        makeShell({ latestRun: { ...latestRun, status: "cancelled" } }),
+      ),
+    ).toMatchObject({
+      boundThread: {
+        kind: "latest_turn_cancelled",
+        tone: "neutral",
+        label: "Thread latest turn cancelled",
+      },
+      dotTone: "neutral",
+    });
   });
 });

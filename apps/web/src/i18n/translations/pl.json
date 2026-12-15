@@ -17295,7 +17295,12 @@
     [
       "count",
       "plural",
-      { "few": "sekundy", "many": "sekund", "one": "sekunda", "other": "sekundy" }
+      {
+        "few": "sekundy",
+        "many": "sekund",
+        "one": "sekunda",
+        "other": "sekundy"
+      }
     ]
   ],
   "ec045fc4902f8611": "Interwał sprawdzania stanu dostawcy",
@@ -20076,8 +20081,6 @@
   "6a7f69bef2f46ade": ["za ", ["hours"], " godz."],
   "1f2255cd761b5a11": ["za ", ["days"], " dni"],
   "c234d189cb320d47": "Nigdy nie uruchomiono",
-  "fc52382a95ac165d": "W toku",
-  "5ff891d376a6312e": "Zakończono pomyślnie",
   "3151fa577f0a6433": "Nie powiodło się",
   "dd23ffb4bc888868": "Clipboard API jest niedostępne podczas kopiowania adresu URL webhooka.",
   "8a239b0b1a372440": "Nie udało się skopiować adresu URL webhooka do schowka.",
@@ -25067,5 +25070,81 @@
   "020d18c320e5dd3f": "Przenieś niżej",
   "f706aecb14cff5d5": ["Wejście: ", ["tokens"], ", ", ["cached"], " z pamięci podręcznej"],
   "4dfea773d58f15a8": ["Wejście: ", ["tokens"]],
-  "a9de1f058a7e1f55": ["Wyjście: ", ["tokens"]]
+  "a9de1f058a7e1f55": ["Wyjście: ", ["tokens"]],
+  "1f4dedab7e6dbb2e": "Pokaż na liście",
+  "112a9a916ba14122": "Ukryj na liście",
+  "f53a5a961934f9b4": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Ukryj ", ["count"], " zakończonego agenta"],
+        "other": ["Ukryj ", ["count"], " zakończonych agentów"]
+      }
+    ]
+  ],
+  "f5b17663fa240d6b": "Ukryci agenci",
+  "801c679f70f17d37": "Pokaż wszystkich ukrytych agentów",
+  "96ba5d3b39cba03a": "Pokaż wszystkich ukrytych agentów",
+  "f36a77e3be9cd2ea": "Wszyscy podagenci są ukryci na tej liście",
+  "ac7a2928d93eef93": "Ukryci agenci",
+  "09fc3237c10900f5": "Ukryj zakończonych",
+  "53850ba1eed411cd": "Skrypt warunku",
+  "9ff21ec4814dfa6c": "Wysłano",
+  "8af6c0fc6a33babf": "Zlecenie przyjęte; stan powiązanego wątku jest niedostępny.",
+  "b76b112caf9385e5": [
+    "Ostatnie wysłanie ",
+    {
+      "t": "ScheduledRelativeLabel",
+      "i": 1
+    }
+  ],
+  "7fcf45a0b2ab2969": "Wątek wymaga zatwierdzenia",
+  "bdf4fa318c7ac2be": "Powiązany wątek oczekuje obecnie na zatwierdzenie.",
+  "0c2fad637f72c5de": "Wątek wymaga odpowiedzi",
+  "2c8169b86689118e": "Powiązany wątek oczekuje obecnie na odpowiedź.",
+  "1a1d93c88dd2cac3": "Wątek w kolejce",
+  "c6a42ce0e1b8c304": "Powiązany wątek ma obecnie uruchomienie w kolejce.",
+  "a0f1e02df60812c3": "Wątek oczekuje",
+  "b84094ed3a31f939": "Powiązany wątek oczekuje obecnie na trwające zadania.",
+  "92444e8afb90884d": "Wątek działa",
+  "990da2b66e1f94fc": "Powiązany wątek jest obecnie w trakcie działania.",
+  "08c0caca7c9d921f": [
+    [
+      "count",
+      "plural",
+      {
+        "few": ["Wątek: ", ["count"], " zadania w tle"],
+        "many": ["Wątek: ", ["count"], " zadań w tle"],
+        "one": ["Wątek: ", ["count"], " zadanie w tle"],
+        "other": ["Wątek: ", ["count"], " zadań w tle"]
+      }
+    ]
+  ],
+  "78681a90a20b4b4c": "Powiązany wątek ma obecnie oczekujące zadania w tle.",
+  "0fb3531a1e107b56": [
+    [
+      "count",
+      "plural",
+      {
+        "few": ["Wątek: ", ["count"], " podagenty działają"],
+        "many": ["Wątek: ", ["count"], " podagentów działa"],
+        "one": ["Wątek: ", ["count"], " podagent działa"],
+        "other": ["Wątek: ", ["count"], " podagentów działa"]
+      }
+    ]
+  ],
+  "dc89a5a458bb5baf": "W powiązanym wątku działają obecnie podagenty.",
+  "cfa637ccd9703bfe": "Wątek: aktywna praca zdalna",
+  "fa532c0d37c38bba": "Powiązany wątek ma nadal aktywną pracę zdalną.",
+  "955b7697fc116f28": "Ostatnia tura wątku nie powiodła się",
+  "f13665892b6c0720": "Ostatnia widoczna tura powiązanego wątku zakończyła się niepowodzeniem.",
+  "c9d47dccfb63de3d": "Ostatnia tura wątku przerwana",
+  "5b16be026538d7bf": "Ostatnia widoczna tura powiązanego wątku została przerwana.",
+  "a027d45a7b33b8fb": "Ostatnia tura wątku anulowana",
+  "4c12cc004416e3f7": "Ostatnia widoczna tura powiązanego wątku została anulowana.",
+  "04c792e0088784a9": "Wysyłanie",
+  "6146e2e81d4788d8": "Zlecenie przyjęte; otwórz docelowy wątek, aby sprawdzić stan uruchomienia.",
+  "e48664b32aea7f07": "Zlecenie przyjęte; otwórz powiązany wątek, aby potwierdzić zakończenie.",
+  "8b9d5869c779e12d": "Wysyłanie do docelowego wątku."
 }

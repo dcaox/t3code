@@ -4650,7 +4650,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
     ) {
       return trimMessageText(
         yield* providerMessageTextWithAttachmentPaths({
-          text: turnInput.message.text,
+          text: ProviderAdapter.withCurrentTaskSnapshot(turnInput),
           attachments: turnInput.message.attachments,
           resolveAttachmentPath: host.resolveAttachmentPath,
           resolveExtractedTextPath: host.resolveExtractedTextPath,
@@ -5585,7 +5585,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
             const files = yield* promptFiles(steerInput.message.attachments);
             const messageText = trimMessageText(
               yield* providerMessageTextWithAttachmentPaths({
-                text: steerInput.message.text,
+                text: ProviderAdapter.withCurrentTaskSnapshot(steerInput),
                 attachments: steerInput.message.attachments,
                 resolveAttachmentPath: host.resolveAttachmentPath,
                 resolveExtractedTextPath: host.resolveExtractedTextPath,

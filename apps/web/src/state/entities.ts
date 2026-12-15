@@ -552,6 +552,60 @@ export function useReopenedRemoteTasks(ref: ScopedThreadRef | null): ReadonlySet
   );
 }
 
+const EMPTY_REMOTE_SHELL_MAP: ReadonlyMap<string, OrchestrationV2ThreadShell> = new Map();
+const EMPTY_REMOTE_SHELL_MAP_ATOM = Atom.make(EMPTY_REMOTE_SHELL_MAP);
+
+export function createRemoteSubagentShellsAtomFamily(input: {
+  readonly quietThreadAtom: (ref: ScopedThreadRef) => Atom.Atom<{
+    readonly projection: {
+      readonly subagents: ReadonlyArray<{
+        readonly remoteChild?: OrchestrationV2RemoteTaskChild | undefined;
+      }>;
+    };
+  } | null>;
+  readonly connectionPhaseAtom: (environmentId: EnvironmentId) => Atom.Atom<string | undefined>;
+  readonly quietThreadShellAtom: (
+    ref: ScopedThreadRef,
+  ) => Atom.Atom<{ readonly source: OrchestrationV2ThreadShell } | null>;
+}) {
+  return Atom.family((key: string) => {
+    const ref = parseThreadKey(key);
+    return Atom.make((get) => {
+      const tasks = get(input.quietThreadAtom(ref))?.projection.subagents ?? [];
+      let shells: Map<string, OrchestrationV2ThreadShell> | null = null;
+      for (const task of tasks) {
+        const child = task.remoteChild;
+        if (child === undefined) continue;
+        const remoteKey = `${child.environmentId}:${child.threadId}`;
+        if (shells?.has(remoteKey)) continue;
+        // Idle/completed shells omit `connectionPhase` (threadShell.ts), so check the environment atom.
+        if (get(input.connectionPhaseAtom(child.environmentId)) !== "connected") continue;
+        const shell = get(input.quietThreadShellAtom(child));
+        if (shell !== null) {
+          shells ??= new Map();
+          shells.set(remoteKey, shell.source);
+        }
+      }
+      return shells ?? EMPTY_REMOTE_SHELL_MAP;
+    }).pipe(Atom.withLabel(`web-remote-subagent-shells:${key}`));
+  });
+}
+
+const remoteSubagentShellsAtomFamily = createRemoteSubagentShellsAtomFamily({
+  quietThreadAtom: environmentThreadDetails.quietThreadAtom,
+  connectionPhaseAtom: environmentPresentations.connectionPhaseAtom,
+  quietThreadShellAtom: environmentThreadShells.quietThreadShellAtom,
+});
+
+/** Connected remote thread shells for this thread's delegated remote subagents, keyed by `envId:threadId`. */
+export function useRemoteSubagentShells(
+  ref: ScopedThreadRef | null,
+): ReadonlyMap<string, OrchestrationV2ThreadShell> {
+  return useAtomValue(
+    ref === null ? EMPTY_REMOTE_SHELL_MAP_ATOM : remoteSubagentShellsAtomFamily(threadKey(ref)),
+  );
+}
+
 interface SubagentChild {
   readonly threadId: ThreadId;
   /** Set when the task ran on a linked environment, which holds its thread. */

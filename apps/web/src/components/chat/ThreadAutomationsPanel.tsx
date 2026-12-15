@@ -14,6 +14,7 @@ import {
   type ThreadId,
 } from "@t3tools/contracts";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
@@ -23,7 +24,12 @@ import { ThreadDetailsSection } from "./ThreadDetailsSection";
 import { useClientSettings } from "../../hooks/useSettings";
 import { cn } from "../../lib/utils";
 import { ScheduledRelativeLabel } from "../settings/ScheduledRelativeLabel";
-import { scheduleLabel } from "../settings/scheduledTasksSettings.logic";
+import {
+  resolveScheduledTaskRunDisplay,
+  scheduleLabel,
+  type ScheduledTaskRunDisplayTone,
+} from "../settings/scheduledTasksSettings.logic";
+import { useQuietThreadShell } from "../../state/entities";
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -37,11 +43,11 @@ import {
 } from "./threadDetailsPanelStyles";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 
-const STATUS_DOT_CLASS: Record<ScheduledTask["lastRunStatus"], string> = {
-  never: "bg-muted-foreground/40",
-  running: "bg-sky-500",
-  succeeded: "bg-emerald-500",
-  failed: "bg-destructive",
+const STATUS_DOT_CLASS: Record<ScheduledTaskRunDisplayTone, string> = {
+  neutral: "bg-muted-foreground/40",
+  info: "bg-sky-500",
+  warning: "bg-amber-500",
+  error: "bg-destructive",
 };
 
 function taskScheduleLine(
@@ -95,6 +101,7 @@ export function ThreadAutomationsPanel(props: {
   const navigate = useNavigate();
   const gt = useGT();
   const m = useMessages();
+  const threadShell = useQuietThreadShell(scopeThreadRef(props.environmentId, props.threadId));
   const [busyTaskId, setBusyTaskId] = useState<string | null>(null);
 
   const boundTasks = (tasksQuery.data?.tasks ?? []).filter(
@@ -179,105 +186,139 @@ export function ThreadAutomationsPanel(props: {
       }
     >
       <ul className="m-0 max-h-[13.5rem] list-none overflow-y-auto p-0">
-        {boundTasks.map((task) => (
-          <li
-            key={task.id}
-            className={cn(
-              "group flex items-center rounded-lg py-1.5",
-              THREAD_DETAILS_PANEL_ROW_CONTENT_CLASS,
-            )}
-          >
-            <span className="relative inline-flex size-4 shrink-0 items-center justify-center">
-              <CalendarClockIcon className={THREAD_DETAILS_PANEL_ICON_CLASS} />
-              <span
-                className={cn(
-                  "absolute -right-1 -top-1 size-1.5 rounded-full",
-                  STATUS_DOT_CLASS[task.lastRunStatus],
-                )}
-                aria-hidden
-              />
-            </span>
-            <SharedTooltipTrigger
-              render={<div className="min-w-0 flex-1" />}
-              label={
-                <>
-                  <p className="font-medium">{task.title}</p>
-                  <p className="text-muted-foreground">
-                    {taskScheduleLine(task, timestampFormat, tasksQuery.data?.timeZone, m)}
-                  </p>
-                </>
-              }
-              side="left"
+        {boundTasks.map((task) => {
+          const runDisplay = resolveScheduledTaskRunDisplay(task, threadShell, m);
+          const hasGateScript = Boolean(task.gateScript?.trim());
+          return (
+            <li
+              key={task.id}
+              className={cn(
+                "group flex items-center rounded-lg py-1.5",
+                THREAD_DETAILS_PANEL_ROW_CONTENT_CLASS,
+              )}
             >
-              <span
-                className="block truncate text-sm font-medium text-foreground/80"
-                dir={textDirection(task.title)}
-              >
-                {task.title}
+              <span className="relative inline-flex size-4 shrink-0 items-center justify-center">
+                <CalendarClockIcon className={THREAD_DETAILS_PANEL_ICON_CLASS} />
+                <span
+                  className={cn(
+                    "absolute -right-1 -top-1 size-1.5 rounded-full",
+                    STATUS_DOT_CLASS[runDisplay.dotTone],
+                  )}
+                  aria-hidden
+                />
               </span>
-              <p className="truncate text-2xs text-muted-foreground">
-                {taskScheduleLine(task, timestampFormat, tasksQuery.data?.timeZone, m)}
-              </p>
-            </SharedTooltipTrigger>
-            <SharedTooltipTrigger
-              render={
-                <ThreadDetailsControl
-                  size="icon-xs"
-                  variant="ghost"
-                  part="icon"
-                  aria-label={gt`Edit ${{ title: task.title }}`}
-                  onClick={() =>
-                    void navigate({
-                      to: "/settings/scheduled-tasks",
-                      search: { environmentId: props.environmentId, taskId: task.id },
-                    })
-                  }
+              <SharedTooltipTrigger
+                render={<div className="min-w-0 flex-1" />}
+                label={
+                  <>
+                    <p className="font-medium">{task.title}</p>
+                    <p className="text-muted-foreground">
+                      {taskScheduleLine(task, timestampFormat, tasksQuery.data?.timeZone, m)}
+                    </p>
+                    {runDisplay.dispatch.kind !== "never" ? (
+                      <p className="text-muted-foreground">
+                        {runDisplay.dispatch.detail !== null &&
+                        runDisplay.dispatch.detail !== task.lastRunError
+                          ? `${runDisplay.dispatch.label} · ${runDisplay.dispatch.detail}`
+                          : runDisplay.dispatch.label}
+                      </p>
+                    ) : null}
+                    {runDisplay.dispatch.kind === "dispatched" && task.lastRunAt !== null ? (
+                      <p className="text-muted-foreground">
+                        <T>
+                          Last dispatched <ScheduledRelativeLabel value={task.lastRunAt} />
+                        </T>
+                      </p>
+                    ) : null}
+                    {runDisplay.boundThread !== null ? (
+                      <p className="text-muted-foreground">
+                        {`${runDisplay.boundThread.label} · ${runDisplay.boundThread.detail}`}
+                      </p>
+                    ) : null}
+                    {hasGateScript ? (
+                      <p className="text-muted-foreground">
+                        <T>Gate script</T>
+                      </p>
+                    ) : null}
+                    {task.lastRunError ? (
+                      <p className="text-destructive">{task.lastRunError}</p>
+                    ) : null}
+                  </>
+                }
+                side="left"
+              >
+                <span
+                  className="block truncate text-sm font-medium text-foreground/80"
+                  dir={textDirection(task.title)}
                 >
-                  <PencilIcon className="size-3.5" />
-                </ThreadDetailsControl>
-              }
-              label={
-                <>
-                  <T>Edit automation</T>
-                </>
-              }
-            />
-            {/* Webhook tasks need a request from their URL. */}
-            {task.schedule.type === "webhook" ? null : (
+                  {task.title}
+                </span>
+                <p className="truncate text-2xs text-muted-foreground">
+                  {taskScheduleLine(task, timestampFormat, tasksQuery.data?.timeZone, m)}
+                  {runDisplay.dispatch.kind !== "never" ? ` · ${runDisplay.dispatch.label}` : ""}
+                  {runDisplay.boundThread !== null ? ` · ${runDisplay.boundThread.label}` : ""}
+                </p>
+              </SharedTooltipTrigger>
               <SharedTooltipTrigger
                 render={
                   <ThreadDetailsControl
                     size="icon-xs"
                     variant="ghost"
                     part="icon"
-                    aria-label={gt`Run ${{ title: task.title }} now`}
-                    disabled={
-                      !canOperate || busyTaskId !== null || task.lastRunStatus === "running"
+                    aria-label={gt`Edit ${{ title: task.title }}`}
+                    onClick={() =>
+                      void navigate({
+                        to: "/settings/scheduled-tasks",
+                        search: { environmentId: props.environmentId, taskId: task.id },
+                      })
                     }
-                    onClick={() => void runNow(task)}
                   >
-                    <PlayIcon className="size-3.5" />
+                    <PencilIcon className="size-3.5" />
                   </ThreadDetailsControl>
                 }
                 label={
                   <>
-                    <T>Run now</T>
+                    <T>Edit automation</T>
                   </>
                 }
               />
-            )}
-            <Switch
-              checked={task.enabled}
-              disabled={!canOperate || busyTaskId !== null}
-              aria-label={
-                task.enabled
-                  ? gt`Pause ${{ title: task.title }}`
-                  : gt`Resume ${{ title: task.title }}`
-              }
-              onCheckedChange={(enabled) => void toggleEnabled(task, enabled)}
-            />
-          </li>
-        ))}
+              {/* Webhook tasks need a request from their URL. */}
+              {task.schedule.type === "webhook" ? null : (
+                <SharedTooltipTrigger
+                  render={
+                    <ThreadDetailsControl
+                      size="icon-xs"
+                      variant="ghost"
+                      part="icon"
+                      aria-label={gt`Run ${{ title: task.title }} now`}
+                      disabled={
+                        !canOperate || busyTaskId !== null || task.lastRunStatus === "running"
+                      }
+                      onClick={() => void runNow(task)}
+                    >
+                      <PlayIcon className="size-3.5" />
+                    </ThreadDetailsControl>
+                  }
+                  label={
+                    <>
+                      <T>Run now</T>
+                    </>
+                  }
+                />
+              )}
+              <Switch
+                checked={task.enabled}
+                disabled={!canOperate || busyTaskId !== null}
+                aria-label={
+                  task.enabled
+                    ? gt`Pause ${{ title: task.title }}`
+                    : gt`Resume ${{ title: task.title }}`
+                }
+                onCheckedChange={(enabled) => void toggleEnabled(task, enabled)}
+              />
+            </li>
+          );
+        })}
       </ul>
       {/* Kept last: the details card treats a section whose last child is empty as empty. */}
       {tasksQuery.error !== null ? (

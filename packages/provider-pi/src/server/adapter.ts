@@ -4042,7 +4042,10 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
               : parsePiCompactCommand(turnInput.message.text);
             const payload =
               !continuation && compactCommand === null
-                ? yield* resolvePromptPayload(turnInput.message.text, turnInput.message.attachments)
+                ? yield* resolvePromptPayload(
+                    ProviderAdapter.withCurrentTaskSnapshot(turnInput),
+                    turnInput.message.attachments,
+                  )
                 : null;
             const startedAt = yield* DateTime.now;
             const syntheticNativeTurnId = `${state.providerThread.id}:attempt:${turnInput.attemptId}`;
@@ -4206,7 +4209,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             const payload =
               compactCommand === null
                 ? yield* resolvePromptPayload(
-                    steerInput.message.text,
+                    ProviderAdapter.withCurrentTaskSnapshot(steerInput),
                     steerInput.message.attachments,
                   )
                 : null;

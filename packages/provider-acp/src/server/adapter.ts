@@ -209,7 +209,9 @@ function unsentAcpAppContext(
   isNativeSlashCommand: boolean,
 ): ReadonlyArray<AcpAppContextEntry> {
   if (isNativeSlashCommand || appContext === undefined || appContext.length === 0) return [];
-  return appContext.filter((entry) => seen?.get(entry.key) !== entry.text);
+  return appContext.filter(
+    (entry) => entry.delivery === "current" || seen?.get(entry.key) !== entry.text,
+  );
 }
 
 function mergeAcpAppContext(

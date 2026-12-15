@@ -15751,7 +15751,16 @@
   "e05df18a60c4310e": "Shared policy",
   "1a242d5421628927": "Controls whether background work may run after a subscribed interval fires.",
   "77fdf9a4e5c0285d": "Refresh remote branch status in the background.",
-  "f611fca39aa67e8f": [["count", "plural", { "one": "second", "other": "seconds" }]],
+  "f611fca39aa67e8f": [
+    [
+      "count",
+      "plural",
+      {
+        "one": "second",
+        "other": "seconds"
+      }
+    ]
+  ],
   "ec045fc4902f8611": "Provider health interval",
   "bae66b38e31db722": "Refresh provider availability, versions, and auth state. Model catalog updates follow Provider update checks.",
   "4105164e21ea3baf": "Host power monitor",
@@ -18416,8 +18425,6 @@
   "6a7f69bef2f46ade": ["in ", ["hours"], "h"],
   "1f2255cd761b5a11": ["in ", ["days"], "d"],
   "c234d189cb320d47": "Never run",
-  "fc52382a95ac165d": "Running",
-  "5ff891d376a6312e": "Succeeded",
   "3151fa577f0a6433": "Failed",
   "dd23ffb4bc888868": "Clipboard API is unavailable while copying webhook URL.",
   "8a239b0b1a372440": "Failed to copy webhook URL to the clipboard.",
@@ -23121,5 +23128,77 @@
   "020d18c320e5dd3f": "Move down",
   "f706aecb14cff5d5": ["Input: ", ["tokens"], ", ", ["cached"], " cached"],
   "4dfea773d58f15a8": ["Input: ", ["tokens"]],
-  "a9de1f058a7e1f55": ["Output: ", ["tokens"]]
+  "a9de1f058a7e1f55": ["Output: ", ["tokens"]],
+  "1f4dedab7e6dbb2e": "Show in list",
+  "112a9a916ba14122": "Hide from list",
+  "f53a5a961934f9b4": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Hide ", ["count"], " finished agent"],
+        "other": ["Hide ", ["count"], " finished agents"]
+      }
+    ]
+  ],
+  "f5b17663fa240d6b": "Hidden agents",
+  "801c679f70f17d37": "Show all hidden agents",
+  "96ba5d3b39cba03a": "Show all hidden agents",
+  "f36a77e3be9cd2ea": "All subagents are hidden from this list",
+  "ac7a2928d93eef93": "Hidden agents",
+  "09fc3237c10900f5": "Hide finished",
+  "53850ba1eed411cd": "Gate script",
+  "9ff21ec4814dfa6c": "Dispatched",
+  "8af6c0fc6a33babf": "Dispatch accepted; bound thread status is unavailable.",
+  "b76b112caf9385e5": [
+    "Last dispatched ",
+    {
+      "t": "ScheduledRelativeLabel",
+      "i": 1
+    }
+  ],
+  "7fcf45a0b2ab2969": "Thread needs approval",
+  "bdf4fa318c7ac2be": "The bound thread is currently waiting for approval.",
+  "0c2fad637f72c5de": "Thread needs input",
+  "2c8169b86689118e": "The bound thread is currently waiting for input.",
+  "1a1d93c88dd2cac3": "Thread queued",
+  "c6a42ce0e1b8c304": "The bound thread currently has a queued run.",
+  "a0f1e02df60812c3": "Thread waiting",
+  "b84094ed3a31f939": "The bound thread is currently waiting on ongoing work.",
+  "92444e8afb90884d": "Thread running",
+  "990da2b66e1f94fc": "The bound thread is currently running.",
+  "08c0caca7c9d921f": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Thread: ", ["count"], " background task"],
+        "other": ["Thread: ", ["count"], " background tasks"]
+      }
+    ]
+  ],
+  "78681a90a20b4b4c": "The bound thread currently has pending background tasks.",
+  "0fb3531a1e107b56": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Thread: ", ["count"], " subagent running"],
+        "other": ["Thread: ", ["count"], " subagents running"]
+      }
+    ]
+  ],
+  "dc89a5a458bb5baf": "The bound thread currently has subagents running.",
+  "cfa637ccd9703bfe": "Thread: remote work active",
+  "fa532c0d37c38bba": "The bound thread still has active remote work.",
+  "955b7697fc116f28": "Thread latest turn failed",
+  "f13665892b6c0720": "The bound thread's latest visible turn failed.",
+  "c9d47dccfb63de3d": "Thread latest turn interrupted",
+  "5b16be026538d7bf": "The bound thread's latest visible turn was interrupted.",
+  "a027d45a7b33b8fb": "Thread latest turn cancelled",
+  "4c12cc004416e3f7": "The bound thread's latest visible turn was cancelled.",
+  "04c792e0088784a9": "Dispatching",
+  "6146e2e81d4788d8": "Dispatch accepted; open the target thread to check run status.",
+  "e48664b32aea7f07": "Dispatch accepted; open the bound thread to verify completion.",
+  "8b9d5869c779e12d": "Dispatching to the target thread."
 }
