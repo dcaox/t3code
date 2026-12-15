@@ -133,6 +133,7 @@ describe("T3 device instructions", () => {
       interactionMode: "default",
       hasT3Mcp: true,
       hasDeviceTools: false,
+      hasBrowserTools: false,
       toolExposure: "deferred-proxy",
     } as const;
     const sessionBlock = t3AcpSessionStaticInstructions(state);
@@ -141,6 +142,15 @@ describe("T3 device instructions", () => {
     assert.include(sessionBlock, T3_ACP_POST_CHECKPOINT_GUIDANCE);
     assert.notInclude(sessionBlock, "## T3 Code interaction mode:");
     assert.notInclude(sessionBlock, "## T3 Code devices");
+    assert.notInclude(sessionBlock, T3_CODE_BROWSER_TOOL_INSTRUCTIONS.trim());
+    const withBrowser = t3AcpPromptWithInstructions({
+      prompt: "Open the app.",
+      state: { ...state, hasBrowserTools: true },
+      previousState: state,
+      sessionCarriedStaticT3Mcp: true,
+    });
+    assert.include(withBrowser, T3_CODE_BROWSER_TOOL_INSTRUCTIONS.trim());
+    assert.notInclude(withBrowser, T3_CODE_ORCHESTRATION_INSTRUCTIONS.trim());
 
     // First normal turn gets only the tiny mode header (no 6KB orchestration wall)
     const turn1 = t3AcpPromptWithInstructions({

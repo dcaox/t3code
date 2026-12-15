@@ -108,7 +108,6 @@ export function t3AcpSessionStaticInstructions(input: {
   const sections = [
     ...(input.hasT3Mcp
       ? [
-          T3_CODE_BROWSER_TOOL_INSTRUCTIONS.trim(),
           T3_CODE_ORCHESTRATION_INSTRUCTIONS.trim(),
           ...(input.toolExposure === "deferred-proxy"
             ? [T3_CODE_ACP_DEFERRED_PROXY_INSTRUCTIONS]
@@ -140,6 +139,9 @@ export function t3AcpPromptWithInstructions(input: {
     const deviceNeeded =
       input.state.hasDeviceTools &&
       (input.previousState === undefined || !input.previousState.hasDeviceTools);
+    const browserNeeded =
+      input.state.hasBrowserTools &&
+      (input.previousState === undefined || !input.previousState.hasBrowserTools);
     const dynamicSections = [
       ...(modeNeeded
         ? [
@@ -148,6 +150,7 @@ export function t3AcpPromptWithInstructions(input: {
               : T3_CODE_ACP_DEFAULT_MODE_INSTRUCTIONS,
           ]
         : []),
+      ...(browserNeeded ? [T3_CODE_BROWSER_TOOL_INSTRUCTIONS.trim()] : []),
       ...(deviceNeeded ? [T3_CODE_DEVICE_TOOL_INSTRUCTIONS] : []),
     ];
     if (dynamicSections.length === 0) return input.prompt;

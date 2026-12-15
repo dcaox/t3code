@@ -11785,6 +11785,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             !isNativeSlashCommand &&
             (text !== messageText ||
               previousInstructionState === undefined ||
+              previousInstructionState.hasBrowserTools !== instructionState.hasBrowserTools ||
               previousInstructionState.hasDeviceTools !== instructionState.hasDeviceTools ||
               previousInstructionState.hasT3Mcp !== instructionState.hasT3Mcp ||
               previousInstructionState.interactionMode !== instructionState.interactionMode);
