@@ -369,6 +369,24 @@ it.layer(NodeServices.layer)("Antigravity profile preparation", (it) => {
       }),
   );
 
+  it.effect("preflights and retains plain Node for the browser helper under Electron", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const directory = yield* fs.makeTempDirectoryScoped();
+      const profile = yield* prepareAntigravityProfile({
+        profileDirectory: path.join(directory, "profile"),
+        baseEnv: { PATH: path.dirname(process.execPath), ELECTRON_RUN_AS_NODE: "1" },
+      });
+      expect(profile.browserCommand).not.toContain("T3 Code.app");
+      expect(profile.browserCommand).toContain(path.basename(process.execPath));
+    }).pipe(
+      Effect.provideService(HostProcess.IsExecutable, false),
+      Effect.provideService(HostProcess.IsElectron, true),
+      Effect.provideService(HostProcess.ExecutablePath, "/Applications/T3 Code.app/Electron"),
+    ),
+  );
+
   it.effect("runs the browser helper with installed Node in standalone builds", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

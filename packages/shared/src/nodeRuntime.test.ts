@@ -54,6 +54,22 @@ describe("Node runtime selection", () => {
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
+  it.effect("keeps Electron for sign-in without Node and for unrelated features", () =>
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      const electron = "/Applications/T3 Code.app/Electron";
+      expect(yield* resolveNodeExecutable("Antigravity sign-in", { PATH: "" })).toBe(electron);
+      const env = { PATH: path.dirname(process.execPath) };
+      expect(yield* resolveNodeExecutable("Local device support", env)).toBe(electron);
+      expect(yield* resolveNodeExecutable("Antigravity sign-in", env)).toBe(process.execPath);
+    }).pipe(
+      Effect.provideService(HostProcess.IsExecutable, false),
+      Effect.provideService(HostProcess.IsElectron, true),
+      Effect.provideService(HostProcess.ExecutablePath, "/Applications/T3 Code.app/Electron"),
+      Effect.provide(NodeServices.layer),
+    ),
+  );
+
   it.effect("uses installed Node instead of the standalone T3 executable", () =>
     Effect.gen(function* () {
       const path = yield* Path.Path;

@@ -92,6 +92,10 @@ export const WorkingDirectory = Context.Reference<string>(
   },
 );
 
+export const IsElectron = Context.Reference<boolean>("@t3tools/shared/HostProcess/IsElectron", {
+  defaultValue: () => Boolean(process.versions.electron),
+});
+
 export const ExecutablePath = Context.Reference<string>(
   "@t3tools/shared/HostProcess/ExecutablePath",
   {
