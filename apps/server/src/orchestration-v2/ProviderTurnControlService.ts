@@ -462,6 +462,7 @@ export const layer: Layer.Layer<
                 ...(message.senderThreadId === undefined
                   ? {}
                   : { senderThreadId: message.senderThreadId }),
+                ...(message.delegatedCompletion === undefined ? {} : { delegatedCompletion: true }),
               },
             })
             .pipe(

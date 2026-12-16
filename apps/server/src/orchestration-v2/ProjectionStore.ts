@@ -57,6 +57,7 @@ import type {
   OrchestrationV2ThreadShell,
   OrchestrationV2ThreadProjection,
   OrchestrationV2TurnItem,
+  OrchestrationV2TurnItemStatus,
   GuestShareId,
   ProviderThreadId,
   ProviderTurnId,
@@ -109,6 +110,7 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -377,6 +379,23 @@ const decodeRoutableSubagents = Schema.decodeUnknownEffect(
 export interface ProjectionInheritedBackgroundTurnItem {
   readonly id: TurnItemId;
   readonly runId: RunId;
+}
+
+export interface ProjectionCommandTiming {
+  readonly threadId: ThreadId;
+  readonly runId: RunId | null;
+  readonly itemId: TurnItemId;
+  readonly ordinal: number;
+  readonly startedAt: DateTime.Utc | null;
+  readonly completedAt: DateTime.Utc | null;
+  readonly updatedAt: DateTime.Utc;
+  readonly status: OrchestrationV2TurnItemStatus;
+  readonly exitCode: number | null;
+  readonly outputIndicatesFailure: boolean;
+  readonly monitor: boolean;
+  readonly runRequestedAt: DateTime.Utc | null;
+  readonly runStartedAt: DateTime.Utc | null;
+  readonly runCompletedAt: DateTime.Utc | null;
 }
 
 export type ProviderSwitchHistoryItem =
@@ -750,6 +769,15 @@ export interface ProjectionStoreV2Shape {
     readonly threadId: ThreadId;
     readonly itemId: TurnItemId;
   }) => Effect.Effect<OrchestrationV2TurnItem | null, ProjectionStoreV2Error>;
+  /** Read-only command timing metadata for a thread; never reads command text or stdout/stderr. */
+  readonly listThreadCommandTimings: (
+    threadId: ThreadId,
+    options?: { readonly since?: DateTime.Utc },
+  ) => Effect.Effect<ReadonlyArray<ProjectionCommandTiming>, ProjectionStoreV2Error>;
+  /** Latest completed decision-boundary run (callback/patrol) timestamp for a thread. */
+  readonly getLastCompletedDecisionBoundaryAt: (
+    threadId: ThreadId,
+  ) => Effect.Effect<DateTime.Utc | null, ProjectionStoreV2Error>;
   readonly getMessagesById: (
     threadId: ThreadId,
     messageIds: ReadonlyArray<MessageId>,
@@ -8280,6 +8308,152 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         Effect.mapError(controlReadError(threadId)),
       );
 
+    const listThreadCommandTimings: ProjectionStoreV2Shape["listThreadCommandTimings"] = (
+      threadId,
+      options,
+    ) => {
+      const sinceIso = options?.since === undefined ? null : DateTime.formatIso(options.since);
+      return sql<{
+        readonly item_id: string;
+        readonly thread_id: string;
+        readonly run_id: string | null;
+        readonly ordinal: number;
+        readonly status: string;
+        readonly updated_at: string;
+        readonly started_at: unknown;
+        readonly completed_at: unknown;
+        readonly exit_code: unknown;
+        readonly output_indicates_failure: unknown;
+        readonly monitor: unknown;
+        readonly run_requested_at: string | null;
+        readonly run_started_at: unknown;
+        readonly run_completed_at: string | null;
+      }>`WITH recent_ids AS (
+          SELECT turn_item_id
+          FROM orchestration_v2_projection_turn_items
+          WHERE thread_id = ${threadId}
+            AND type = 'command_execution'
+            AND status IN ('running', 'pending', 'waiting')
+          UNION
+          SELECT turn_item_id
+          FROM orchestration_v2_projection_turn_items
+          WHERE thread_id = ${threadId}
+            AND type = 'command_execution'
+            AND (${sinceIso} IS NULL OR updated_at >= ${sinceIso})
+        ),
+        matched AS (
+          SELECT
+            item.turn_item_id AS item_id,
+            item.thread_id AS thread_id,
+            item.run_id AS run_id,
+            item.ordinal AS ordinal,
+            item.status AS status,
+            item.updated_at AS updated_at,
+            item.payload_json AS payload_json,
+            json_valid(item.payload_json) AS payload_valid,
+            run.requested_at AS run_requested_at,
+            run.completed_at AS run_completed_at,
+            run.payload_json AS run_payload_json,
+            CASE WHEN run.payload_json IS NOT NULL THEN json_valid(run.payload_json) ELSE 0 END AS run_payload_valid
+          FROM recent_ids
+          JOIN orchestration_v2_projection_turn_items AS item
+            ON item.turn_item_id = recent_ids.turn_item_id
+          LEFT JOIN orchestration_v2_projection_runs AS run
+            ON run.run_id = item.run_id AND run.thread_id = item.thread_id
+        )
+        SELECT
+          item_id,
+          thread_id,
+          run_id,
+          ordinal,
+          status,
+          updated_at,
+          CASE WHEN payload_valid THEN json_extract(payload_json, '$.startedAt') END AS started_at,
+          CASE WHEN payload_valid THEN json_extract(payload_json, '$.completedAt') END AS completed_at,
+          CASE WHEN payload_valid THEN json_extract(payload_json, '$.exitCode') END AS exit_code,
+          CASE WHEN payload_valid THEN json_extract(payload_json, '$.outputIndicatesFailure') END AS output_indicates_failure,
+          CASE WHEN payload_valid THEN json_extract(payload_json, '$.monitor') END AS monitor,
+          run_requested_at,
+          CASE WHEN run_payload_valid THEN json_extract(run_payload_json, '$.startedAt') END AS run_started_at,
+          run_completed_at
+        FROM matched
+        ORDER BY ordinal ASC, item_id ASC`.pipe(
+        Effect.map((rows) => {
+          const parseTimestamp = (value: unknown): DateTime.Utc | null =>
+            typeof value === "string" ? Option.getOrNull(DateTime.make(value)) : null;
+          const parseStatus = (value: string): OrchestrationV2TurnItemStatus | null => {
+            switch (value) {
+              case "idle":
+              case "pending":
+              case "running":
+              case "waiting":
+              case "completed":
+              case "failed":
+              case "cancelled":
+              case "interrupted":
+                return value;
+              default:
+                return null;
+            }
+          };
+          const out: ProjectionCommandTiming[] = [];
+          for (const row of rows) {
+            const status = parseStatus(row.status);
+            const updatedAt = parseTimestamp(row.updated_at);
+            if (status === null || updatedAt === null) {
+              continue;
+            }
+            out.push({
+              threadId: ThreadId.make(row.thread_id),
+              runId: row.run_id === null ? null : RunId.make(row.run_id),
+              itemId: TurnItemId.make(row.item_id),
+              ordinal: row.ordinal,
+              startedAt: parseTimestamp(row.started_at),
+              completedAt: parseTimestamp(row.completed_at),
+              updatedAt,
+              status,
+              exitCode:
+                typeof row.exit_code === "number" && Number.isInteger(row.exit_code)
+                  ? row.exit_code
+                  : null,
+              outputIndicatesFailure:
+                row.output_indicates_failure === 1 || row.output_indicates_failure === true,
+              monitor: row.monitor === 1 || row.monitor === true,
+              runRequestedAt: parseTimestamp(row.run_requested_at),
+              runStartedAt: parseTimestamp(row.run_started_at),
+              runCompletedAt: parseTimestamp(row.run_completed_at),
+            });
+          }
+          return out;
+        }),
+        Effect.mapError(controlReadError(threadId)),
+      );
+    };
+
+    const getLastCompletedDecisionBoundaryAt: ProjectionStoreV2Shape["getLastCompletedDecisionBoundaryAt"] =
+      (threadId) =>
+        sql<{ readonly boundary_at: string | null }>`SELECT MAX(msg.created_at) AS boundary_at
+          FROM orchestration_v2_projection_runs AS run
+          JOIN orchestration_v2_projection_messages AS msg
+            ON msg.run_id = run.run_id
+            AND msg.thread_id = run.thread_id
+          WHERE run.thread_id = ${threadId}
+            AND run.status = 'completed'
+            AND run.completed_at IS NOT NULL
+            AND msg.role = 'user'
+            AND json_valid(msg.payload_json)
+            AND (
+              json_extract(msg.payload_json, '$.scheduledTaskId') IS NOT NULL
+              OR json_extract(msg.payload_json, '$.senderThreadId') IS NOT NULL
+              OR json_extract(msg.payload_json, '$.delegatedCompletion') IS NOT NULL
+            )`.pipe(
+          Effect.map((rows) => {
+            const raw = rows[0]?.boundary_at;
+            return typeof raw === "string" ? Option.getOrNull(DateTime.make(raw)) : null;
+          }),
+          Effect.mapError(controlReadError(threadId)),
+        );
+
     // A run fork shows its source's history through the fork run without copying it, and every
     // run fork below it shows that history too. Returns the last source run live forks show, with
     // and without `leavingForkId`.
@@ -12394,6 +12568,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       hasPendingDelegatedCompletion: readOnReader(hasPendingDelegatedCompletion),
       getNextTurnItemOrdinal: readOnReader(getNextTurnItemOrdinal),
       getTurnItem: readOnReader(getTurnItem),
+      listThreadCommandTimings: readOnReader(listThreadCommandTimings),
+      getLastCompletedDecisionBoundaryAt: readOnReader(getLastCompletedDecisionBoundaryAt),
       getMessagesById: readOnReader(getMessagesById),
       getForkSourceRunIds: readOnReader(getForkSourceRunIds),
       getThreadRecords: (threadId, fields, filter) =>

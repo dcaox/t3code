@@ -3272,9 +3272,6 @@ export const layerWithOptions = (
             const tracked = retryStalls.track(nativeEvent);
             const event = tracked.event;
             const armRetryStall = retryStalls.update(tracked);
-            if (event.type === "turn_item.updated" && event.turnItem.type === "command_execution") {
-              withLongTaskContext.observeCommand(event.turnItem);
-            }
             const releaseLiveOutput =
               event.type === "turn_item.updated" &&
               event.turnItem.type === "command_execution" &&

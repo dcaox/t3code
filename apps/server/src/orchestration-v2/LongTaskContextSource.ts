@@ -16,6 +16,21 @@ export interface ReadLongTaskContextInput {
   readonly signal: AbortSignal;
 }
 
+export interface LongTaskBoundOwner {
+  readonly track: string;
+  readonly threadId: string;
+}
+
+export interface LongTaskMetaBinding {
+  readonly role: "coordinator" | "owner";
+  readonly leadIdentityConflict: boolean;
+  readonly hasCorruptOwnerSlots: boolean;
+  /** Active registered owner slots in this task (excluding self and role/cross-task conflicts). */
+  readonly owners: ReadonlyArray<LongTaskBoundOwner>;
+  /** True when one or more registered owner slots were excluded due to role conflict or cross-task reuse. */
+  readonly hasExcludedOwners: boolean;
+}
+
 export type ReadLongTaskContextResult =
   | {
       readonly status: "bound";
@@ -23,6 +38,7 @@ export type ReadLongTaskContextResult =
       readonly updatedAt: string;
       readonly directory: string;
       readonly coordinatorThreadId?: string;
+      readonly binding?: LongTaskMetaBinding;
     }
   | { readonly status: "none" | "ambiguous" | "unavailable" };
 
@@ -70,6 +86,7 @@ interface BoundCandidate {
   readonly taskDirIno: bigint;
   readonly metaPath: string;
   readonly coordinatorThreadId?: string;
+  readonly binding: LongTaskMetaBinding;
 }
 
 interface CachedStateSummary {
@@ -83,8 +100,34 @@ interface CachedStateSummary {
 const stateSummaryCache = new Map<string, CachedStateSummary>();
 
 type MetaBindingResult =
-  | { readonly kind: "active-bound"; readonly coordinatorThreadId?: string }
-  | { readonly kind: "active-unmatched" | "role-conflict" | "inactive" | "corrupt" };
+  | {
+      readonly kind: "active-bound";
+      readonly coordinatorThreadId?: string;
+      readonly binding: LongTaskMetaBinding;
+    }
+  | { readonly kind: "active-unmatched"; readonly activeThreadIds: ReadonlySet<string> }
+  | { readonly kind: "role-conflict" | "inactive" | "corrupt" };
+
+function sameMetaBinding(a: LongTaskMetaBinding, b: LongTaskMetaBinding): boolean {
+  if (
+    a.role !== b.role ||
+    a.leadIdentityConflict !== b.leadIdentityConflict ||
+    a.hasCorruptOwnerSlots !== b.hasCorruptOwnerSlots ||
+    a.hasExcludedOwners !== b.hasExcludedOwners ||
+    a.owners.length !== b.owners.length
+  ) {
+    return false;
+  }
+  for (let i = 0; i < a.owners.length; i += 1) {
+    if (
+      a.owners[i]?.track !== b.owners[i]?.track ||
+      a.owners[i]?.threadId !== b.owners[i]?.threadId
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
 
 function isErrno(error: unknown, code: string): boolean {
   return (
@@ -437,6 +480,16 @@ function parseMetaBinding(content: string, targetThreadId: string): MetaBindingR
   }
 
   const activeNonBoundHolders = new Set<string>(activeNonBoundSlots.values());
+  const allActiveThreadIds = new Set<string>();
+  if (latestCoordinator !== null) allActiveThreadIds.add(latestCoordinator);
+  if (latestMain !== null) allActiveThreadIds.add(latestMain);
+  for (const holder of activeOwnerSlots.values()) {
+    allActiveThreadIds.add(holder);
+  }
+  for (const holder of activeNonBoundHolders) {
+    allActiveThreadIds.add(holder);
+  }
+
   if (leadLineCorrupt && latestLead === targetThreadId && !holdsOwnerSlot) {
     return { kind: "corrupt" };
   }
@@ -446,12 +499,41 @@ function parseMetaBinding(content: string, targetThreadId: string): MetaBindingR
         return { kind: "corrupt" };
       }
     }
-    return { kind: "active-unmatched" };
+    return { kind: "active-unmatched", activeThreadIds: allActiveThreadIds };
   }
 
   if (activeNonBoundHolders.has(targetThreadId)) {
     return { kind: "role-conflict" };
   }
+
+  const leadIdentityConflict =
+    latestCoordinator !== null && latestMain !== null && latestCoordinator !== latestMain;
+  const role: LongTaskMetaBinding["role"] = holdsLeadSlot ? "coordinator" : "owner";
+  const hasCorruptOwnerSlots = corruptOwnerSlots.size > 0;
+  const owners: LongTaskBoundOwner[] = [];
+  let hasExcludedOwners = false;
+
+  if (role === "coordinator" && !leadIdentityConflict && !leadLineCorrupt) {
+    for (const [slot, sessionId] of activeOwnerSlots.entries()) {
+      if (sessionId === targetThreadId) {
+        continue;
+      }
+      if (activeNonBoundHolders.has(sessionId)) {
+        hasExcludedOwners = true;
+        continue;
+      }
+      owners.push({ track: slot.slice("owner/".length), threadId: sessionId });
+    }
+    owners.sort((a, b) => a.track.localeCompare(b.track) || a.threadId.localeCompare(b.threadId));
+  }
+
+  const binding: LongTaskMetaBinding = {
+    role,
+    leadIdentityConflict,
+    hasCorruptOwnerSlots,
+    owners,
+    hasExcludedOwners,
+  };
 
   if (holdsOwnerSlot && !holdsLeadSlot && !leadLineCorrupt) {
     const reliableLead =
@@ -466,11 +548,11 @@ function parseMetaBinding(content: string, targetThreadId: string): MetaBindingR
       reliableLead !== targetThreadId &&
       !activeNonBoundHolders.has(reliableLead)
     ) {
-      return { kind: "active-bound", coordinatorThreadId: reliableLead };
+      return { kind: "active-bound", coordinatorThreadId: reliableLead, binding };
     }
   }
 
-  return { kind: "active-bound" };
+  return { kind: "active-bound", binding };
 }
 
 async function resolveWorkspaceCurrentTask(wsName: string, wsReal: string, signal: AbortSignal) {
@@ -802,7 +884,8 @@ async function verifyPostRunConsistency(
   const postBinding = parseMetaBinding(meta.bytes.toString("utf8"), threadId);
   if (
     postBinding.kind !== "active-bound" ||
-    postBinding.coordinatorThreadId !== candidate.coordinatorThreadId
+    postBinding.coordinatorThreadId !== candidate.coordinatorThreadId ||
+    !sameMetaBinding(postBinding.binding, candidate.binding)
   ) {
     return false;
   }
@@ -876,6 +959,7 @@ export async function readLongTaskContextWithOptions(
   }
 
   const candidates: BoundCandidate[] = [];
+  const otherActiveWorkspaceThreads = new Set<string>();
   let sawRoleConflict = false;
   let sawIntegrityFailure = false;
 
@@ -934,6 +1018,7 @@ export async function readLongTaskContextWithOptions(
               taskDirIno: current.taskDir.ino,
               metaPath: meta.path,
               coordinatorThreadId: binding.coordinatorThreadId,
+              binding: binding.binding,
             }
           : {
               wsName,
@@ -942,8 +1027,13 @@ export async function readLongTaskContextWithOptions(
               taskDirDev: current.taskDir.dev,
               taskDirIno: current.taskDir.ino,
               metaPath: meta.path,
+              binding: binding.binding,
             };
       candidates.push(candidate);
+    } else if (binding.kind === "active-unmatched") {
+      for (const activeId of binding.activeThreadIds) {
+        otherActiveWorkspaceThreads.add(activeId);
+      }
     } else if (binding.kind === "role-conflict") {
       sawRoleConflict = true;
     } else if (binding.kind === "corrupt") {
@@ -1016,6 +1106,20 @@ export async function readLongTaskContextWithOptions(
   }
   const updatedAt = DateTime.formatIso(updatedAtOption.value);
 
+  let resolvedBinding = bound.binding;
+  if (resolvedBinding.owners.length > 0 && otherActiveWorkspaceThreads.size > 0) {
+    const filteredOwners = resolvedBinding.owners.filter(
+      (owner) => !otherActiveWorkspaceThreads.has(owner.threadId),
+    );
+    if (filteredOwners.length !== resolvedBinding.owners.length) {
+      resolvedBinding = {
+        ...resolvedBinding,
+        owners: filteredOwners,
+        hasExcludedOwners: true,
+      };
+    }
+  }
+
   if (bound.coordinatorThreadId !== undefined) {
     return {
       status: "bound",
@@ -1023,6 +1127,7 @@ export async function readLongTaskContextWithOptions(
       updatedAt,
       directory: bound.taskDirReal,
       coordinatorThreadId: bound.coordinatorThreadId,
+      binding: resolvedBinding,
     };
   }
   return {
@@ -1030,6 +1135,7 @@ export async function readLongTaskContextWithOptions(
     text: parsedText,
     updatedAt,
     directory: bound.taskDirReal,
+    binding: resolvedBinding,
   };
 }
 

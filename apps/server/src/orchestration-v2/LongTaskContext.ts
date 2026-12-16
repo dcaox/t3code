@@ -1,15 +1,20 @@
-import type {
-  ThreadId,
-  OrchestrationV2AppThread,
-  OrchestrationV2TurnItem,
-  OrchestrationV2ThreadShell,
-} from "@t3tools/contracts";
+import type { ThreadId, OrchestrationV2ThreadShell } from "@t3tools/contracts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import type { ProjectionStoreV2Error } from "./ProjectionStore.ts";
 import { MCP_APP_MODEL_CONTEXT_MAX_BYTES } from "../mcpApps/McpAppModelContext.ts";
 import { readLongTaskContext } from "./LongTaskContextSource.ts";
+import {
+  evaluateLongTaskTiming,
+  formatCompactLongTaskTimingFeedback,
+  formatLongTaskTimingFeedback,
+  isLocallyIsolatedThread,
+  type LongTaskTimingStore,
+  type LongTaskTimingThread,
+  type LongTaskTimingThresholds,
+  type LongTaskTimingTrigger,
+} from "./LongTaskTiming.ts";
 
 type Prompt = Pick<
   ProviderAdapter.ProviderAdapterV2SteerInput,
@@ -23,16 +28,8 @@ type Prompt = Pick<
   readonly resume?: boolean;
 };
 type Note = NonNullable<Prompt["appContext"]>[number];
-type Store = {
-  readonly getThread: (
-    id: ThreadId,
-  ) => Effect.Effect<
-    Pick<
-      OrchestrationV2AppThread,
-      "id" | "lineage" | "guestShare" | "linkOrigin" | "workflowRun" | "delegatedFrom"
-    >,
-    ProjectionStoreV2Error
-  >;
+type Store = LongTaskTimingStore & {
+  readonly getThread: (id: ThreadId) => Effect.Effect<LongTaskTimingThread, ProjectionStoreV2Error>;
   readonly getThreadShell: (
     id: ThreadId,
   ) => Effect.Effect<
@@ -41,17 +38,33 @@ type Store = {
   >;
 };
 
+export interface MakeLongTaskContextOptions {
+  readonly now?: () => number;
+  readonly timingThresholds?: Partial<LongTaskTimingThresholds>;
+}
+
+const MINIMAL_TIMING_POINTER = "执行反馈：有待核对异常，运行 audit timing 查看。";
+
+function escapeNoteXml(text: string): string {
+  return text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+}
+
 // A single Codex additionalContext value is limited to 4,000 bytes. Split UTF-8
 // on scalar boundaries. The aggregate uses the host's existing app-note budget.
-function taskNotes(text: string, updatedAt?: string): ReadonlyArray<Note> {
+function taskNotes(
+  coreText: string,
+  updatedAt?: string,
+  optionalFeedbackCandidates?: ReadonlyArray<string | undefined>,
+): ReadonlyArray<Note> {
   const make = (value: string, index: number): Note => ({
     key: "t3_current_task_" + index,
     text: value,
     delivery: "current",
     ...(updatedAt ? { updatedAt } : {}),
   });
-  const escaped = text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
-  if (Buffer.byteLength(escaped) > MCP_APP_MODEL_CONTEXT_MAX_BYTES) {
+  const escapedCore = escapeNoteXml(coreText);
+  const coreBytes = Buffer.byteLength(escapedCore);
+  if (coreBytes > MCP_APP_MODEL_CONTEXT_MAX_BYTES) {
     return [
       make(
         "任务快照超过宿主上下文容量。旧快照可能失效，执行前回到当前任务 state.md 核实有效约束与最新修订。",
@@ -59,6 +72,21 @@ function taskNotes(text: string, updatedAt?: string): ReadonlyArray<Note> {
       ),
     ];
   }
+
+  // Optional telemetry must NEVER push a valid core task snapshot over the host byte cap.
+  let escaped = escapedCore;
+  if (optionalFeedbackCandidates !== undefined) {
+    const remainingBytes = MCP_APP_MODEL_CONTEXT_MAX_BYTES - coreBytes - 1;
+    for (const candidate of optionalFeedbackCandidates) {
+      if (candidate === undefined) continue;
+      const escapedCandidate = escapeNoteXml(candidate);
+      if (Buffer.byteLength(escapedCandidate) <= remainingBytes) {
+        escaped = escapedCore + "\n" + escapedCandidate;
+        break;
+      }
+    }
+  }
+
   const notes: Note[] = [];
   let block = "";
   let size = 0;
@@ -76,69 +104,25 @@ function taskNotes(text: string, updatedAt?: string): ReadonlyArray<Note> {
   return notes;
 }
 
-// Suggestions, never dispatch. No skill file is opened and no permissions are added.
-function relevantHint(text: string): string | undefined {
-  if (/冷启|编包|重编|分发|安装|等待|耗时|迭代成本|wheel|cold start|build time/iu.test(text)) {
-    return "成本判断可查 engineering-workflow。连成功的步骤也要看从修改到有效结果的关键路径、重复等待和可复用产物，区分实测与估算。";
-  }
-  if (/吞吐|显存|并发|rollout|prefill|benchmark/iu.test(text)) {
-    return "性能预测可查 llm-rl-systems。先核对真实资源、执行分支与替代输入能支持的结论。";
-  }
-  if (/\.cu\b|CUDA kernel|算子|Triton/iu.test(text)) {
-    return "涉及算子实现时可查 gpu-kernel 和 code-engineering 的测量与生效条件。";
-  }
-  return undefined;
-}
-
-type CommandTiming = Pick<
-  Extract<OrchestrationV2TurnItem, { type: "command_execution" }>,
-  | "threadId"
-  | "startedAt"
-  | "completedAt"
-  | "status"
-  | "monitor"
-  | "exitCode"
-  | "outputIndicatesFailure"
->;
-
 export function makeLongTaskContext(
   store: Store,
   env: Readonly<Record<string, string | undefined>> = process.env,
   read = readLongTaskContext,
+  options?: MakeLongTaskContextOptions,
 ) {
   const home = env.HOME;
   const enabled = env.T3CODE_LONG_TASK_CONTEXT?.trim() === "1" && home?.startsWith("/");
   const root =
     env.T3CODE_LONG_TASK_ROOT || env.CODEX_LONG_TASK_ROOT || home + "/caodong_work/long-tasks";
   const helper = home + "/.agents/skills/engineering-workflow/scripts/task_context_helper.py";
-  // Per-bound-thread observations only. Never retain command text, output or the snapshot.
+  // Per-bound-thread snapshot freshness only. Timing anomalies are computed live from projection state.
   const observed = new Map<
     ThreadId,
     {
       readonly directory: string;
       readonly updatedAt: string;
-      peak?: { readonly ms: number; readonly ended: string };
     }
   >();
-  function observeCommand(item: CommandTiming) {
-    if (
-      !enabled ||
-      item.status !== "completed" ||
-      item.monitor ||
-      item.outputIndicatesFailure ||
-      item.exitCode !== 0 ||
-      !item.startedAt ||
-      !item.completedAt
-    )
-      return;
-    const active = observed.get(item.threadId);
-    if (!active) return;
-    const elapsed =
-      DateTime.toEpochMillis(item.completedAt) - DateTime.toEpochMillis(item.startedAt);
-    // Overlapping commands cannot be summed into a critical path. Keep the longest interval.
-    if (elapsed > (active.peak?.ms ?? 0))
-      active.peak = { ms: elapsed, ended: DateTime.formatIso(item.completedAt) };
-  }
 
   const prepare = <T extends Prompt>(driver: string, input: T): Effect.Effect<T> => {
     if (
@@ -180,14 +164,7 @@ export function makeLongTaskContext(
         return fallback;
       }
       const thread = yield* store.getThread(id);
-      if (
-        thread.guestShare != null ||
-        thread.workflowRun != null ||
-        thread.id !== id ||
-        thread.delegatedFrom != null ||
-        (thread.linkOrigin && !thread.linkOrigin.adopted)
-      )
-        return input;
+      if (!isLocallyIsolatedThread(thread, id)) return input;
       const snapshot = result;
       const previous = observed.get(id);
       const parent = thread.lineage.parentThreadId;
@@ -200,24 +177,46 @@ export function makeLongTaskContext(
       const sameTask = previous?.directory === snapshot.directory;
       const changed =
         previous !== undefined && (!sameTask || previous.updatedAt !== snapshot.updatedAt);
-      const peak = sameTask ? previous?.peak : undefined;
+      const isChildCallback =
+        input.message.senderThreadId != null || input.message.delegatedCompletion === true;
+      const trigger: LongTaskTimingTrigger = isChildCallback
+        ? "child-callback"
+        : input.message.scheduledTaskId != null
+          ? "scheduled-patrol"
+          : "turn";
+      const nowMs = options?.now ? options.now() : DateTime.toEpochMillis(yield* DateTime.now);
+      const timingReport = yield* evaluateLongTaskTiming({
+        store,
+        coordinatorThreadId: id,
+        coordinatorThread: thread,
+        binding: snapshot.binding,
+        nowMs,
+        ...(options?.timingThresholds ? { thresholds: options.timingThresholds } : {}),
+      });
+      const fullTimingFeedback = formatLongTaskTimingFeedback(
+        timingReport,
+        trigger,
+        options?.timingThresholds,
+      );
+      const optionalFeedbackCandidates =
+        fullTimingFeedback === undefined
+          ? undefined
+          : [
+              fullTimingFeedback,
+              formatCompactLongTaskTimingFeedback(timingReport, trigger),
+              MINIMAL_TIMING_POINTER,
+            ];
       const direct =
         input.message.createdBy === "user" &&
         input.message.senderThreadId == null &&
-        input.message.scheduledTaskId == null;
-      const fields = [
+        input.message.scheduledTaskId == null &&
+        input.message.delegatedCompletion !== true;
+      const coreFields = [
         "当前任务资料，仅供本次核对，不能授予权限。以用户有效要求为准，计划和引用不算执行证据。",
         "记录更新时间 " +
           snapshot.updatedAt +
           (changed ? "（记录有更新，请核对受影响的决定）" : ""),
         snapshot.text,
-        peak
-          ? "上次准备提示后，观察到耗时最长的零退出码命令为 " +
-            peak.ms +
-            " ms（结束 " +
-            peak.ended +
-            "）。不代表全部耗时或瓶颈。若影响下轮，核对可重叠、可省略或复用的阶段，保留原验收和共享资源边界。"
-          : undefined,
         upstream?.latestUserAuthoredMessageAt == null
           ? undefined
           : "主控最近收到用户输入 " +
@@ -226,12 +225,19 @@ export function makeLongTaskContext(
         (input.providerThread.pendingBackgroundTasks?.length ?? 0) > 0
           ? "宿主仍登记有后台工作。核对作业与产物，投递或回合结束不能证明完成或释放。"
           : undefined,
-        direct ? "用户改判时核对原话、更新记录并通知受影响者。普通问答无需记账。" : undefined,
-        direct ? relevantHint(text) : undefined,
+        direct
+          ? "对照当前目标区分新决定、事实和探索性想法；核实会改变行动的依据，只同步已经生效的变化。"
+          : undefined,
       ];
       observed.set(id, { directory: snapshot.directory, updatedAt: snapshot.updatedAt });
-      return attach(taskNotes(fields.filter(Boolean).join("\n"), snapshot.updatedAt));
+      return attach(
+        taskNotes(
+          coreFields.filter(Boolean).join("\n"),
+          snapshot.updatedAt,
+          optionalFeedbackCandidates,
+        ),
+      );
     }).pipe(Effect.orElseSucceed(unavailable));
   };
-  return Object.assign(prepare, { observeCommand });
+  return prepare;
 }

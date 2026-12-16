@@ -1061,4 +1061,85 @@ describe("LongTaskContextSource", () => {
     );
     expect(timeoutRes).toEqual({ status: "unavailable" });
   });
+
+  it("exposes verified coordinator owner bindings while flagging lead conflicts, role conflicts, and cross-task reuse", async () => {
+    const tmp = await makeTempDir();
+    const root = NodePath.join(tmp, "long-tasks");
+    const signal = new AbortController().signal;
+
+    // Workspace 1: clean coordinator with valid owner, role-conflicted owner, dual self-owner, and cross-task owner.
+    await createTaskFixture({
+      root,
+      workspace: "ws-main",
+      taskId: "20261216-100000-main",
+      meta: activeMetaDoc([
+        "session: coordinator · agy · host:/repo · thread-coord-clean",
+        "session: owner/wave5-real-mxfp4 · agy · host:/repo · thread-owner-valid",
+        "session: owner/self-dual · agy · host:/repo · thread-coord-clean",
+        "session: owner/role-bad · agy · host:/repo · thread-owner-reviewer",
+        "session: reviewer/check · codex · host:/repo · thread-owner-reviewer",
+        "session: owner/shared-other · agy · host:/repo · thread-cross-task",
+      ]),
+      state: validStateDoc(),
+    });
+
+    // Workspace 2: another active task reusing thread-cross-task.
+    await createTaskFixture({
+      root,
+      workspace: "ws-other",
+      taskId: "20261216-100100-other",
+      meta: activeMetaDoc([
+        "session: coordinator · agy · host:/repo · thread-other-coord",
+        "session: owner/other · agy · host:/repo · thread-cross-task",
+      ]),
+      state: validStateDoc(),
+    });
+
+    const cleanRes = await readLongTaskContext({
+      root,
+      helper: helperFixture,
+      threadId: "thread-coord-clean",
+      signal,
+    });
+    expect(cleanRes.status).toBe("bound");
+    if (cleanRes.status === "bound") {
+      expect(cleanRes.binding).toEqual({
+        role: "coordinator",
+        leadIdentityConflict: false,
+        hasCorruptOwnerSlots: false,
+        owners: [{ track: "wave5-real-mxfp4", threadId: "thread-owner-valid" }],
+        hasExcludedOwners: true,
+      });
+    }
+
+    // Separate root with conflicting main vs coordinator identity -> leadIdentityConflict=true, owners=[].
+    const rootConflict = NodePath.join(tmp, "long-tasks-conflict");
+    await createTaskFixture({
+      root: rootConflict,
+      workspace: "ws-conflict",
+      taskId: "20261216-100200-conflict",
+      meta: activeMetaDoc([
+        "session: main · codex · host:/repo · thread-old-main",
+        "session: coordinator · agy · host:/repo · thread-new-coord",
+        "session: owner/wave5 · agy · host:/repo · thread-owner-1",
+      ]),
+      state: validStateDoc(),
+    });
+    const conflictRes = await readLongTaskContext({
+      root: rootConflict,
+      helper: helperFixture,
+      threadId: "thread-new-coord",
+      signal,
+    });
+    expect(conflictRes.status).toBe("bound");
+    if (conflictRes.status === "bound") {
+      expect(conflictRes.binding).toEqual({
+        role: "coordinator",
+        leadIdentityConflict: true,
+        hasCorruptOwnerSlots: false,
+        owners: [],
+        hasExcludedOwners: false,
+      });
+    }
+  });
 });

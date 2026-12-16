@@ -406,3 +406,120 @@ it.effect.each(storageCases)(
       );
     }).pipe(Effect.provide(Layer.merge(storeLayer, SqlitePersistence.layerMemory))),
 );
+
+it.effect.each(storageCases)(
+  "$storage: steer forwards delegatedCompletion flag only for delegated completion wake messages",
+  ({ storeLayer }) =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const now = yield* DateTime.now;
+      const delegatedMessageId = MessageId.make("control:message:delegated");
+      const taskId = NodeId.make("control:delegated-task");
+      const events = fixtureEvents(now).map((event) =>
+        event.type === "run.created"
+          ? {
+              ...event,
+              payload: {
+                ...event.payload,
+                delegatedCompletion: {
+                  disposition: "open" as const,
+                  nextGeneration: 2,
+                  delivery: {
+                    kind: "steer" as const,
+                    generation: 1,
+                    messageId: delegatedMessageId,
+                    runId,
+                    taskIds: [taskId],
+                  },
+                },
+              },
+            }
+          : event,
+      );
+      yield* Effect.forEach(events, (event) => store.apply(event), { discard: true });
+      yield* store.apply({
+        id: EventId.make("control:message:delegated"),
+        type: "message.updated",
+        threadId,
+        occurredAt: now,
+        payload: {
+          id: delegatedMessageId,
+          threadId,
+          runId,
+          nodeId,
+          role: "user",
+          text: "Delegated task finished.",
+          attachments: [],
+          streaming: false,
+          createdBy: "agent",
+          creationSource: "server",
+          delegatedCompletion: {
+            parentRunId: runId,
+            generation: 1,
+            taskIds: [taskId],
+          },
+          createdAt: now,
+          updatedAt: now,
+        },
+      });
+
+      const seenSteers: Array<{
+        readonly messageId: MessageId;
+        readonly delegatedCompletion?: boolean;
+      }> = [];
+      const layerSessions = Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
+        get: () =>
+          Effect.succeedSome({
+            steerTurn: (input: {
+              message: {
+                messageId: MessageId;
+                delegatedCompletion?: boolean;
+              };
+            }) =>
+              Effect.sync(() => {
+                seenSteers.push({
+                  messageId: input.message.messageId,
+                  ...(input.message.delegatedCompletion === undefined
+                    ? {}
+                    : { delegatedCompletion: input.message.delegatedCompletion }),
+                });
+              }),
+          } as never),
+      });
+      const layerEvents = Layer.mock(EventSink.EventSinkV2)({
+        latestSequence: () => Effect.succeed(0),
+        stream: () => Stream.empty,
+      });
+
+      yield* Effect.gen(function* () {
+        const control = yield* ProviderTurnControlService.ProviderTurnControlServiceV2;
+        yield* control.steer({
+          threadId,
+          providerThreadId,
+          providerTurnId,
+          providerSessionId,
+          messageId,
+        });
+        yield* control.steer({
+          threadId,
+          providerThreadId,
+          providerTurnId,
+          providerSessionId,
+          messageId: delegatedMessageId,
+        });
+      }).pipe(
+        Effect.provide(
+          ProviderTurnControlService.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(layerSessions, layerEvents, McpAppModelContext.layerEmpty),
+            ),
+          ),
+        ),
+      );
+
+      assert.deepEqual(seenSteers, [
+        { messageId },
+        { messageId: delegatedMessageId, delegatedCompletion: true },
+      ]);
+    }).pipe(Effect.provide(Layer.merge(storeLayer, SqlitePersistence.layerMemory))),
+);
