@@ -9,6 +9,7 @@ import type {
   OrchestrationV2CreationSource,
   OrchestrationV2DomainEvent,
   OrchestrationV2ProviderRef,
+  OrchestrationV2ProviderTurn,
   OrchestrationV2Run,
   OrchestrationV2ThreadProjection,
   OrchestrationV2TurnItem,
@@ -307,37 +308,129 @@ export function delegatedTaskReportRuns(
   return end === -1 ? earlier : earlier.slice(0, end);
 }
 
+const isRecoveredRetryTurnItem = (
+  item: OrchestrationV2TurnItem,
+): item is Extract<OrchestrationV2TurnItem, { readonly type: "error" }> =>
+  item.type === "error" && item.status === "completed" && item.retry !== undefined;
+
+const isUnresolvedErrorTurnItem = (
+  item: OrchestrationV2TurnItem,
+): item is Extract<OrchestrationV2TurnItem, { readonly type: "error" }> =>
+  item.type === "error" && !isRecoveredRetryTurnItem(item);
+
+export function providerTurnForRun(
+  projection: Pick<OrchestrationV2ThreadProjection, "providerTurns"> & {
+    readonly attempts?: OrchestrationV2ThreadProjection["attempts"];
+  },
+  run: OrchestrationV2Run,
+): OrchestrationV2ProviderTurn | undefined {
+  if (run.activeAttemptId === null) {
+    return undefined;
+  }
+  const latest = latestProviderTurnForAttempt(projection.providerTurns, run.activeAttemptId);
+  if (latest !== undefined) {
+    return latest;
+  }
+  const namedTurnId = projection.attempts?.find(
+    (candidate) => candidate.id === run.activeAttemptId,
+  )?.providerTurnId;
+  return namedTurnId === undefined || namedTurnId === null
+    ? undefined
+    : projection.providerTurns.find((turn) => turn.id === namedTurnId);
+}
+
+export function unresolvedNamedProviderTurnId(
+  projection: Pick<OrchestrationV2ThreadProjection, "providerTurns"> & {
+    readonly attempts?: OrchestrationV2ThreadProjection["attempts"];
+  },
+  run: OrchestrationV2Run,
+): ProviderTurnId | undefined {
+  if (run.activeAttemptId === null) {
+    return undefined;
+  }
+  if (latestProviderTurnForAttempt(projection.providerTurns, run.activeAttemptId) !== undefined) {
+    return undefined;
+  }
+  const namedTurnId = projection.attempts?.find(
+    (candidate) => candidate.id === run.activeAttemptId,
+  )?.providerTurnId;
+  if (namedTurnId == null) {
+    return undefined;
+  }
+  return projection.providerTurns.some((turn) => turn.id === namedTurnId) ? undefined : namedTurnId;
+}
+
 /**
  * `runs` scopes where a run that completed without saying anything finds its report, see
  * `delegatedTaskReportRuns`. The projection must hold the assistant records of every run given.
+ * Distinguishes `terminalRunId` (the run that decided the terminal outcome) from `reportRunId`
+ * (the run that supplied the report text). Never falls back to an earlier run when the terminal
+ * run failed, has an unresolved error item, or has an unconfirmed/unresolved/non-completed provider
+ * turn.
  */
 export function subagentResultForRun(
   projection: Pick<OrchestrationV2ThreadProjection, "messages" | "turnItems" | "providerTurns"> & {
     readonly runs?: ReadonlyArray<OrchestrationV2Run>;
+    readonly attempts?: OrchestrationV2ThreadProjection["attempts"];
   },
   run: OrchestrationV2Run,
 ) {
-  const result = resultOfRun(projection, run);
+  const latestTurn = providerTurnForRun(projection, run);
+  const unresolvedTurnId = unresolvedNamedProviderTurnId(projection, run);
+  const unconfirmedTurn =
+    unresolvedTurnId !== undefined ||
+    (latestTurn !== undefined && latestTurn.status !== "completed");
+  const result = resultOfRun(projection, run, latestTurn, unresolvedTurnId);
+  const hasUnresolvedError = projection.turnItems.some(
+    (item) =>
+      isUnresolvedErrorTurnItem(item) &&
+      (item.runId === run.id ||
+        (latestTurn !== undefined && item.providerTurnId === latestTurn.id)),
+  );
   if (
     run.status !== "completed" ||
+    hasUnresolvedError ||
+    unconfirmedTurn ||
     result.messageId !== null ||
     result.turnItemId !== null ||
     subagentStopNotice(projection, run) !== undefined
-  )
-    return result;
+  ) {
+    return {
+      ...result,
+      terminalRunId: run.id,
+      reportRunId: run.id,
+    };
+  }
   for (const earlier of delegatedTaskReportRuns(
     { runs: projection.runs ?? [], messages: projection.messages },
     run,
   )) {
-    const report = resultOfRun(projection, earlier);
-    if (report.messageId !== null || report.turnItemId !== null) return report;
+    const report = resultOfRun(
+      projection,
+      earlier,
+      providerTurnForRun(projection, earlier),
+      unresolvedNamedProviderTurnId(projection, earlier),
+    );
+    if (report.messageId !== null || report.turnItemId !== null) {
+      return {
+        ...report,
+        terminalRunId: run.id,
+        reportRunId: earlier.id,
+      };
+    }
   }
-  return result;
+  return {
+    ...result,
+    terminalRunId: run.id,
+    reportRunId: run.id,
+  };
 }
 
 function resultOfRun(
   projection: Pick<OrchestrationV2ThreadProjection, "messages" | "turnItems" | "providerTurns">,
   run: OrchestrationV2Run,
+  latestTurn: OrchestrationV2ProviderTurn | undefined,
+  unresolvedTurnId: ProviderTurnId | undefined,
 ): {
   readonly text: string;
   readonly messageId: OrchestrationV2ConversationMessage["id"] | null;
@@ -369,31 +462,41 @@ function resultOfRun(
         DateTime.toEpochMillis(right.createdAt) - DateTime.toEpochMillis(left.createdAt),
     )[0] ??
     null;
-  const failure =
-    run.status === "failed"
-      ? projection.turnItems
-          .filter((item) => item.runId === run.id && item.type === "error")
-          .toSorted((left, right) => right.ordinal - left.ordinal)[0]
+  const failure = projection.turnItems
+    .filter(
+      (item) =>
+        isUnresolvedErrorTurnItem(item) &&
+        (item.runId === run.id ||
+          (latestTurn !== undefined && item.providerTurnId === latestTurn.id)),
+    )
+    .toSorted((left, right) => right.ordinal - left.ordinal)[0];
+  const activeFailure =
+    run.status === "failed" ||
+    latestTurn?.status === "failed" ||
+    (failure !== undefined && turnItem === null && message === null)
+      ? failure
       : undefined;
   const reportBeforeFailure =
-    failure !== undefined && turnItem !== null && turnItem.ordinal < failure.ordinal
+    activeFailure !== undefined && turnItem !== null && turnItem.ordinal < activeFailure.ordinal
       ? (message?.text ?? turnItem.text)
       : undefined;
   const report = message?.text ?? turnItem?.text;
-  const text =
-    (failure?.type === "error"
-      ? reportBeforeFailure === undefined
-        ? failure.failure.message
-        : `${failure.failure.message}\n\nLast assistant message before the run failed:\n\n${reportBeforeFailure}`
-      : undefined) ??
-    withStopNotice(
-      projection,
-      run,
-      report ??
-        (run.status === "completed"
+  const fallbackWithoutReport =
+    unresolvedTurnId !== undefined
+      ? "Child task provider turn did not confirm completion."
+      : latestTurn !== undefined && latestTurn.status !== "completed"
+        ? latestTurn.status === "failed"
+          ? "Child task failed before confirming completion."
+          : "Child task provider turn did not confirm completion."
+        : run.status === "completed"
           ? "Child task completed without an assistant result."
-          : `Child task ended with status ${run.status}.`),
-    );
+          : `Child task ended with status ${run.status}.`;
+  const text =
+    (activeFailure?.type === "error"
+      ? reportBeforeFailure === undefined
+        ? activeFailure.failure.message
+        : `${activeFailure.failure.message}\n\nLast assistant message before the run failed:\n\n${reportBeforeFailure}`
+      : undefined) ?? withStopNotice(projection, run, report ?? fallbackWithoutReport);
   const executedModel = latestProviderTurnForAttempt(
     projection.providerTurns,
     run.activeAttemptId,
@@ -403,8 +506,8 @@ function resultOfRun(
       executedModel === undefined
         ? text
         : withExecutedModelNote(text, run.modelSelection.model, executedModel),
-    messageId: failure === undefined ? (message?.id ?? turnItem?.messageId ?? null) : null,
-    turnItemId: failure?.id ?? turnItem?.id ?? null,
+    messageId: activeFailure === undefined ? (message?.id ?? turnItem?.messageId ?? null) : null,
+    turnItemId: activeFailure?.id ?? turnItem?.id ?? null,
   };
 }
 

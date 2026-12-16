@@ -44,10 +44,12 @@ import {
   readAntigravityPendingReply,
   readAntigravityPromptBackgroundActivity,
   readAntigravitySubagentTranscript,
+  snapshotAntigravityPendingReply,
 } from "../../provider/acp/AntigravityChildWork.ts";
 import { readAntigravityClientTextFile } from "../../provider/acp/AntigravityClientFiles.ts";
 import {
   readAntigravityContextVersion,
+  watchAntigravityContinuationOutcome,
   watchAntigravityPromptOutcome,
 } from "../../provider/acp/AntigravityTurnOutcome.ts";
 import {
@@ -126,6 +128,7 @@ export interface AntigravityAdapterV2Options {
   readonly onSessionEvent?: AcpAdapterV2Flavor["onSessionEvent"];
   readonly nativeLogging?: Parameters<typeof makeAcpAdapterV2>[0]["nativeLogging"];
   readonly continuationRequests?: Parameters<typeof makeAcpAdapterV2>[0]["continuationRequests"];
+  readonly testHooks?: Parameters<typeof makeAcpAdapterV2>[0]["testHooks"];
   /** The agent's GEMINI_HOME. Its session logs show turns that ended on an upstream error. */
   readonly profileDirectory?: string;
   readonly userHome?: string;
@@ -516,8 +519,10 @@ export function makeAntigravityAcpAdapterFlavor(
       : {
           // Verify silent prompts shortly after usage_update closes a reply instead of waiting 15m.
           unsettledReplyVerifyGrace: "10 seconds",
-          watchPromptOutcome: (sessionId, turnStart) =>
-            watchAntigravityPromptOutcome(profileDirectory, sessionId, turnStart),
+          watchPromptOutcome: (sessionId, turnStart, previous) =>
+            watchAntigravityPromptOutcome(profileDirectory, sessionId, turnStart, previous),
+          watchContinuationOutcome: (sessionId, previous) =>
+            watchAntigravityContinuationOutcome(profileDirectory, sessionId, previous),
           readSessionContextVersion: (sessionId) =>
             readAntigravityContextVersion(profileDirectory, sessionId),
           subagentsOutlivingPrompt: ({ sessionId, nativeTaskIds, childSessionIds }) =>
@@ -547,8 +552,16 @@ export function makeAntigravityAcpAdapterFlavor(
               siblings,
               finalize,
             }),
-          hasPendingReply: (sessionId: string) =>
+          hasPendingReply: (sessionId: string, options) =>
             readAntigravityPendingReply({
+              profileDirectory,
+              sessionId,
+              ...(options?.ignoreRetired === undefined
+                ? {}
+                : { ignoreRetired: options.ignoreRetired }),
+            }),
+          snapshotPendingReply: (sessionId: string) =>
+            snapshotAntigravityPendingReply({
               profileDirectory,
               sessionId,
             }),
@@ -581,5 +594,6 @@ export const makeAntigravityAdapterV2 = Effect.fn("makeAntigravityAdapterV2")(fu
     ...(options.continuationRequests === undefined
       ? {}
       : { continuationRequests: options.continuationRequests }),
+    ...(options.testHooks === undefined ? {} : { testHooks: options.testHooks }),
   });
 });

@@ -1452,7 +1452,7 @@ const BACKGROUND_TASK_STARTED = /^Tool is running as a background task with task
 const BACKGROUND_TASK_FINISHED = /^Task id "([^"]+)" finished with result:/u;
 const BACKGROUND_TASK_CANCELLED =
   /^(?:Created At: .*\nCompleted At: .*\n)*Task "([^"]+)" cancelled\.\s*$/u;
-const RUNNING_STEP_STATUSES = new Set(["RUNNING", "PENDING", "IN_PROGRESS"]);
+const RUNNING_STEP_STATUSES = new Set(["RUNNING", "PENDING", "IN_PROGRESS", "WAITING"]);
 const isRunningStep = (step: TranscriptStep) =>
   RUNNING_STEP_STATUSES.has(step.status?.trim().toUpperCase() ?? "");
 const recordedSince = (step: TranscriptStep, agentStartedAt: number) => {
@@ -1664,30 +1664,31 @@ const decodeInboxPriorityMessage = Schema.decodeUnknownOption(
   ),
 );
 
-/** Whether a high-priority message waits unread; `undefined` when the inbox cannot be read in full. */
-async function readUnreadWakingInboxMessage(
+/** Read all unread high-priority inbox message keys; `complete` is false if the inbox could not be read in full. */
+async function readUnreadWakingInboxMessageKeys(
   profileRoot: string,
   sessionId: string,
-): Promise<boolean | undefined> {
+): Promise<{ readonly keys: ReadonlyArray<string>; readonly complete: boolean }> {
   const directory = ["antigravity-acp", "brain", sessionId, ".system_generated", "messages"];
   const inbox = await antigravityManagedPath(profileRoot, directory, "directory");
-  if (inbox === undefined) return false;
+  if (inbox === undefined) return { keys: [], complete: true };
   const entries = await NodeFSP.readdir(inbox.path).catch(() => undefined);
-  if (entries === undefined) return undefined;
+  if (entries === undefined) return { keys: [], complete: false };
   const messageNames = entries.filter((name) => name.endsWith(".json") && name !== "read.json");
-  if (messageNames.length === 0) return false;
-  if (messageNames.length > MAX_INBOX_DIRECTORY_FILES) return undefined;
+  if (messageNames.length === 0) return { keys: [], complete: true };
+  if (messageNames.length > MAX_INBOX_DIRECTORY_FILES) return { keys: [], complete: false };
   let readReceipts: Readonly<Record<string, boolean>> = {};
   if (entries.includes("read.json")) {
     const rawReceipts = await readManagedChildFile(inbox.path, "read.json");
-    if (rawReceipts === undefined) return undefined;
+    if (rawReceipts === undefined) return { keys: [], complete: false };
     const decodedReceipts = decodeReadReceipts(rawReceipts);
-    if (Option.isNone(decodedReceipts)) return undefined;
+    if (Option.isNone(decodedReceipts)) return { keys: [], complete: false };
     readReceipts = decodedReceipts.value;
   }
   const unreadNames = messageNames.filter((name) => readReceipts[name.slice(0, -5)] !== true);
-  if (unreadNames.length === 0) return false;
-  if (unreadNames.length > MAX_MESSAGE_FILES) return undefined;
+  if (unreadNames.length === 0) return { keys: [], complete: true };
+  if (unreadNames.length > MAX_MESSAGE_FILES) return { keys: [], complete: false };
+  const keys: Array<string> = [];
   let unreadable = false;
   for (const name of unreadNames) {
     const raw = await readManagedChildFile(inbox.path, name);
@@ -1697,16 +1698,33 @@ async function readUnreadWakingInboxMessage(
       continue;
     }
     if (decoded.value.id !== undefined && readReceipts[decoded.value.id] === true) continue;
-    if (decoded.value.priority === HIGH_PRIORITY_MESSAGE) return true;
+    if (decoded.value.priority === HIGH_PRIORITY_MESSAGE) {
+      keys.push(`${name}:${decoded.value.id ?? ""}`);
+    }
   }
-  return unreadable ? undefined : false;
+  keys.sort();
+  return { keys, complete: !unreadable };
 }
 
-async function hasUnreadWakingInboxMessage(
+/** Whether a high-priority message waits unread; `undefined` when the inbox cannot be read in full. */
+async function readUnreadWakingInboxMessage(
   profileRoot: string,
   sessionId: string,
-): Promise<boolean> {
-  return (await readUnreadWakingInboxMessage(profileRoot, sessionId)) === true;
+): Promise<boolean | undefined> {
+  const unread = await readUnreadWakingInboxMessageKeys(profileRoot, sessionId);
+  if (unread.keys.length > 0) return true;
+  return unread.complete ? false : undefined;
+}
+
+function isPendingTranscriptStep(lastStep: typeof TranscriptLine.Type): boolean {
+  if (lastStep.type === "SYSTEM_MESSAGE") {
+    return (
+      lastStep.content === undefined ||
+      lastStep.content.includes(`priority=${HIGH_PRIORITY_MESSAGE}`) ||
+      !lastStep.content.includes(`priority=${LOW_PRIORITY_MESSAGE}`)
+    );
+  }
+  return lastStep.type === "PLANNER_RESPONSE" && isRunningStep(lastStep);
 }
 
 async function readLastTranscriptLine(
@@ -1840,25 +1858,85 @@ export const readAntigravityExecutedModel = Effect.fn("readAntigravityExecutedMo
   },
 );
 
+interface AntigravityRetiredPendingReply {
+  readonly stepIndexUpTo?: number;
+  readonly unreadWakeIds?: ReadonlyArray<string>;
+  readonly ignoreUnindexedTranscriptStep?: boolean;
+}
+
 /**
- * True when `agy` has a high-priority wake queued in the session's inbox or already dequeued as
- * the trailing `SYSTEM_MESSAGE` step in `transcript.jsonl` with no `PLANNER_RESPONSE` yet.
+ * Captures the specific unread inbox wakes and/or pending transcript step present at timeout so
+ * later idle checks can ignore only that retired work while still protecting newly arrived wakes
+ * or steps.
+ */
+export const snapshotAntigravityPendingReply = Effect.fn("snapshotAntigravityPendingReply")(
+  function* (input: { readonly profileDirectory: string; readonly sessionId: string }) {
+    if (!NATIVE_ID.test(input.sessionId)) return undefined;
+    const snapshot = async (): Promise<AntigravityRetiredPendingReply | undefined> => {
+      const profileRoot = await antigravityProfileRoot(input.profileDirectory);
+      if (profileRoot === undefined) return undefined;
+      const unread = await readUnreadWakingInboxMessageKeys(profileRoot, input.sessionId);
+      const lastStep = await readLastTranscriptLine(profileRoot, input.sessionId);
+      const pendingStep =
+        lastStep !== undefined && isPendingTranscriptStep(lastStep) ? lastStep : undefined;
+      if (!unread.complete && unread.keys.length === 0 && pendingStep === undefined) {
+        return undefined;
+      }
+      return {
+        unreadWakeIds: unread.keys,
+        ...(pendingStep?.step_index === undefined ? {} : { stepIndexUpTo: pendingStep.step_index }),
+        ...(pendingStep !== undefined && pendingStep.step_index === undefined
+          ? { ignoreUnindexedTranscriptStep: true }
+          : {}),
+      };
+    };
+    return yield* Effect.tryPromise({
+      try: snapshot,
+      catch: (cause) => new AntigravityChildWorkReadError({ cause }),
+    }).pipe(Effect.orElseSucceed(() => undefined));
+  },
+);
+
+/**
+ * True when `agy` has a high-priority wake queued in the session's inbox, already dequeued as
+ * the trailing `SYSTEM_MESSAGE` step in `transcript.jsonl` with no `PLANNER_RESPONSE` yet, or
+ * an actively running/pending `PLANNER_RESPONSE` step.
  * Fails closed when records are missing, linked, or unreadable.
  */
 export const readAntigravityPendingReply = Effect.fn("readAntigravityPendingReply")(
-  function* (input: { readonly profileDirectory: string; readonly sessionId: string }) {
+  function* (input: {
+    readonly profileDirectory: string;
+    readonly sessionId: string;
+    readonly ignoreRetired?: AntigravityRetiredPendingReply;
+  }) {
     if (!NATIVE_ID.test(input.sessionId)) return false;
     const read = async (): Promise<boolean> => {
       const profileRoot = await antigravityProfileRoot(input.profileDirectory);
       if (profileRoot === undefined) return false;
-      if (await hasUnreadWakingInboxMessage(profileRoot, input.sessionId)) return true;
+      const unread = await readUnreadWakingInboxMessageKeys(profileRoot, input.sessionId);
+      const ignoredWakeIds =
+        input.ignoreRetired?.unreadWakeIds === undefined
+          ? undefined
+          : new Set(input.ignoreRetired.unreadWakeIds);
+      if (unread.keys.some((key) => ignoredWakeIds?.has(key) !== true)) {
+        return true;
+      }
       const lastStep = await readLastTranscriptLine(profileRoot, input.sessionId);
-      if (lastStep === undefined || lastStep.type !== "SYSTEM_MESSAGE") return false;
-      return (
-        lastStep.content === undefined ||
-        lastStep.content.includes(`priority=${HIGH_PRIORITY_MESSAGE}`) ||
-        !lastStep.content.includes(`priority=${LOW_PRIORITY_MESSAGE}`)
-      );
+      if (lastStep === undefined || !isPendingTranscriptStep(lastStep)) return false;
+      if (
+        input.ignoreRetired?.stepIndexUpTo !== undefined &&
+        lastStep.step_index !== undefined &&
+        lastStep.step_index <= input.ignoreRetired.stepIndexUpTo
+      ) {
+        return false;
+      }
+      if (
+        lastStep.step_index === undefined &&
+        input.ignoreRetired?.ignoreUnindexedTranscriptStep === true
+      ) {
+        return false;
+      }
+      return true;
     };
     return yield* Effect.tryPromise({
       try: read,

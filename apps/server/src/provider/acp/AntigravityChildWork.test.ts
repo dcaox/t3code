@@ -15,6 +15,7 @@ import {
   readAntigravityPendingReply,
   readAntigravityPromptBackgroundActivity,
   readAntigravitySubagentTranscript,
+  snapshotAntigravityPendingReply,
   transcriptToSubagentEntries,
 } from "./AntigravityChildWork.ts";
 import { sanitizeAntigravityToolPayload } from "./AntigravityProtocol.ts";
@@ -827,8 +828,20 @@ it.layer(NodeServices.layer)("readAntigravityChildWork", (it) => {
         );
         expect(yield* pending()).toBe(true);
 
-        // Once marked read in read.json and followed by a completed PLANNER_RESPONSE, nothing is pending.
+        // Once marked read in read.json and followed by a RUNNING or WAITING PLANNER_RESPONSE, reply is still pending.
         yield* write(["messages", "read.json"], JSON.stringify({ "high-1": true }));
+        yield* write(
+          ["logs", "transcript.jsonl"],
+          `${JSON.stringify({ step_index: 1, type: "PLANNER_RESPONSE", status: "RUNNING", content: "" })}\n`,
+        );
+        expect(yield* pending()).toBe(true);
+        yield* write(
+          ["logs", "transcript.jsonl"],
+          `${JSON.stringify({ step_index: 1, type: "PLANNER_RESPONSE", status: "WAITING", content: "" })}\n`,
+        );
+        expect(yield* pending()).toBe(true);
+
+        // Once followed by a completed PLANNER_RESPONSE, nothing is pending.
         yield* write(
           ["logs", "transcript.jsonl"],
           `${JSON.stringify({ step_index: 1, type: "PLANNER_RESPONSE", status: "DONE", content: "Done." })}\n`,
@@ -1639,6 +1652,126 @@ it.layer(NodeServices.layer)("readAntigravityChildWork", (it) => {
           { step_index: 9, type: "RUN_COMMAND", status: "RUNNING", content: "rendering..." },
         ]);
         expect((yield* activity())?.holdsDeadline).toBe(false);
+      }),
+  );
+
+  it.effect(
+    "ignores only retired inbox wakes or retired HIGH SYSTEM_MESSAGE / RUNNING steps while protecting newer work",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const profileDirectory = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-agy-retired-pending-",
+        });
+        const sessionId = ROOT;
+        const messagesDir = path.join(
+          profileDirectory,
+          "antigravity-acp",
+          "brain",
+          sessionId,
+          ".system_generated",
+          "messages",
+        );
+        const logsDir = path.join(
+          profileDirectory,
+          "antigravity-acp",
+          "brain",
+          sessionId,
+          ".system_generated",
+          "logs",
+        );
+        yield* fs.makeDirectory(messagesDir, { recursive: true });
+        yield* fs.makeDirectory(logsDir, { recursive: true });
+
+        // 1. Snapshot an unread wake-1; same wake-1 is ignored, while new wake-2 or a new
+        //    RUNNING planner step in transcript.jsonl is still protected.
+        yield* fs.writeFileString(
+          path.join(messagesDir, "wake-1.json"),
+          JSON.stringify({ id: "wake-1", priority: "MESSAGE_PRIORITY_HIGH" }),
+        );
+        const wakeSnap = yield* snapshotAntigravityPendingReply({ profileDirectory, sessionId });
+        expect(wakeSnap).toBeDefined();
+        expect(
+          yield* readAntigravityPendingReply({
+            profileDirectory,
+            sessionId,
+            ignoreRetired: wakeSnap!,
+          }),
+        ).toBe(false);
+
+        yield* fs.writeFileString(
+          path.join(messagesDir, "read.json"),
+          JSON.stringify({ "wake-1": true }),
+        );
+        yield* fs.writeFileString(
+          path.join(messagesDir, "wake-2.json"),
+          JSON.stringify({ id: "wake-2", priority: "MESSAGE_PRIORITY_HIGH" }),
+        );
+        expect(
+          yield* readAntigravityPendingReply({
+            profileDirectory,
+            sessionId,
+            ignoreRetired: wakeSnap!,
+          }),
+        ).toBe(true);
+
+        yield* fs.writeFileString(
+          path.join(messagesDir, "read.json"),
+          JSON.stringify({ "wake-1": true, "wake-2": true }),
+        );
+        yield* fs.writeFileString(
+          path.join(logsDir, "transcript.jsonl"),
+          `${JSON.stringify({
+            step_index: 1,
+            type: "PLANNER_RESPONSE",
+            status: "RUNNING",
+            content: "Working...",
+          })}\n`,
+        );
+        expect(
+          yield* readAntigravityPendingReply({
+            profileDirectory,
+            sessionId,
+            ignoreRetired: wakeSnap!,
+          }),
+        ).toBe(true);
+
+        // 2. Retired HIGH SYSTEM_MESSAGE at step_index 2 is filtered by stepIndexUpTo: 2,
+        //    while a newer HIGH SYSTEM_MESSAGE at step_index 3 or a new unread wake returns true.
+        yield* fs.writeFileString(
+          path.join(logsDir, "transcript.jsonl"),
+          `${JSON.stringify({
+            step_index: 2,
+            type: "SYSTEM_MESSAGE",
+            status: "DONE",
+            content: "priority=MESSAGE_PRIORITY_HIGH wake",
+          })}\n`,
+        );
+        expect(
+          yield* readAntigravityPendingReply({
+            profileDirectory,
+            sessionId,
+            ignoreRetired: { stepIndexUpTo: 2 },
+          }),
+        ).toBe(false);
+
+        yield* fs.writeFileString(
+          path.join(logsDir, "transcript.jsonl"),
+          `${JSON.stringify({
+            step_index: 3,
+            type: "SYSTEM_MESSAGE",
+            status: "DONE",
+            content: "priority=MESSAGE_PRIORITY_HIGH newer wake",
+          })}\n`,
+        );
+        expect(
+          yield* readAntigravityPendingReply({
+            profileDirectory,
+            sessionId,
+            ignoreRetired: { stepIndexUpTo: 2 },
+          }),
+        ).toBe(true);
       }),
   );
 });

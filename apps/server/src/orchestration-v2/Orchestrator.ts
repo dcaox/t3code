@@ -232,12 +232,14 @@ import {
   endOrphanedNativeSubagent,
   endRunlessRootTurns,
   makeSubagentChildThread,
+  providerTurnForRun,
   SUBAGENT_RESULT_TURN_ITEM_TYPES,
   subagentResultForRun,
   delegatedTaskProgress,
   delegatedTaskReportRuns,
   monitorUpdateRunIds,
   subagentThreadTitle,
+  unresolvedNamedProviderTurnId,
 } from "@t3tools/provider-core/server/subagentProjection";
 import {
   forkableSourceRunStatusError,
@@ -1519,25 +1521,6 @@ function providerThreadForRun(
   return run.providerThreadId === null
     ? undefined
     : projection.providerThreads.find((candidate) => candidate.id === run.providerThreadId);
-}
-
-function providerTurnForRun(
-  projection: Pick<OrchestrationV2ThreadProjection, "providerTurns" | "attempts">,
-  run: OrchestrationV2Run,
-): OrchestrationV2ProviderTurn | undefined {
-  if (run.activeAttemptId === null) {
-    return undefined;
-  }
-  const latest = latestProviderTurnForAttempt(projection.providerTurns, run.activeAttemptId);
-  if (latest !== undefined) {
-    return latest;
-  }
-  const namedTurnId = projection.attempts.find(
-    (candidate) => candidate.id === run.activeAttemptId,
-  )?.providerTurnId;
-  return namedTurnId === undefined || namedTurnId === null
-    ? undefined
-    : projection.providerTurns.find((turn) => turn.id === namedTurnId);
 }
 
 function contextSourcePointForRun(
@@ -17133,6 +17116,39 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         );
       if ((cancelled || stopped) && terminalStatus === "completed")
         outcome = terminalStatus = "interrupted";
+      // Never proclaim `completed` or detach the child session while its resolved provider turn
+      // (including steered attempts) failed, is unreadable/unresolved, or is still running.
+      const unresolvedTurnId = unresolvedNamedProviderTurnId(childProjection, childRun);
+      if (terminalStatus === "completed" && unresolvedTurnId !== undefined) {
+        return yield* new OrchestratorProjectionError({
+          threadId: childThreadId,
+          cause: new Error(
+            `Named provider turn ${unresolvedTurnId} for run ${childRun.id} is not yet readable.`,
+          ),
+        });
+      }
+      const childProviderTurn = providerTurnForRun(childProjection, childRun);
+      if (
+        terminalStatus === "completed" &&
+        childProviderTurn !== undefined &&
+        childProviderTurn.status !== "completed"
+      ) {
+        if (childProviderTurn.status === "failed") {
+          outcome = terminalStatus = "failed";
+        } else if (
+          childProviderTurn.status === "interrupted" ||
+          childProviderTurn.status === "cancelled"
+        ) {
+          outcome = terminalStatus = childProviderTurn.status;
+        } else {
+          return yield* new OrchestratorProjectionError({
+            threadId: childThreadId,
+            cause: new Error(
+              `Provider turn ${childProviderTurn.id} for run ${childRun.id} is still ${childProviderTurn.status}.`,
+            ),
+          });
+        }
+      }
       // Every result the child sent is among its own transfers, far fewer than the parent's.
       const childTransfers = yield* projectionStore.getThreadRecords(childThreadId, [
         "contextTransfers",
@@ -17191,6 +17207,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         targetThreadId: parentThreadId,
         type: "subagent_result",
       });
+      const reportSourceRun =
+        result.reportRunId === result.terminalRunId
+          ? undefined
+          : reportRuns.find((candidate) => candidate.id === result.reportRunId);
       const resultTransfer: OrchestrationV2ContextTransfer = {
         id: resultTransferId,
         type: "subagent_result",
@@ -17198,9 +17218,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         targetThreadId: parentThreadId,
         sourcePoint: {
           ...contextSourcePointForRun(childProjection, childRun),
-          ...(result.turnItemId === null ? {} : { turnItemId: result.turnItemId }),
+          ...(reportSourceRun === undefined && result.turnItemId !== null
+            ? { turnItemId: result.turnItemId }
+            : {}),
         },
-        basePoint: null,
+        basePoint:
+          reportSourceRun === undefined
+            ? null
+            : {
+                ...contextSourcePointForRun(childProjection, reportSourceRun),
+                ...(result.turnItemId === null ? {} : { turnItemId: result.turnItemId }),
+              },
         sourceProviderInstanceId: childRun.providerInstanceId,
         targetProviderInstanceId:
           parentRun?.providerInstanceId ?? parentProjection.thread.providerInstanceId,
@@ -17847,9 +17875,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             cause: `Thread ${command.threadId} changed before automatic settlement.`,
           });
         }
-        const { runs, runtimeRequests } = yield* loadProjectionForCommand(
+        const {
+          runs,
+          runtimeRequests,
+          providerSessions: threadSessions,
+          providerThreads,
+        } = yield* loadProjectionForCommand(
           command,
-          ["runs", "runtimeRequests"],
+          ["runs", "runtimeRequests", "providerSessions", "providerThreads"],
           { runtimeRequestStatuses: ["pending"] },
         );
         if (runtimeRequests.length > 0) {
@@ -17858,6 +17891,25 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             commandType: command.type,
             cause: "The thread is waiting for a runtime request.",
           });
+        }
+        if (runs.some(isActiveRun)) {
+          return yield* new OrchestratorDispatchError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause: `Thread ${command.threadId} still has an active run.`,
+          });
+        }
+        const liveAutoSettleSessions = threadSessions.filter(
+          (session) => session.status !== "stopped" && session.status !== "error",
+        );
+        for (const session of liveAutoSettleSessions) {
+          if (yield* sessionHasBackgroundWork(session, providerThreads)) {
+            return yield* new OrchestratorDispatchError({
+              commandId: command.commandId,
+              commandType: command.type,
+              cause: `Thread ${command.threadId} still has active background work or native recovery in progress.`,
+            });
+          }
         }
         const latest = latestExecutedRun(runs);
         if (

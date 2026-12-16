@@ -176,6 +176,14 @@ export const ACP_PROTOCOL = "acp.ndjson-jsonrpc" as const;
 
 // Grok summaries can trail hydrated tools by over two seconds; shorter waits split the wake.
 const ACP_DEFERRED_FINALIZE_DEBOUNCE: Duration.Input = "3000 millis";
+// Poll interval while waiting for native retry/recovery or a temporarily unreadable session log.
+const ACP_NATIVE_OUTCOME_POLL_INTERVAL: Duration.Input = "2000 millis";
+// Maximum silence on the same native retry step before surfacing the underlying failure.
+const ACP_NATIVE_RETRY_STALL_LIMIT_MILLIS = 30_000;
+// Cap for explicit native backoff durations (`retrying in <duration>`) added to the stall window.
+const ACP_NATIVE_RETRY_MAX_BACKOFF_MILLIS = 5 * 60_000;
+// Maximum bounded wait for an unreadable native session log before exposing failure.
+const ACP_NATIVE_INDETERMINATE_WAIT_LIMIT_MILLIS = 10_000;
 // A model can stay silent this long before the first token of a reply the agent started itself.
 const ACP_OPEN_REPLY_QUIET_LIMIT: Duration.Input = "2 minutes";
 // An agent shutting down can answer its prompt `cancelled` just before its process exits.
@@ -502,21 +510,78 @@ export interface AcpPromptBackgroundActivity {
   readonly progressTokens: ReadonlyArray<string>;
 }
 
-interface AcpPromptOutcomeFailure {
+export interface AcpPromptOutcomeFailure {
   readonly failure: OrchestrationV2ProviderFailure;
   readonly threadDisposition: "reusable" | "broken";
   /** The native session can carry on: the turn resends this prompt once before failing. */
   readonly resumeWith?: string;
 }
 
-type AcpPromptOutcomeCheck = (
+export interface AcpPromptOutcomeInProgress {
+  readonly state: "in_progress";
+  readonly reason: "running" | "retrying" | "pending_reply";
+  readonly lastStepIndex?: number;
+  readonly retryFailure?: AcpPromptOutcomeFailure;
+  readonly retryAfterMillis?: number;
+}
+
+export interface AcpPromptOutcomeIndeterminate {
+  readonly state: "indeterminate";
+  readonly reason: "unreadable" | "missing" | "no_steps";
+}
+
+export type AcpPromptOutcome =
+  | AcpPromptOutcomeFailure
+  | AcpPromptOutcomeInProgress
+  | AcpPromptOutcomeIndeterminate
+  | "completed"
+  | undefined;
+
+export interface AcpPromptOutcomeCheckOptions {
+  readonly retired?: boolean;
+  readonly continuation?: boolean;
+}
+
+export type AcpPromptOutcomeCheck = (
   result: EffectAcpSchema.PromptResponse,
-  options?: { readonly retired?: boolean },
-) => Effect.Effect<AcpPromptOutcomeFailure | "completed" | undefined>;
+  options?: AcpPromptOutcomeCheckOptions,
+) => Effect.Effect<AcpPromptOutcome>;
+
+function isPromptOutcomeFailure(outcome: AcpPromptOutcome): outcome is AcpPromptOutcomeFailure {
+  return typeof outcome === "object" && outcome !== null && "failure" in outcome;
+}
+
+function isPromptOutcomeInProgress(
+  outcome: AcpPromptOutcome,
+): outcome is AcpPromptOutcomeInProgress {
+  return (
+    typeof outcome === "object" &&
+    outcome !== null &&
+    "state" in outcome &&
+    outcome.state === "in_progress"
+  );
+}
+
+function isPromptOutcomeIndeterminate(
+  outcome: AcpPromptOutcome,
+): outcome is AcpPromptOutcomeIndeterminate {
+  return (
+    typeof outcome === "object" &&
+    outcome !== null &&
+    "state" in outcome &&
+    outcome.state === "indeterminate"
+  );
+}
 
 export interface AcpApprovalPresentation {
   readonly requestKind?: ProviderRequestKind;
   readonly prompt?: string;
+}
+
+interface AcpRetiredPendingReply {
+  readonly stepIndexUpTo?: number;
+  readonly unreadWakeIds?: ReadonlyArray<string>;
+  readonly ignoreUnindexedTranscriptStep?: boolean;
 }
 
 export interface AcpAdapterV2Flavor {
@@ -538,6 +603,16 @@ export interface AcpAdapterV2Flavor {
   readonly watchPromptOutcome?: (
     sessionId: string,
     turnStart?: AcpPromptOutcomeCheck,
+    previous?: AcpPromptOutcomeCheck,
+  ) => Effect.Effect<AcpPromptOutcomeCheck>;
+  /**
+   * Anchors a post-settle continuation outcome check at the previous turn's last consumed native
+   * position (or session activation baseline), so output or errors arriving before continuation
+   * takeover stay inside the inspection window.
+   */
+  readonly watchContinuationOutcome?: (
+    sessionId: string,
+    previous?: AcpPromptOutcomeCheck,
   ) => Effect.Effect<AcpPromptOutcomeCheck>;
   /**
    * Reads the provider's current native context version for a session (for example, the latest
@@ -896,7 +971,17 @@ export interface AcpAdapterV2Flavor {
    * Checked before finalizing a settled prompt or its deferred debounce, so the turn waits
    * through `ACP_OPEN_REPLY_QUIET_LIMIT` instead of closing early.
    */
-  readonly hasPendingReply?: (sessionId: string) => Effect.Effect<boolean>;
+  readonly hasPendingReply?: (
+    sessionId: string,
+    options?: { readonly ignoreRetired?: AcpRetiredPendingReply },
+  ) => Effect.Effect<boolean>;
+  /**
+   * Captures the specific unread inbox wakes and/or pending transcript step that timed out so
+   * later idle checks ignore only that retired work while still protecting newly arrived work.
+   */
+  readonly snapshotPendingReply?: (
+    sessionId: string,
+  ) => Effect.Effect<AcpRetiredPendingReply | undefined>;
   /** The model the agent ran the session's latest reply on, when ACP does not report it. */
   readonly executedModel?: (sessionId: string) => Effect.Effect<string | undefined>;
   readonly assertComplete?: Effect.Effect<void, EffectAcpErrors.AcpError>;
@@ -1100,6 +1185,7 @@ export interface AcpAdapterV2Options {
   };
   readonly testHooks?: {
     readonly onDeferredFinalizeScheduled?: (debounce: Duration.Input) => Effect.Effect<void>;
+    readonly onPostSettleHoldPoll?: () => Effect.Effect<void>;
     readonly onPromptInactivityCheck?: (
       outcome: "done" | "rearm" | "retired",
     ) => Effect.Effect<void>;
@@ -2275,6 +2361,17 @@ interface ActiveAcpTurn {
   unsettledReplyVerifyFiber: Fiber.Fiber<void> | undefined;
   /** `replyEndsWithUsageUpdate`: output arrived and its closing `usage_update` has not. */
   replyOpen: boolean;
+  /**
+   * Pending-reply quiet window bound to the specific wake/transcript identity observed when the
+   * window began, so newly arrived wakes never inherit an expired wake's deadline or retirement.
+   */
+  pendingReplyWait:
+    | {
+        readonly startedAt: number;
+        readonly snapshot: AcpRetiredPendingReply | undefined;
+        readonly retired?: AcpRetiredPendingReply | undefined;
+      }
+    | undefined;
   /** The agent's own id for this turn's prompt, from `forkFromTurn.nativeTurnId`. */
   nativePromptId: string | undefined;
   /** Clock millis of the prompt's last progress, for `promptInactivityTimeout`. */
@@ -2284,6 +2381,38 @@ interface ActiveAcpTurn {
   inactivityOutcomeCheck: AcpPromptOutcomeCheck | undefined;
   /** The outcome check of the turn's first prompt, which later prompt-steers build on. */
   turnOutcomeCheck: AcpPromptOutcomeCheck | undefined;
+  /** Whether this turn started as a post-settle continuation (no open session/prompt RPC). */
+  isContinuation: boolean;
+  /** True while held open awaiting native retry/recovery or bounded native log verification. */
+  nativeRecoveryInProgress: boolean;
+  /**
+   * Bounded wait tracking for native in-progress/retrying and indeterminate-log outcomes.
+   * Tracked independently so transient unreadable polls cannot reset an in-progress stall deadline.
+   */
+  nativeOutcomeWait:
+    | {
+        readonly inProgress:
+          | {
+              readonly reason: "retrying" | "running" | "pending_reply";
+              readonly startedAt: number;
+              readonly lastStepIndex: number | undefined;
+              readonly retryFailure: AcpPromptOutcomeFailure | undefined;
+              readonly retryAfterMillis: number | undefined;
+            }
+          | undefined;
+        readonly indeterminate:
+          | {
+              readonly startedAt: number;
+              readonly accumulatedMillis: number;
+              readonly lastPollAt: number | undefined;
+            }
+          | undefined;
+      }
+    | undefined;
+  /** Highest native step index already observed during inactivity checks, to detect real progress. */
+  lastRetiredOutcomeStepIndex: number | undefined;
+  /** Monotonic generation invalidating stale post-settle hold timers on steer or finalize. */
+  postSettleHoldGeneration: number;
   /** Per-turn steer boundary classifier supplied by `flavor.promptSteerBoundary`. */
   readonly steerBoundary: AcpPromptSteerBoundary | undefined;
   /** Prompt-steers deferred until the agent finishes its prior reply and starts answering them. */
@@ -3274,6 +3403,121 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               currentTurn.appContextOffered !== undefined)
           );
         });
+        type RetiredNativeOutcome = {
+          readonly retiredStepIndex: number | undefined;
+          readonly retiredUnindexedInProgress: boolean;
+          readonly retiredUnreadable: boolean;
+          readonly retiredPendingReply: AcpRetiredPendingReply | undefined;
+          readonly retiredPendingReplyFallback: boolean;
+        };
+        const lastTurnOutcomeCheckBySessionId = new Map<string, AcpPromptOutcomeCheck>();
+        const retiredNativeOutcomeBySessionId = new Map<string, RetiredNativeOutcome>();
+        const snapshotHasPendingWork = (snapshot: AcpRetiredPendingReply): boolean =>
+          (snapshot.unreadWakeIds !== undefined && snapshot.unreadWakeIds.length > 0) ||
+          snapshot.stepIndexUpTo !== undefined ||
+          snapshot.ignoreUnindexedTranscriptStep === true;
+        const snapshotSharesPendingWork = (
+          baseline: AcpRetiredPendingReply,
+          current: AcpRetiredPendingReply,
+        ): boolean => {
+          if (
+            baseline.unreadWakeIds !== undefined &&
+            baseline.unreadWakeIds.length > 0 &&
+            current.unreadWakeIds !== undefined &&
+            current.unreadWakeIds.length > 0
+          ) {
+            const baselineSet = new Set(baseline.unreadWakeIds);
+            if (current.unreadWakeIds.some((id) => baselineSet.has(id))) {
+              return true;
+            }
+          }
+          if (
+            baseline.stepIndexUpTo !== undefined &&
+            current.stepIndexUpTo !== undefined &&
+            current.stepIndexUpTo <= baseline.stepIndexUpTo
+          ) {
+            return true;
+          }
+          if (
+            baseline.ignoreUnindexedTranscriptStep === true &&
+            current.ignoreUnindexedTranscriptStep === true
+          ) {
+            return true;
+          }
+          return false;
+        };
+        const snapshotNewPendingWork = (
+          baseline: AcpRetiredPendingReply,
+          current: AcpRetiredPendingReply,
+        ): AcpRetiredPendingReply | undefined => {
+          const baselineWakeSet = new Set(baseline.unreadWakeIds ?? []);
+          const newWakeIds = (current.unreadWakeIds ?? []).filter((id) => !baselineWakeSet.has(id));
+          const newStepIndex =
+            current.stepIndexUpTo !== undefined &&
+            (baseline.stepIndexUpTo === undefined || current.stepIndexUpTo > baseline.stepIndexUpTo)
+              ? current.stepIndexUpTo
+              : undefined;
+          const newUnindexed =
+            current.ignoreUnindexedTranscriptStep === true &&
+            baseline.ignoreUnindexedTranscriptStep !== true;
+          if (newWakeIds.length === 0 && newStepIndex === undefined && !newUnindexed) {
+            return undefined;
+          }
+          return {
+            unreadWakeIds: newWakeIds,
+            ...(newStepIndex === undefined ? {} : { stepIndexUpTo: newStepIndex }),
+            ...(newUnindexed ? { ignoreUnindexedTranscriptStep: true } : {}),
+          };
+        };
+        const mergeRetiredPendingReply = (
+          first: AcpRetiredPendingReply | undefined,
+          second: AcpRetiredPendingReply | undefined,
+        ): AcpRetiredPendingReply | undefined => {
+          if (first === undefined) return second;
+          if (second === undefined) return first;
+          const unreadWakeIds =
+            first.unreadWakeIds === undefined && second.unreadWakeIds === undefined
+              ? undefined
+              : [
+                  ...new Set([...(first.unreadWakeIds ?? []), ...(second.unreadWakeIds ?? [])]),
+                ].sort();
+          const stepIndexUpTo =
+            first.stepIndexUpTo !== undefined && second.stepIndexUpTo !== undefined
+              ? Math.max(first.stepIndexUpTo, second.stepIndexUpTo)
+              : (first.stepIndexUpTo ?? second.stepIndexUpTo);
+          const ignoreUnindexedTranscriptStep =
+            first.ignoreUnindexedTranscriptStep === true ||
+            second.ignoreUnindexedTranscriptStep === true;
+          return {
+            ...(unreadWakeIds === undefined ? {} : { unreadWakeIds }),
+            ...(stepIndexUpTo === undefined ? {} : { stepIndexUpTo }),
+            ...(ignoreUnindexedTranscriptStep ? { ignoreUnindexedTranscriptStep: true } : {}),
+          };
+        };
+        const capturePendingReplySnapshot = Effect.fnUntraced(function* (sessionId: string) {
+          if (flavor.snapshotPendingReply === undefined) return undefined;
+          return yield* flavor.snapshotPendingReply(sessionId).pipe(
+            Effect.timeout(PROMPT_OUTCOME_CHECK_TIMEOUT),
+            Effect.orElseSucceed(() => undefined),
+          );
+        });
+        const retiredOutcomeForPendingReply = (
+          baselineSnapshot: AcpRetiredPendingReply | undefined,
+        ): RetiredNativeOutcome => ({
+          retiredStepIndex: undefined,
+          retiredUnindexedInProgress: false,
+          retiredUnreadable: false,
+          retiredPendingReply: baselineSnapshot,
+          // Never skip future `hasPendingReply` probes on a flavor that supports snapshots, even
+          // when a snapshot read timed out or failed; only flavors without snapshot support fall back.
+          retiredPendingReplyFallback: flavor.snapshotPendingReply === undefined,
+        });
+        const seedContinuationOutcomeBaseline = Effect.fnUntraced(function* (sessionId: string) {
+          if (flavor.watchContinuationOutcome === undefined) return;
+          if (lastTurnOutcomeCheckBySessionId.has(sessionId)) return;
+          const baseline = yield* flavor.watchContinuationOutcome(sessionId);
+          lastTurnOutcomeCheckBySessionId.set(sessionId, baseline);
+        });
         const seedNativeContextVersion = Effect.fnUntraced(function* (sessionId: string) {
           if (flavor.readSessionContextVersion === undefined) return;
           if ((yield* Ref.get(observedNativeContextVersions)).has(sessionId)) return;
@@ -3836,8 +4080,15 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           if (context?.nativeThreadId === notification.sessionId) context.contextUsage = usage;
           if (live) yield* publishProviderThreadState(notification.sessionId, context);
         });
-        let scheduleDeferredFinalize: (context: ActiveAcpTurn) => Effect.Effect<void> = () =>
-          Effect.void;
+        let scheduleDeferredFinalize: (
+          context: ActiveAcpTurn,
+          overrideDelay?: Duration.Input,
+        ) => Effect.Effect<void> = () => Effect.void;
+        let triggerAutomaticOutcomeRecovery: (
+          context: ActiveAcpTurn,
+          failed: AcpPromptOutcomeFailure,
+          generation: number,
+        ) => Effect.Effect<boolean> = () => Effect.succeed(false);
         let scheduleUnsettledReplyVerification: (
           context: ActiveAcpTurn,
         ) => Effect.Effect<void> = () => Effect.void;
@@ -8123,6 +8374,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   })();
                 if (!isRunningCommandProgress) {
                   context.replyOpen = true;
+                  context.pendingReplyWait = undefined;
                   yield* cancelUnsettledReplyVerification(context);
                 }
               }
@@ -10361,7 +10613,10 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             yield* Ref.set(compactionEpochs, new Map());
             yield* Ref.set(completedCompactionIds, new Set());
             yield* Ref.set(observedNativeContextVersions, new Map());
+            lastTurnOutcomeCheckBySessionId.clear();
+            retiredNativeOutcomeBySessionId.clear();
             yield* seedNativeContextVersion(candidate.sessionId);
+            yield* seedContinuationOutcomeBaseline(candidate.sessionId);
             yield* Ref.set(snapshot, emptySnapshotState());
             yield* endReleasedTools("failed");
             yield* continuationPermit.withPermit(
@@ -10437,6 +10692,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         }
         yield* Ref.set(activeSessionId, started.sessionId);
         yield* seedNativeContextVersion(started.sessionId);
+        yield* seedContinuationOutcomeBaseline(started.sessionId);
         yield* Ref.set(
           resumedSessionAwaitingFirstPrompt,
           Result.isSuccess(initialStart) &&
@@ -11097,6 +11353,14 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           const threadDisposition = options?.threadDisposition ?? "reusable";
           context.finalizedStatus = settledStatus;
           context.finalized = true;
+          context.nativeRecoveryInProgress = false;
+          context.nativeOutcomeWait = undefined;
+          context.pendingReplyWait = undefined;
+          context.postSettleHoldGeneration += 1;
+          const settledOutcomeCheck = context.inactivityOutcomeCheck ?? context.turnOutcomeCheck;
+          if (settledOutcomeCheck !== undefined) {
+            lastTurnOutcomeCheckBySessionId.set(context.nativeThreadId, settledOutcomeCheck);
+          }
           yield* cancelUnsettledReplyVerification(context);
           const watchdog = context.inactivityWatchdog;
           context.inactivityWatchdog = undefined;
@@ -11328,38 +11592,387 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           yield* Deferred.succeed(context.completed, undefined).pipe(Effect.ignore);
         });
 
-        scheduleDeferredFinalize = Effect.fn("scheduleDeferredFinalize")(function* (context) {
-          if (!defersFinalizeForBackgroundWork) return;
-          if (!context.promptSettled || context.finalized || context.interrupted) return;
-          if (hasDeferredBackgroundWork(context)) return;
-          context.backgroundFinalizeGeneration += 1;
-          const generation = context.backgroundFinalizeGeneration;
-          const replyOpen = context.replyOpen;
-          const debounce = replyOpen ? ACP_OPEN_REPLY_QUIET_LIMIT : ACP_DEFERRED_FINALIZE_DEBOUNCE;
-          yield* Effect.gen(function* () {
-            yield* Effect.sleep(debounce);
-            const stillCurrent = () =>
-              !context.finalized &&
-              !context.interrupted &&
-              context.backgroundFinalizeGeneration === generation &&
-              !hasDeferredBackgroundWork(context);
-            if (!stillCurrent()) return;
-            const pendingReply =
-              !replyOpen && flavor.hasPendingReply !== undefined
-                ? yield* flavor.hasPendingReply(context.nativeThreadId)
-                : false;
-            if (!stillCurrent()) return;
-            if (pendingReply) {
-              context.replyOpen = true;
-              context.steerBoundary?.onReplyResumed?.();
-              yield* scheduleDeferredFinalize(context);
+        const nativeIndeterminateFailure = (
+          reason: AcpPromptOutcomeIndeterminate["reason"],
+        ): AcpPromptOutcomeFailure => ({
+          failure: makeProviderFailure({
+            class: "provider_error",
+            code:
+              reason === "unreadable"
+                ? "NATIVE_SESSION_LOG_UNREADABLE"
+                : "NATIVE_TURN_OUTCOME_UNCONFIRMED",
+            message:
+              reason === "unreadable"
+                ? `${flavor.runtimeHarness ?? driver}'s native session log could not be read to verify turn completion.`
+                : `${flavor.runtimeHarness ?? driver} did not record a confirmed completion in its native session log.`,
+            retryable: true,
+          }),
+          threadDisposition: "reusable",
+        });
+
+        const nativeRecoveryTimeoutFailure = (
+          retryFailure: AcpPromptOutcomeFailure | undefined,
+        ): AcpPromptOutcomeFailure => {
+          if (retryFailure !== undefined) {
+            // Timeout does not prove native recovery has terminated; keep the underlying failure
+            // details while stripping automatic `continue` recovery eligibility.
+            const { resumeWith: _dropped, ...withoutResume } = retryFailure;
+            return withoutResume;
+          }
+          return {
+            failure: makeProviderFailure({
+              class: "provider_error",
+              code: "NATIVE_RECOVERY_TIMEOUT",
+              message: `${flavor.runtimeHarness ?? driver} did not finish its native recovery in time.`,
+              retryable: true,
+            }),
+            threadDisposition: "reusable",
+          };
+        };
+
+        const nativePendingReplyTimeoutFailure = (): AcpPromptOutcomeFailure => ({
+          failure: makeProviderFailure({
+            class: "provider_error",
+            code: "NATIVE_PENDING_REPLY_TIMEOUT",
+            message: `${flavor.runtimeHarness ?? driver} still had an unanswered wake after the quiet window expired.`,
+            retryable: true,
+          }),
+          threadDisposition: "reusable",
+        });
+
+        const nativeInProgressLimitMillis = (
+          reason: AcpPromptOutcomeInProgress["reason"],
+          retryAfterMillis: number | undefined,
+        ): number =>
+          reason === "retrying"
+            ? ACP_NATIVE_RETRY_STALL_LIMIT_MILLIS + (retryAfterMillis ?? 0)
+            : Duration.toMillis(ACP_OPEN_REPLY_QUIET_LIMIT);
+
+        const boundNativeRetryBackoffMillis = (
+          rawBackoff: number | undefined,
+        ): number | undefined =>
+          rawBackoff === undefined
+            ? undefined
+            : Math.min(Math.max(0, rawBackoff), ACP_NATIVE_RETRY_MAX_BACKOFF_MILLIS);
+
+        const evaluateNativeOutcomeWait = (
+          previousWait: ActiveAcpTurn["nativeOutcomeWait"],
+          recorded: AcpPromptOutcomeInProgress | AcpPromptOutcomeIndeterminate,
+          now: number,
+        ):
+          | {
+              readonly _tag: "continue";
+              readonly nextWait: NonNullable<ActiveAcpTurn["nativeOutcomeWait"]>;
+            }
+          | {
+              readonly _tag: "fail";
+              readonly failure: AcpPromptOutcomeFailure;
+              readonly retiredNativeOutcome: RetiredNativeOutcome;
+            } => {
+          if (isPromptOutcomeInProgress(recorded)) {
+            const prev = previousWait?.inProgress;
+            const stepAdvanced =
+              recorded.lastStepIndex !== undefined &&
+              (prev?.lastStepIndex === undefined || recorded.lastStepIndex > prev.lastStepIndex);
+            const phaseAdvanced = prev?.reason === "running" && recorded.reason === "retrying";
+            const progressed = prev === undefined || stepAdvanced || phaseAdvanced;
+            const startedAt = progressed ? now : prev.startedAt;
+            const lastStepIndex = recorded.lastStepIndex ?? prev?.lastStepIndex;
+            const retryFailure = recorded.retryFailure ?? prev?.retryFailure;
+            const retryAfterMillis =
+              recorded.reason === "retrying"
+                ? boundNativeRetryBackoffMillis(
+                    recorded.retryAfterMillis ?? (progressed ? undefined : prev?.retryAfterMillis),
+                  )
+                : undefined;
+            const limitMillis = nativeInProgressLimitMillis(recorded.reason, retryAfterMillis);
+            if (now - startedAt < limitMillis) {
+              const prevIndeterminate = previousWait?.indeterminate;
+              return {
+                _tag: "continue",
+                nextWait: {
+                  inProgress: {
+                    reason: recorded.reason,
+                    startedAt,
+                    lastStepIndex,
+                    retryFailure,
+                    retryAfterMillis,
+                  },
+                  indeterminate: progressed
+                    ? undefined
+                    : prevIndeterminate === undefined
+                      ? undefined
+                      : { ...prevIndeterminate, lastPollAt: undefined },
+                },
+              };
+            }
+            return {
+              _tag: "fail",
+              failure: nativeRecoveryTimeoutFailure(retryFailure),
+              retiredNativeOutcome: {
+                retiredStepIndex: lastStepIndex,
+                retiredUnindexedInProgress: lastStepIndex === undefined,
+                retiredUnreadable: false,
+                retiredPendingReply: undefined,
+                retiredPendingReplyFallback: false,
+              },
+            };
+          }
+
+          const prevInProgress = previousWait?.inProgress;
+          if (prevInProgress !== undefined) {
+            const inProgressLimitMillis = nativeInProgressLimitMillis(
+              prevInProgress.reason,
+              prevInProgress.retryAfterMillis,
+            );
+            if (now - prevInProgress.startedAt >= inProgressLimitMillis) {
+              return {
+                _tag: "fail",
+                failure: nativeRecoveryTimeoutFailure(prevInProgress.retryFailure),
+                retiredNativeOutcome: {
+                  retiredStepIndex: prevInProgress.lastStepIndex,
+                  retiredUnindexedInProgress: prevInProgress.lastStepIndex === undefined,
+                  retiredUnreadable: recorded.reason === "unreadable",
+                  retiredPendingReply: undefined,
+                  retiredPendingReplyFallback: false,
+                },
+              };
+            }
+          }
+
+          const prevIndeterminate = previousWait?.indeterminate;
+          const pollIntervalMillis = Duration.toMillis(ACP_NATIVE_OUTCOME_POLL_INTERVAL);
+          const startedAt =
+            prevIndeterminate !== undefined && prevIndeterminate.lastPollAt !== undefined
+              ? prevIndeterminate.startedAt
+              : now;
+          const accumulatedMillis =
+            prevIndeterminate === undefined
+              ? 0
+              : prevIndeterminate.lastPollAt !== undefined
+                ? prevIndeterminate.accumulatedMillis +
+                  Math.max(0, now - prevIndeterminate.lastPollAt)
+                : prevIndeterminate.accumulatedMillis + pollIntervalMillis;
+          if (
+            accumulatedMillis < ACP_NATIVE_INDETERMINATE_WAIT_LIMIT_MILLIS &&
+            now - startedAt < ACP_NATIVE_INDETERMINATE_WAIT_LIMIT_MILLIS
+          ) {
+            return {
+              _tag: "continue",
+              nextWait: {
+                inProgress: prevInProgress,
+                indeterminate: {
+                  startedAt,
+                  accumulatedMillis,
+                  lastPollAt: now,
+                },
+              },
+            };
+          }
+          return {
+            _tag: "fail",
+            failure: nativeIndeterminateFailure(recorded.reason),
+            retiredNativeOutcome: {
+              retiredStepIndex: prevInProgress?.lastStepIndex,
+              retiredUnindexedInProgress:
+                prevInProgress !== undefined && prevInProgress.lastStepIndex === undefined,
+              retiredUnreadable: recorded.reason === "unreadable",
+              retiredPendingReply: undefined,
+              retiredPendingReplyFallback: false,
+            },
+          };
+        };
+
+        const finalizeOutcomeFailure = Effect.fn("AcpAdapterV2.finalizeOutcomeFailure")(function* (
+          context: ActiveAcpTurn,
+          failed: AcpPromptOutcomeFailure,
+          finalizeOptions?: {
+            readonly allowAutomaticRecovery?: boolean;
+            readonly retiredNativeOutcome?: RetiredNativeOutcome;
+          },
+        ) {
+          if (context.finalized) return;
+          context.nativeRecoveryInProgress = false;
+          context.nativeOutcomeWait = undefined;
+          context.pendingReplyWait = undefined;
+          if (context.interrupted) {
+            yield* finalizeTurn(context, "interrupted", failed.failure, {
+              threadDisposition: failed.threadDisposition,
+            });
+            return;
+          }
+          if (finalizeOptions?.allowAutomaticRecovery !== false) {
+            const generation = yield* Ref.get(runtimeCallbackGeneration);
+            if (yield* triggerAutomaticOutcomeRecovery(context, failed, generation)) {
               return;
             }
-            const status = context.promptSettledStatus ?? "completed";
-            yield* finalizeTurn(context, status);
-          }).pipe(Effect.forkIn(sessionScope), Effect.asVoid);
-          yield* options.testHooks?.onDeferredFinalizeScheduled?.(debounce) ?? Effect.void;
+          }
+          if (finalizeOptions?.retiredNativeOutcome !== undefined) {
+            retiredNativeOutcomeBySessionId.set(
+              context.nativeThreadId,
+              finalizeOptions.retiredNativeOutcome,
+            );
+          }
+          yield* requireRuntimeRestart;
+          yield* terminalizeOpenForegroundTools(context, "failed");
+          yield* finalizeTurn(context, "failed", failed.failure, {
+            childTurnsContinue: hasSurvivingBackgroundWork(context),
+            threadDisposition: failed.threadDisposition,
+          });
         });
+
+        scheduleDeferredFinalize = Effect.fn("scheduleDeferredFinalize")(
+          function* (context, overrideDelay) {
+            if (!defersFinalizeForBackgroundWork && !context.nativeRecoveryInProgress) return;
+            if (!context.promptSettled || context.finalized || context.interrupted) return;
+            if (hasDeferredBackgroundWork(context)) return;
+            context.backgroundFinalizeGeneration += 1;
+            const generation = context.backgroundFinalizeGeneration;
+            const replyOpen = context.replyOpen;
+            const wasNativeRecoveryPoll = context.nativeRecoveryInProgress;
+            const debounce =
+              overrideDelay ??
+              (wasNativeRecoveryPoll
+                ? ACP_NATIVE_OUTCOME_POLL_INTERVAL
+                : replyOpen
+                  ? ACP_OPEN_REPLY_QUIET_LIMIT
+                  : ACP_DEFERRED_FINALIZE_DEBOUNCE);
+            yield* Effect.gen(function* () {
+              yield* Effect.sleep(debounce);
+              const stillCurrent = () =>
+                !context.finalized &&
+                !context.interrupted &&
+                context.backgroundFinalizeGeneration === generation &&
+                !hasDeferredBackgroundWork(context);
+              if (!stillCurrent()) return;
+
+              const checkPromptOutcome = context.inactivityOutcomeCheck ?? context.turnOutcomeCheck;
+              for (let recheckAttempt = 0; recheckAttempt < 2; recheckAttempt += 1) {
+                if (checkPromptOutcome !== undefined) {
+                  const recorded = yield* checkPromptOutcome(
+                    { stopReason: "end_turn" },
+                    { continuation: context.isContinuation || context.promptSettled },
+                  ).pipe(
+                    Effect.timeout(PROMPT_OUTCOME_CHECK_TIMEOUT),
+                    Effect.catchCause((cause) =>
+                      Effect.logError("failed to verify ACP deferred turn outcome", {
+                        driver,
+                        cause,
+                      }).pipe(Effect.as({ state: "indeterminate", reason: "unreadable" } as const)),
+                    ),
+                  );
+                  if (!stillCurrent()) return;
+
+                  if (isPromptOutcomeFailure(recorded)) {
+                    yield* finalizeOutcomeFailure(context, recorded);
+                    return;
+                  }
+                  if (
+                    isPromptOutcomeInProgress(recorded) ||
+                    isPromptOutcomeIndeterminate(recorded)
+                  ) {
+                    const now = yield* Clock.currentTimeMillis;
+                    const decision = evaluateNativeOutcomeWait(
+                      context.nativeOutcomeWait,
+                      recorded,
+                      now,
+                    );
+                    if (decision._tag === "continue") {
+                      context.nativeRecoveryInProgress = true;
+                      context.nativeOutcomeWait = decision.nextWait;
+                      yield* scheduleDeferredFinalize(context, ACP_NATIVE_OUTCOME_POLL_INTERVAL);
+                      return;
+                    }
+                    yield* finalizeOutcomeFailure(context, decision.failure, {
+                      allowAutomaticRecovery: false,
+                      retiredNativeOutcome: decision.retiredNativeOutcome,
+                    });
+                    return;
+                  }
+                  context.nativeRecoveryInProgress = false;
+                  context.nativeOutcomeWait = undefined;
+                }
+
+                const pendingReply =
+                  flavor.hasPendingReply !== undefined
+                    ? yield* flavor.hasPendingReply(context.nativeThreadId).pipe(
+                        Effect.timeout(PROMPT_OUTCOME_CHECK_TIMEOUT),
+                        Effect.orElseSucceed(() => true),
+                      )
+                    : false;
+                if (!stillCurrent()) return;
+                if (pendingReply) {
+                  const now = yield* Clock.currentTimeMillis;
+                  const quietLimitMillis = Duration.toMillis(ACP_OPEN_REPLY_QUIET_LIMIT);
+                  const existingWait = context.pendingReplyWait;
+                  if (existingWait === undefined) {
+                    const snapshot = yield* capturePendingReplySnapshot(context.nativeThreadId);
+                    if (!stillCurrent()) return;
+                    context.pendingReplyWait = { startedAt: now, snapshot };
+                    if (!context.replyOpen) {
+                      context.replyOpen = true;
+                      context.steerBoundary?.onReplyResumed?.();
+                    }
+                    yield* scheduleDeferredFinalize(context, ACP_OPEN_REPLY_QUIET_LIMIT);
+                    return;
+                  }
+                  const remainingMillis = existingWait.startedAt + quietLimitMillis - now;
+                  if (remainingMillis > 0) {
+                    if (!context.replyOpen) {
+                      context.replyOpen = true;
+                      context.steerBoundary?.onReplyResumed?.();
+                    }
+                    yield* scheduleDeferredFinalize(
+                      context,
+                      remainingMillis >= quietLimitMillis
+                        ? ACP_OPEN_REPLY_QUIET_LIMIT
+                        : Duration.millis(remainingMillis),
+                    );
+                    return;
+                  }
+                  if (flavor.snapshotPendingReply !== undefined) {
+                    const currentSnapshot = yield* capturePendingReplySnapshot(
+                      context.nativeThreadId,
+                    );
+                    if (!stillCurrent()) return;
+                    if (currentSnapshot !== undefined) {
+                      if (!snapshotHasPendingWork(currentSnapshot) && recheckAttempt === 0) {
+                        // Trusted empty snapshot: pending work cleared right after `hasPendingReply`;
+                        // re-verify native outcome & pending reply before deciding whether to settle.
+                        context.pendingReplyWait = undefined;
+                        context.replyOpen = false;
+                        continue;
+                      }
+                      if (
+                        existingWait.snapshot !== undefined &&
+                        !snapshotSharesPendingWork(existingWait.snapshot, currentSnapshot) &&
+                        snapshotHasPendingWork(currentSnapshot)
+                      ) {
+                        context.pendingReplyWait = { startedAt: now, snapshot: currentSnapshot };
+                        if (!context.replyOpen) {
+                          context.replyOpen = true;
+                          context.steerBoundary?.onReplyResumed?.();
+                        }
+                        yield* scheduleDeferredFinalize(context, ACP_OPEN_REPLY_QUIET_LIMIT);
+                        return;
+                      }
+                    }
+                  }
+                  yield* finalizeOutcomeFailure(context, nativePendingReplyTimeoutFailure(), {
+                    allowAutomaticRecovery: false,
+                    retiredNativeOutcome: retiredOutcomeForPendingReply(existingWait.snapshot),
+                  });
+                  return;
+                }
+                context.pendingReplyWait = undefined;
+                const status = context.promptSettledStatus ?? "completed";
+                yield* finalizeTurn(context, status);
+                return;
+              }
+            }).pipe(Effect.forkIn(sessionScope), Effect.asVoid);
+            yield* options.testHooks?.onDeferredFinalizeScheduled?.(debounce) ?? Effect.void;
+          },
+        );
 
         const canDetachOpenPromptCommands =
           flavor.postSettleCommandHold !== undefined && steersWithPrompt;
@@ -11411,10 +12024,39 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     Effect.logError("failed to check an unsettled ACP prompt's outcome", {
                       driver,
                       cause,
-                    }).pipe(Effect.as(undefined)),
+                    }).pipe(Effect.as({ state: "indeterminate", reason: "unreadable" } as const)),
                   ),
                 );
-                if (!stillCurrent() || recorded !== "completed") return "skipped" as const;
+                if (!stillCurrent()) return "skipped" as const;
+                if (isPromptOutcomeFailure(recorded)) {
+                  if (backgroundActivity !== undefined) return "skipped" as const;
+                  // A confirmed terminal error in the native log should fail promptly instead of
+                  // sitting idle until promptInactivityTimeout expires.
+                  const pendingReply =
+                    flavor.hasPendingReply === undefined
+                      ? false
+                      : yield* flavor.hasPendingReply(context.nativeThreadId).pipe(
+                          Effect.timeout(PROMPT_OUTCOME_CHECK_TIMEOUT),
+                          Effect.orElseSucceed(() => true),
+                        );
+                  if (pendingReply) return "skipped" as const;
+                  if (!stillCurrent() || (yield* Deferred.isDone(context.promptWireSettled))) {
+                    return "skipped" as const;
+                  }
+                  context.unsettledReplyVerifyFiber = undefined;
+                  openAgentRequests.clear();
+                  yield* quarantineNativeTransportAtGeneration(runtimeGeneration);
+                  yield* advanceRuntimeCallbackGeneration;
+                  yield* requireRuntimeRestart;
+                  yield* cancelPendingRuntimeRequests();
+                  yield* terminalizeOpenForegroundTools(context, "failed");
+                  yield* finalizeTurn(context, "failed", recorded.failure, {
+                    childTurnsContinue: hasSurvivingBackgroundWork(context),
+                    threadDisposition: recorded.threadDisposition,
+                  });
+                  return "recycled" as const;
+                }
+                if (recorded !== "completed") return "skipped" as const;
                 // Bounded: Stop waits on this permit. A slow probe keeps the turn open.
                 const pendingReply =
                   flavor.hasPendingReply === undefined
@@ -11551,26 +12193,205 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             const timeoutMillis = Duration.toMillis(hold.timeout);
             const isRunningCommand = (tool: AcpToolCallState) =>
               toolStatus(tool.status) === "running" && hold.isCommand(tool);
+            context.postSettleHoldGeneration += 1;
+            const holdGeneration = context.postSettleHoldGeneration;
+            const holdPromptSequence = context.promptSequence;
+            const stillCurrentHold = () =>
+              !context.finalized &&
+              !context.interrupted &&
+              context.promptSettled &&
+              context.promptSequence === holdPromptSequence &&
+              context.postSettleHoldGeneration === holdGeneration;
             let quietSince = yield* Clock.currentTimeMillis;
+            let holdExpired = false;
             // Armed even without a command yet: a pending reply can still start one.
             yield* Effect.gen(function* () {
-              while (!context.finalized) {
-                quietSince = Math.max(quietSince, context.lastProgressAt);
-                const now = yield* Clock.currentTimeMillis;
-                const remaining = quietSince + timeoutMillis - now;
-                if (remaining > 0) {
-                  yield* Effect.sleep(Duration.millis(remaining));
-                  continue;
+              while (stillCurrentHold()) {
+                if (!holdExpired) {
+                  quietSince = Math.max(quietSince, context.lastProgressAt);
+                  const now = yield* Clock.currentTimeMillis;
+                  const remaining = quietSince + timeoutMillis - now;
+                  if (remaining > 0) {
+                    yield* Effect.sleep(Duration.millis(remaining));
+                    continue;
+                  }
                 }
+                if (!stillCurrentHold()) return;
                 if (
                   context.tools.values().some(isRunningCommand) &&
                   !hasDeferredBackgroundWork(context, isRunningCommand)
                 ) {
+                  holdExpired = true;
+                  const checkPromptOutcome =
+                    context.inactivityOutcomeCheck ?? context.turnOutcomeCheck;
+                  if (checkPromptOutcome !== undefined) {
+                    const recorded = yield* checkPromptOutcome(
+                      { stopReason: "end_turn" },
+                      { continuation: true },
+                    ).pipe(
+                      Effect.timeout(PROMPT_OUTCOME_CHECK_TIMEOUT),
+                      Effect.catchCause((cause) =>
+                        Effect.logError("failed to verify ACP hold-expired turn outcome", {
+                          driver,
+                          cause,
+                        }).pipe(
+                          Effect.as({ state: "indeterminate", reason: "unreadable" } as const),
+                        ),
+                      ),
+                    );
+                    if (!stillCurrentHold()) return;
+                    if (
+                      !context.tools.values().some(isRunningCommand) ||
+                      hasDeferredBackgroundWork(context, isRunningCommand)
+                    ) {
+                      holdExpired = false;
+                      quietSince = yield* Clock.currentTimeMillis;
+                      continue;
+                    }
+                    if (isPromptOutcomeFailure(recorded)) {
+                      yield* finalizeOutcomeFailure(context, recorded, {
+                        allowAutomaticRecovery: false,
+                      });
+                      return;
+                    }
+                    if (
+                      isPromptOutcomeInProgress(recorded) ||
+                      isPromptOutcomeIndeterminate(recorded)
+                    ) {
+                      const checkNow = yield* Clock.currentTimeMillis;
+                      const decision = evaluateNativeOutcomeWait(
+                        context.nativeOutcomeWait,
+                        recorded,
+                        checkNow,
+                      );
+                      if (decision._tag === "continue") {
+                        context.nativeRecoveryInProgress = true;
+                        context.nativeOutcomeWait = decision.nextWait;
+                        yield* options.testHooks?.onPostSettleHoldPoll?.() ?? Effect.void;
+                        yield* Effect.sleep(ACP_NATIVE_OUTCOME_POLL_INTERVAL);
+                        continue;
+                      }
+                      yield* finalizeOutcomeFailure(context, decision.failure, {
+                        allowAutomaticRecovery: false,
+                        retiredNativeOutcome: decision.retiredNativeOutcome,
+                      });
+                      return;
+                    }
+                    context.nativeRecoveryInProgress = false;
+                    context.nativeOutcomeWait = undefined;
+                  }
+                  const pendingReply =
+                    flavor.hasPendingReply !== undefined
+                      ? yield* flavor.hasPendingReply(context.nativeThreadId).pipe(
+                          Effect.timeout(PROMPT_OUTCOME_CHECK_TIMEOUT),
+                          Effect.orElseSucceed(() => true),
+                        )
+                      : false;
+                  if (!stillCurrentHold()) return;
+                  if (
+                    !context.tools.values().some(isRunningCommand) ||
+                    hasDeferredBackgroundWork(context, isRunningCommand)
+                  ) {
+                    holdExpired = false;
+                    quietSince = yield* Clock.currentTimeMillis;
+                    continue;
+                  }
+                  if (pendingReply) {
+                    const checkNow = yield* Clock.currentTimeMillis;
+                    const quietLimitMillis = Duration.toMillis(ACP_OPEN_REPLY_QUIET_LIMIT);
+                    const existingWait = context.pendingReplyWait;
+                    if (existingWait === undefined) {
+                      const snapshot = yield* capturePendingReplySnapshot(context.nativeThreadId);
+                      if (!stillCurrentHold()) return;
+                      if (
+                        !context.tools.values().some(isRunningCommand) ||
+                        hasDeferredBackgroundWork(context, isRunningCommand)
+                      ) {
+                        holdExpired = false;
+                        quietSince = yield* Clock.currentTimeMillis;
+                        continue;
+                      }
+                      context.pendingReplyWait = { startedAt: checkNow, snapshot };
+                      context.nativeRecoveryInProgress = true;
+                      if (!context.replyOpen) {
+                        context.replyOpen = true;
+                        context.steerBoundary?.onReplyResumed?.();
+                      }
+                      yield* options.testHooks?.onPostSettleHoldPoll?.() ?? Effect.void;
+                      yield* Effect.sleep(ACP_NATIVE_OUTCOME_POLL_INTERVAL);
+                      continue;
+                    }
+                    const remainingMillis = existingWait.startedAt + quietLimitMillis - checkNow;
+                    if (remainingMillis > 0) {
+                      context.nativeRecoveryInProgress = true;
+                      if (!context.replyOpen) {
+                        context.replyOpen = true;
+                        context.steerBoundary?.onReplyResumed?.();
+                      }
+                      yield* options.testHooks?.onPostSettleHoldPoll?.() ?? Effect.void;
+                      yield* Effect.sleep(
+                        Duration.millis(
+                          Math.min(
+                            remainingMillis,
+                            Duration.toMillis(ACP_NATIVE_OUTCOME_POLL_INTERVAL),
+                          ),
+                        ),
+                      );
+                      continue;
+                    }
+                    if (flavor.snapshotPendingReply !== undefined) {
+                      const currentSnapshot = yield* capturePendingReplySnapshot(
+                        context.nativeThreadId,
+                      );
+                      if (!stillCurrentHold()) return;
+                      if (
+                        !context.tools.values().some(isRunningCommand) ||
+                        hasDeferredBackgroundWork(context, isRunningCommand)
+                      ) {
+                        holdExpired = false;
+                        quietSince = yield* Clock.currentTimeMillis;
+                        continue;
+                      }
+                      if (currentSnapshot !== undefined) {
+                        if (!snapshotHasPendingWork(currentSnapshot)) {
+                          // Trusted empty snapshot: pending work cleared right after `hasPendingReply`;
+                          // re-verify native outcome & pending reply on the next loop iteration.
+                          context.pendingReplyWait = undefined;
+                          context.nativeRecoveryInProgress = false;
+                          continue;
+                        }
+                        if (
+                          existingWait.snapshot !== undefined &&
+                          !snapshotSharesPendingWork(existingWait.snapshot, currentSnapshot)
+                        ) {
+                          context.pendingReplyWait = {
+                            startedAt: checkNow,
+                            snapshot: currentSnapshot,
+                          };
+                          context.nativeRecoveryInProgress = true;
+                          if (!context.replyOpen) {
+                            context.replyOpen = true;
+                            context.steerBoundary?.onReplyResumed?.();
+                          }
+                          yield* options.testHooks?.onPostSettleHoldPoll?.() ?? Effect.void;
+                          yield* Effect.sleep(ACP_NATIVE_OUTCOME_POLL_INTERVAL);
+                          continue;
+                        }
+                      }
+                    }
+                    yield* finalizeOutcomeFailure(context, nativePendingReplyTimeoutFailure(), {
+                      allowAutomaticRecovery: false,
+                      retiredNativeOutcome: retiredOutcomeForPendingReply(existingWait.snapshot),
+                    });
+                    return;
+                  }
+                  context.pendingReplyWait = undefined;
                   yield* finalizeTurn(context, context.promptSettledStatus ?? "completed");
                   return;
                 }
                 // Something else still holds the turn; count silence again once it clears.
-                quietSince = now;
+                holdExpired = false;
+                quietSince = yield* Clock.currentTimeMillis;
               }
             }).pipe(Effect.forkIn(sessionScope), Effect.asVoid);
           },
@@ -11645,14 +12466,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 context.lastProgressAt = now;
                 return "rearm" as const;
               }
-              context.inactivityWatchdog = undefined;
-              openAgentRequests.clear();
-              yield* quarantineNativeTransportAtGeneration(generation);
-              yield* advanceRuntimeCallbackGeneration;
-              yield* requireRuntimeRestart;
-              yield* cancelPendingRuntimeRequests();
-              yield* terminalizeOpenForegroundTools(context, "failed");
-              // Bounded: it runs under the transition permit that Stop and the next turn wait on.
+              // Check the native 4-state verdict BEFORE any irreversible transport quarantine or
+              // runtime teardown so observable native progress (e.g. a new RUNNING/retrying step)
+              // rearms cleanly instead of killing an active recovery.
               const checkPromptOutcome = context.inactivityOutcomeCheck;
               const recorded =
                 checkPromptOutcome === undefined
@@ -11663,17 +12479,335 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                         Effect.logError("failed to check a silent ACP prompt's outcome", {
                           driver,
                           cause,
-                        }).pipe(Effect.as(undefined)),
+                        }).pipe(
+                          Effect.as({ state: "indeterminate", reason: "unreadable" } as const),
+                        ),
                       ),
                     );
+              if (
+                context.finalized ||
+                context.interrupted ||
+                context.promptDispatched !== dispatched ||
+                (yield* Ref.get(activeTurn)) !== context ||
+                (yield* Deferred.isDone(context.promptWireSettled))
+              ) {
+                return "done" as const;
+              }
+              const afterCheckNow = yield* Clock.currentTimeMillis;
+              if (context.lastProgressAt + timeoutMillis > afterCheckNow) {
+                return "rearm" as const;
+              }
+              if (
+                isPromptOutcomeInProgress(recorded) &&
+                recorded.lastStepIndex !== undefined &&
+                recorded.lastStepIndex > (context.lastRetiredOutcomeStepIndex ?? -1)
+              ) {
+                context.lastRetiredOutcomeStepIndex = recorded.lastStepIndex;
+                context.lastProgressAt = afterCheckNow;
+                context.nativeRecoveryInProgress = true;
+                return "rearm" as const;
+              }
               // Retirement stops background work the last check still saw, so a finished reply
-              // does not make the turn completed.
+              // does not make the turn completed. Also check pending inbox wakes and newer
+              // transcript steps BEFORE teardown (even when SQLite is stalled on an older
+              // in-progress step) so newly arrived work keeps `runtimeScope` alive.
               const stopsBackgroundWork = context.lastBackgroundProgressTokens !== undefined;
-              if (recorded === "completed" && !stopsBackgroundWork) {
+              const stalledStepBaseline: AcpRetiredPendingReply | undefined =
+                isPromptOutcomeInProgress(recorded) && recorded.lastStepIndex !== undefined
+                  ? { stepIndexUpTo: recorded.lastStepIndex }
+                  : undefined;
+              const pendingReply =
+                !isPromptOutcomeFailure(recorded) &&
+                !stopsBackgroundWork &&
+                flavor.hasPendingReply !== undefined
+                  ? yield* flavor
+                      .hasPendingReply(
+                        context.nativeThreadId,
+                        stalledStepBaseline === undefined
+                          ? undefined
+                          : { ignoreRetired: stalledStepBaseline },
+                      )
+                      .pipe(
+                        Effect.timeout(PROMPT_OUTCOME_CHECK_TIMEOUT),
+                        Effect.orElseSucceed(() => true),
+                      )
+                  : false;
+              if (
+                context.finalized ||
+                context.interrupted ||
+                context.promptDispatched !== dispatched ||
+                (yield* Ref.get(activeTurn)) !== context ||
+                (yield* Deferred.isDone(context.promptWireSettled))
+              ) {
+                return "done" as const;
+              }
+              const afterPendingNow = yield* Clock.currentTimeMillis;
+              if (context.lastProgressAt + timeoutMillis > afterPendingNow) {
+                return "rearm" as const;
+              }
+              let effectiveRecorded = recorded;
+              let effectivePendingReply = pendingReply;
+              let retiredPendingBaseline: AcpRetiredPendingReply | undefined;
+              if (effectivePendingReply) {
+                const existingWait = context.pendingReplyWait;
+                if (existingWait === undefined) {
+                  const snapshot = yield* capturePendingReplySnapshot(context.nativeThreadId);
+                  if (
+                    context.finalized ||
+                    context.interrupted ||
+                    context.promptDispatched !== dispatched ||
+                    (yield* Ref.get(activeTurn)) !== context ||
+                    (yield* Deferred.isDone(context.promptWireSettled))
+                  ) {
+                    return "done" as const;
+                  }
+                  const afterSnapNow = yield* Clock.currentTimeMillis;
+                  if (context.lastProgressAt + timeoutMillis > afterSnapNow) {
+                    return "rearm" as const;
+                  }
+                  const boundSnapshot =
+                    snapshot !== undefined && stalledStepBaseline !== undefined
+                      ? (snapshotNewPendingWork(stalledStepBaseline, snapshot) ?? snapshot)
+                      : snapshot;
+                  context.pendingReplyWait = {
+                    startedAt: afterSnapNow,
+                    snapshot: boundSnapshot,
+                    ...(stalledStepBaseline === undefined ? {} : { retired: stalledStepBaseline }),
+                  };
+                  context.lastProgressAt = afterSnapNow;
+                  context.nativeRecoveryInProgress = true;
+                  return "rearm" as const;
+                }
+                const effectiveBaseline = mergeRetiredPendingReply(
+                  mergeRetiredPendingReply(existingWait.retired, existingWait.snapshot),
+                  stalledStepBaseline,
+                );
+                if (flavor.snapshotPendingReply !== undefined) {
+                  const currentSnapshot = yield* capturePendingReplySnapshot(
+                    context.nativeThreadId,
+                  );
+                  if (
+                    context.finalized ||
+                    context.interrupted ||
+                    context.promptDispatched !== dispatched ||
+                    (yield* Ref.get(activeTurn)) !== context ||
+                    (yield* Deferred.isDone(context.promptWireSettled))
+                  ) {
+                    return "done" as const;
+                  }
+                  const afterSnapNow = yield* Clock.currentTimeMillis;
+                  if (context.lastProgressAt + timeoutMillis > afterSnapNow) {
+                    return "rearm" as const;
+                  }
+                  if (currentSnapshot !== undefined) {
+                    if (!snapshotHasPendingWork(currentSnapshot)) {
+                      // Trusted empty snapshot: pending work cleared right after `hasPendingReply`;
+                      // re-verify native outcome & pending reply before tearing down.
+                      context.pendingReplyWait = undefined;
+                      const recheckedOutcome =
+                        checkPromptOutcome === undefined
+                          ? undefined
+                          : yield* checkPromptOutcome(
+                              { stopReason: "end_turn" },
+                              { retired: true },
+                            ).pipe(
+                              Effect.timeout(PROMPT_OUTCOME_CHECK_TIMEOUT),
+                              Effect.catchCause((cause) =>
+                                Effect.logError(
+                                  "failed to re-check a silent ACP prompt's outcome",
+                                  {
+                                    driver,
+                                    cause,
+                                  },
+                                ).pipe(
+                                  Effect.as({
+                                    state: "indeterminate",
+                                    reason: "unreadable",
+                                  } as const),
+                                ),
+                              ),
+                            );
+                      if (
+                        context.finalized ||
+                        context.interrupted ||
+                        context.promptDispatched !== dispatched ||
+                        (yield* Ref.get(activeTurn)) !== context ||
+                        (yield* Deferred.isDone(context.promptWireSettled))
+                      ) {
+                        return "done" as const;
+                      }
+                      const afterRecheckNow = yield* Clock.currentTimeMillis;
+                      if (context.lastProgressAt + timeoutMillis > afterRecheckNow) {
+                        return "rearm" as const;
+                      }
+                      if (
+                        isPromptOutcomeInProgress(recheckedOutcome) &&
+                        recheckedOutcome.lastStepIndex !== undefined &&
+                        recheckedOutcome.lastStepIndex > (context.lastRetiredOutcomeStepIndex ?? -1)
+                      ) {
+                        context.lastRetiredOutcomeStepIndex = recheckedOutcome.lastStepIndex;
+                        context.lastProgressAt = afterRecheckNow;
+                        context.nativeRecoveryInProgress = true;
+                        return "rearm" as const;
+                      }
+                      effectiveRecorded = recheckedOutcome;
+                      const recheckedStalledStep: AcpRetiredPendingReply | undefined =
+                        isPromptOutcomeInProgress(effectiveRecorded) &&
+                        effectiveRecorded.lastStepIndex !== undefined
+                          ? { stepIndexUpTo: effectiveRecorded.lastStepIndex }
+                          : undefined;
+                      const recheckedPending =
+                        !isPromptOutcomeFailure(effectiveRecorded) &&
+                        !stopsBackgroundWork &&
+                        flavor.hasPendingReply !== undefined
+                          ? yield* flavor
+                              .hasPendingReply(
+                                context.nativeThreadId,
+                                recheckedStalledStep === undefined
+                                  ? undefined
+                                  : { ignoreRetired: recheckedStalledStep },
+                              )
+                              .pipe(
+                                Effect.timeout(PROMPT_OUTCOME_CHECK_TIMEOUT),
+                                Effect.orElseSucceed(() => true),
+                              )
+                          : false;
+                      if (
+                        context.finalized ||
+                        context.interrupted ||
+                        context.promptDispatched !== dispatched ||
+                        (yield* Ref.get(activeTurn)) !== context ||
+                        (yield* Deferred.isDone(context.promptWireSettled))
+                      ) {
+                        return "done" as const;
+                      }
+                      const afterRecheckPendingNow = yield* Clock.currentTimeMillis;
+                      if (context.lastProgressAt + timeoutMillis > afterRecheckPendingNow) {
+                        return "rearm" as const;
+                      }
+                      if (recheckedPending) {
+                        const freshSnapshot = yield* capturePendingReplySnapshot(
+                          context.nativeThreadId,
+                        );
+                        if (
+                          context.finalized ||
+                          context.interrupted ||
+                          context.promptDispatched !== dispatched ||
+                          (yield* Ref.get(activeTurn)) !== context ||
+                          (yield* Deferred.isDone(context.promptWireSettled))
+                        ) {
+                          return "done" as const;
+                        }
+                        const afterFreshNow = yield* Clock.currentTimeMillis;
+                        if (context.lastProgressAt + timeoutMillis > afterFreshNow) {
+                          return "rearm" as const;
+                        }
+                        const boundFresh =
+                          freshSnapshot !== undefined && recheckedStalledStep !== undefined
+                            ? (snapshotNewPendingWork(recheckedStalledStep, freshSnapshot) ??
+                              freshSnapshot)
+                            : freshSnapshot;
+                        context.pendingReplyWait = {
+                          startedAt: afterFreshNow,
+                          snapshot: boundFresh,
+                          ...(recheckedStalledStep === undefined
+                            ? {}
+                            : { retired: recheckedStalledStep }),
+                        };
+                        context.lastProgressAt = afterFreshNow;
+                        context.nativeRecoveryInProgress = true;
+                        return "rearm" as const;
+                      }
+                      effectivePendingReply = false;
+                    } else {
+                      // When no trusted start baseline existed (e.g. initial snapshot timed out),
+                      // establish a bounded wait window on the first trusted observation; otherwise
+                      // retire the expired baseline and rearm for strictly new work.
+                      const newWork =
+                        effectiveBaseline === undefined
+                          ? currentSnapshot
+                          : snapshotNewPendingWork(effectiveBaseline, currentSnapshot);
+                      if (newWork !== undefined) {
+                        context.pendingReplyWait = {
+                          startedAt: afterSnapNow,
+                          snapshot: newWork,
+                          ...(effectiveBaseline === undefined
+                            ? {}
+                            : { retired: effectiveBaseline }),
+                        };
+                        context.lastProgressAt = afterSnapNow;
+                        context.nativeRecoveryInProgress = true;
+                        return "rearm" as const;
+                      }
+                    }
+                  }
+                }
+                if (effectivePendingReply) {
+                  retiredPendingBaseline = effectiveBaseline;
+                }
+              } else {
+                context.pendingReplyWait = undefined;
+              }
+              context.inactivityWatchdog = undefined;
+              openAgentRequests.clear();
+              yield* quarantineNativeTransportAtGeneration(generation);
+              yield* advanceRuntimeCallbackGeneration;
+              yield* requireRuntimeRestart;
+              yield* cancelPendingRuntimeRequests();
+              if (
+                effectiveRecorded === "completed" &&
+                !stopsBackgroundWork &&
+                !effectivePendingReply
+              ) {
                 yield* finalizeTurn(context, "completed");
                 return "retired" as const;
               }
-              const failed = recorded === "completed" ? undefined : recorded;
+              if (effectivePendingReply) {
+                const pendingRetired = retiredOutcomeForPendingReply(retiredPendingBaseline);
+                retiredNativeOutcomeBySessionId.set(context.nativeThreadId, {
+                  ...pendingRetired,
+                  ...(isPromptOutcomeInProgress(effectiveRecorded)
+                    ? {
+                        retiredStepIndex: effectiveRecorded.lastStepIndex,
+                        retiredUnindexedInProgress: effectiveRecorded.lastStepIndex === undefined,
+                      }
+                    : isPromptOutcomeIndeterminate(effectiveRecorded) &&
+                        effectiveRecorded.reason === "unreadable"
+                      ? { retiredUnreadable: true }
+                      : {}),
+                });
+              } else if (isPromptOutcomeInProgress(effectiveRecorded)) {
+                retiredNativeOutcomeBySessionId.set(context.nativeThreadId, {
+                  retiredStepIndex: effectiveRecorded.lastStepIndex,
+                  retiredUnindexedInProgress: effectiveRecorded.lastStepIndex === undefined,
+                  retiredUnreadable: false,
+                  retiredPendingReply: undefined,
+                  retiredPendingReplyFallback: false,
+                });
+              } else if (
+                isPromptOutcomeIndeterminate(effectiveRecorded) &&
+                effectiveRecorded.reason === "unreadable"
+              ) {
+                retiredNativeOutcomeBySessionId.set(context.nativeThreadId, {
+                  retiredStepIndex: undefined,
+                  retiredUnindexedInProgress: false,
+                  retiredUnreadable: true,
+                  retiredPendingReply: undefined,
+                  retiredPendingReplyFallback: false,
+                });
+              }
+              yield* terminalizeOpenForegroundTools(context, "failed");
+              const failed = isPromptOutcomeFailure(effectiveRecorded)
+                ? effectiveRecorded
+                : effectivePendingReply
+                  ? nativePendingReplyTimeoutFailure()
+                  : isPromptOutcomeInProgress(effectiveRecorded) &&
+                      effectiveRecorded.retryFailure !== undefined
+                    ? nativeRecoveryTimeoutFailure(effectiveRecorded.retryFailure)
+                    : isPromptOutcomeIndeterminate(effectiveRecorded) &&
+                        effectiveRecorded.reason === "unreadable"
+                      ? nativeIndeterminateFailure("unreadable")
+                      : undefined;
               const minutes = Math.max(1, Math.round(timeoutMillis / 60_000));
               yield* finalizeTurn(
                 context,
@@ -12003,6 +13137,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           yield* Ref.set(compactionEpochs, new Map());
           yield* Ref.set(completedCompactionIds, new Set());
           yield* Ref.set(observedNativeContextVersions, new Map());
+          retiredNativeOutcomeBySessionId.clear();
           yield* Ref.set(snapshot, emptySnapshotState());
           return true;
         });
@@ -12197,46 +13332,67 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     result.stopReason === "cancelled"
                       ? undefined
                       : yield* settle.checkPromptOutcome(result);
-                  const hiddenFailure = outcome === "completed" ? undefined : outcome;
-                  const resumeWith = hiddenFailure?.resumeWith;
+                  if (context.finalized || superseded()) return;
                   if (
-                    hiddenFailure !== undefined &&
-                    resumeWith !== undefined &&
-                    steersWithPrompt &&
-                    !context.outcomeResumed
+                    !context.interrupted &&
+                    (isPromptOutcomeInProgress(outcome) || isPromptOutcomeIndeterminate(outcome))
                   ) {
-                    context.outcomeResumed = true;
-                    yield* reportProviderRetry({
-                      sessionId: context.nativeThreadId,
-                      failure: hiddenFailure.failure,
-                    });
-                    yield* steerWithPrompt(
-                      {
-                        threadId: context.input.threadId,
-                        runId: context.input.runId,
-                        providerThread: context.input.providerThread,
-                        providerTurnId: context.providerTurnId,
-                        message: { ...context.input.message, text: resumeWith, attachments: [] },
-                      },
-                      false,
-                      { skipHumanTurnCue: true, isAutomaticRecovery: true },
-                    ).pipe(
-                      Effect.catchCause(() =>
-                        runRuntimeCallbackAtGeneration(
-                          settle.generation,
-                          Effect.gen(function* () {
-                            if (context.finalized || context.interrupted) return;
-                            yield* requireRuntimeRestart;
-                            yield* terminalizeOpenForegroundTools(context, "failed");
-                            yield* finalizeTurn(context, "failed", hiddenFailure.failure, {
-                              childTurnsContinue: hasSurvivingBackgroundWork(context),
-                              threadDisposition: hiddenFailure.threadDisposition,
-                            });
-                          }),
-                        ),
-                      ),
-                      Effect.forkIn(sessionScope),
-                    );
+                    const now = yield* Clock.currentTimeMillis;
+                    context.promptSettled = true;
+                    context.promptSettledStatus = "completed";
+                    context.replyOpen = false;
+                    context.nativeRecoveryInProgress = true;
+                    context.nativeOutcomeWait = isPromptOutcomeInProgress(outcome)
+                      ? {
+                          inProgress: {
+                            reason: outcome.reason,
+                            startedAt: now,
+                            lastStepIndex: outcome.lastStepIndex,
+                            retryFailure: outcome.retryFailure,
+                            retryAfterMillis:
+                              outcome.reason === "retrying"
+                                ? boundNativeRetryBackoffMillis(outcome.retryAfterMillis)
+                                : undefined,
+                          },
+                          indeterminate: undefined,
+                        }
+                      : {
+                          inProgress: undefined,
+                          indeterminate: {
+                            startedAt: now,
+                            accumulatedMillis: 0,
+                            lastPollAt: now,
+                          },
+                        };
+                    if (defersFinalizeForBackgroundWork) {
+                      for (const [taskId, completion] of context.backgroundCommands) {
+                        if (completion === null) continue;
+                        yield* finishRegisteredBackgroundTool({ taskId, ...completion });
+                      }
+                    }
+                    yield* reconcileOutlivingSubagents(context);
+                    if (context.finalized) return;
+                    yield* closeTextStreams(context);
+                    yield* schedulePostSettleHoldExpiry(context);
+                    if (hasDeferredBackgroundWork(context)) {
+                      yield* (
+                        options.testHooks?.afterPromptSettledWithBackgroundWork?.() ?? Effect.void
+                      );
+                    } else {
+                      yield* scheduleDeferredFinalize(context, ACP_NATIVE_OUTCOME_POLL_INTERVAL);
+                    }
+                    return;
+                  }
+                  const hiddenFailure = isPromptOutcomeFailure(outcome) ? outcome : undefined;
+                  if (
+                    !context.interrupted &&
+                    hiddenFailure !== undefined &&
+                    (yield* triggerAutomaticOutcomeRecovery(
+                      context,
+                      hiddenFailure,
+                      settle.generation,
+                    ))
+                  ) {
                     return;
                   }
                   if (hiddenFailure !== undefined) {
@@ -12308,7 +13464,17 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     if (pendingReply || pendingSteerReply) {
                       context.replyOpen = true;
                       context.steerBoundary?.onReplyResumed?.();
-                      if (pendingReply) yield* scheduleDeferredFinalize(context);
+                      if (pendingReply) {
+                        if (context.pendingReplyWait === undefined) {
+                          const now = yield* Clock.currentTimeMillis;
+                          const snapshot = yield* capturePendingReplySnapshot(
+                            context.nativeThreadId,
+                          );
+                          if (context.finalized || superseded()) return;
+                          context.pendingReplyWait = { startedAt: now, snapshot };
+                        }
+                        yield* scheduleDeferredFinalize(context);
+                      }
                     }
                     yield* (
                       options.testHooks?.afterPromptSettledWithBackgroundWork?.() ?? Effect.void
@@ -12425,6 +13591,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               const activated = yield* activateSession(requestedSessionId, turnInput.threadId);
               yield* Ref.set(activeSessionId, activated.sessionId);
               yield* seedNativeContextVersion(activated.sessionId);
+              yield* seedContinuationOutcomeBaseline(activated.sessionId);
               yield* Ref.set(loadingSessionId, null);
               yield* setActiveSessionSetup(activated);
               // An activation reply can lack a usable model list. After a failed configure, the
@@ -12650,12 +13817,18 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               unsettledReplyVerifyGeneration: 0,
               unsettledReplyVerifyFiber: undefined,
               replyOpen: false,
+              pendingReplyWait: undefined,
               nativePromptId: undefined,
               lastProgressAt: 0,
               lastBackgroundProgressTokens: undefined,
               inactivityWatchdog: undefined,
               inactivityOutcomeCheck: undefined,
               turnOutcomeCheck: undefined,
+              isContinuation: false,
+              nativeRecoveryInProgress: false,
+              nativeOutcomeWait: undefined,
+              lastRetiredOutcomeStepIndex: undefined,
+              postSettleHoldGeneration: 0,
               steerBoundary: flavor.promptSteerBoundary?.(),
               pendingPromptSteers: [],
               completedPreSteerStep: null,
@@ -12678,6 +13851,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 discard: true,
               });
             }
+            retiredNativeOutcomeBySessionId.delete(requestedSessionId);
             yield* Ref.set(activeTurn, context);
             yield* Ref.set(stoppedRunQuarantine, false);
             const runningTurn = providerTurnPayload(context, "running", null);
@@ -12761,6 +13935,18 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             yield* projectDeferredCarryoverTerminals(rehydratedCarryoverSubagents);
             // Retain projected terminals during wake drain so monotonic guards reject replayed spawns.
             if (isContinuationTurn) {
+              context.isContinuation = true;
+              const continuationOutcomeCheck =
+                flavor.watchContinuationOutcome !== undefined
+                  ? yield* flavor.watchContinuationOutcome(
+                      requestedSessionId,
+                      lastTurnOutcomeCheckBySessionId.get(requestedSessionId),
+                    )
+                  : flavor.watchPromptOutcome !== undefined
+                    ? yield* flavor.watchPromptOutcome(requestedSessionId)
+                    : undefined;
+              context.turnOutcomeCheck = continuationOutcomeCheck;
+              context.inactivityOutcomeCheck = continuationOutcomeCheck;
               yield* Ref.set(continuationRequested, false);
               yield* Ref.update(wakeReports, ({ reports, offered }) => ({
                 reports: new Map([...reports].filter(([key]) => !offered.has(key))),
@@ -12812,8 +13998,11 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               // The replayed reply ended before the prompt counted as settled.
               yield* runtimeCallbackPermit.withPermit(reconcileOutlivingSubagents(context));
               if (drainedWakeCount === 0) {
-                if (continuationWasRequested && defersFinalizeForBackgroundWork) {
-                  if (flavor.replyEndsWithUsageUpdate === true) {
+                if (
+                  (continuationWasRequested || continuationOutcomeCheck !== undefined) &&
+                  defersFinalizeForBackgroundWork
+                ) {
+                  if (continuationWasRequested && flavor.replyEndsWithUsageUpdate === true) {
                     context.replyOpen = true;
                   }
                   yield* schedulePostSettleHoldExpiry(context);
@@ -12840,7 +14029,11 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             const checkPromptOutcome =
               flavor.watchPromptOutcome === undefined
                 ? undefined
-                : yield* flavor.watchPromptOutcome(requestedSessionId);
+                : yield* flavor.watchPromptOutcome(
+                    requestedSessionId,
+                    undefined,
+                    lastTurnOutcomeCheckBySessionId.get(requestedSessionId),
+                  );
             context.turnOutcomeCheck = checkPromptOutcome;
             context.inactivityOutcomeCheck = checkPromptOutcome;
             const promptGeneration = yield* Ref.get(runtimeCallbackGeneration);
@@ -12989,6 +14182,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   : yield* flavor.watchPromptOutcome(
                       context.nativeThreadId,
                       context.turnOutcomeCheck,
+                      lastTurnOutcomeCheckBySessionId.get(context.nativeThreadId),
                     );
               const dispatched = yield* Deferred.make<void, never>();
               let pendingSteer: PendingPromptSteer | undefined;
@@ -13082,12 +14276,17 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   }
                   // The steer prompt carries the turn on, also past a prompt that already settled.
                   context.turnOutcomeCheck ??= checkPromptOutcome;
+                  context.nativeRecoveryInProgress = false;
+                  context.nativeOutcomeWait = undefined;
+                  context.pendingReplyWait = undefined;
+                  retiredNativeOutcomeBySessionId.delete(context.nativeThreadId);
                   const released = context.foregroundIdle;
                   context.foregroundIdle = yield* Deferred.make<void>();
                   const wasPromptSettled = context.promptSettled;
                   context.promptSettled = false;
                   context.promptSettledStatus = null;
                   context.backgroundFinalizeGeneration += 1;
+                  context.postSettleHoldGeneration += 1;
                   yield* cancelUnsettledReplyVerification(context);
                   context.promptSentAt = yield* Clock.currentTimeMillis;
                   const previousPromptSettled = yield* Deferred.isDone(context.promptWireSettled);
@@ -13300,6 +14499,54 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           }
         });
 
+        triggerAutomaticOutcomeRecovery = Effect.fn("AcpAdapterV2.triggerAutomaticOutcomeRecovery")(
+          function* (context: ActiveAcpTurn, failed: AcpPromptOutcomeFailure, generation: number) {
+            const resumeWith = failed.resumeWith;
+            if (
+              resumeWith === undefined ||
+              !steersWithPrompt ||
+              context.outcomeResumed ||
+              context.interrupted ||
+              context.finalized
+            ) {
+              return false;
+            }
+            context.outcomeResumed = true;
+            yield* reportProviderRetry({
+              sessionId: context.nativeThreadId,
+              failure: failed.failure,
+            });
+            yield* steerWithPrompt(
+              {
+                threadId: context.input.threadId,
+                runId: context.input.runId,
+                providerThread: context.input.providerThread,
+                providerTurnId: context.providerTurnId,
+                message: { ...context.input.message, text: resumeWith, attachments: [] },
+              },
+              false,
+              { skipHumanTurnCue: true, isAutomaticRecovery: true },
+            ).pipe(
+              Effect.catchCause(() =>
+                runRuntimeCallbackAtGeneration(
+                  generation,
+                  Effect.gen(function* () {
+                    if (context.finalized || context.interrupted) return;
+                    yield* requireRuntimeRestart;
+                    yield* terminalizeOpenForegroundTools(context, "failed");
+                    yield* finalizeTurn(context, "failed", failed.failure, {
+                      childTurnsContinue: hasSurvivingBackgroundWork(context),
+                      threadDisposition: failed.threadDisposition,
+                    });
+                  }),
+                ),
+              ),
+              Effect.forkIn(sessionScope),
+            );
+            return true;
+          },
+        );
+
         yield* Effect.addFinalizer(() =>
           Effect.gen(function* () {
             yield* continuationPermit.withPermit(
@@ -13386,11 +14633,88 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           if ((yield* Ref.get(runningBackgroundTaskIds)).size > 0) return true;
           if (yield* hasRunningDetachedOutlivingCommands(rootSessionId)) return true;
           const active = yield* Ref.get(activeTurn);
+          if (active !== null && !active.finalized && active.nativeRecoveryInProgress) {
+            return true;
+          }
           if (
             active !== null &&
             [...active.subagents.values()].some(acpSubagentHasPendingBackgroundWork)
           ) {
             return true;
+          }
+          if (active === null && rootSessionId !== null) {
+            // Only ignore the specific stalled step, unreadable log, or pending reply that
+            // already timed out; newly arrived native steps or inbox wakes still protect live work.
+            const retired = retiredNativeOutcomeBySessionId.get(rootSessionId);
+            const stepIndexUpTo =
+              retired?.retiredStepIndex !== undefined &&
+              retired.retiredPendingReply?.stepIndexUpTo !== undefined
+                ? Math.max(retired.retiredStepIndex, retired.retiredPendingReply.stepIndexUpTo)
+                : (retired?.retiredStepIndex ?? retired?.retiredPendingReply?.stepIndexUpTo);
+            const ignoreUnindexedTranscriptStep =
+              retired?.retiredUnindexedInProgress === true ||
+              retired?.retiredPendingReply?.ignoreUnindexedTranscriptStep === true;
+            const ignoreRetired: AcpRetiredPendingReply | undefined =
+              stepIndexUpTo === undefined &&
+              retired?.retiredPendingReply?.unreadWakeIds === undefined &&
+              !ignoreUnindexedTranscriptStep
+                ? undefined
+                : {
+                    ...(stepIndexUpTo === undefined ? {} : { stepIndexUpTo }),
+                    ...(retired?.retiredPendingReply?.unreadWakeIds === undefined
+                      ? {}
+                      : { unreadWakeIds: retired.retiredPendingReply.unreadWakeIds }),
+                    ...(ignoreUnindexedTranscriptStep
+                      ? { ignoreUnindexedTranscriptStep: true }
+                      : {}),
+                  };
+            if (
+              retired?.retiredPendingReplyFallback !== true &&
+              flavor.hasPendingReply !== undefined &&
+              (yield* flavor
+                .hasPendingReply(
+                  rootSessionId,
+                  ignoreRetired === undefined ? undefined : { ignoreRetired },
+                )
+                .pipe(
+                  Effect.timeout(PROMPT_OUTCOME_CHECK_TIMEOUT),
+                  Effect.orElseSucceed(() => true),
+                ))
+            ) {
+              return true;
+            }
+            const lastCheck = lastTurnOutcomeCheckBySessionId.get(rootSessionId);
+            if (flavor.watchContinuationOutcome !== undefined && lastCheck !== undefined) {
+              const probeOutcome = yield* flavor
+                .watchContinuationOutcome(rootSessionId, lastCheck)
+                .pipe(
+                  Effect.flatMap((probe) =>
+                    probe({ stopReason: "end_turn" }, { continuation: true }),
+                  ),
+                  Effect.timeout(PROMPT_OUTCOME_CHECK_TIMEOUT),
+                  Effect.orElseSucceed(
+                    () => ({ state: "indeterminate", reason: "unreadable" }) as const,
+                  ),
+                );
+              if (isPromptOutcomeInProgress(probeOutcome)) {
+                const isRetiredStep =
+                  retired !== undefined &&
+                  ((probeOutcome.lastStepIndex !== undefined &&
+                    retired.retiredStepIndex !== undefined &&
+                    probeOutcome.lastStepIndex <= retired.retiredStepIndex) ||
+                    (probeOutcome.lastStepIndex === undefined &&
+                      retired.retiredUnindexedInProgress === true));
+                if (!isRetiredStep) {
+                  return true;
+                }
+              } else if (
+                isPromptOutcomeIndeterminate(probeOutcome) &&
+                probeOutcome.reason === "unreadable" &&
+                retired?.retiredUnreadable !== true
+              ) {
+                return true;
+              }
+            }
           }
           const carryover = yield* Ref.get(carryoverSubagents);
           if (carryover !== null && carryover.subagents.some(acpSubagentHasPendingBackgroundWork)) {
@@ -13544,6 +14868,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     ).pipe(Effect.tapError(() => restorePreviousItemIdentity));
                     yield* Ref.set(activeSessionId, activated.sessionId);
                     yield* seedNativeContextVersion(activated.sessionId);
+                    yield* seedContinuationOutcomeBaseline(activated.sessionId);
                     yield* Ref.set(loadingSessionId, null);
                     yield* setActiveSessionSetup(activated);
                     const nextSelection = threadInput.modelSelection ?? input.modelSelection;
@@ -14205,6 +15530,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     );
                     yield* Ref.set(activeSessionId, activated.sessionId);
                     yield* seedNativeContextVersion(activated.sessionId);
+                    yield* seedContinuationOutcomeBaseline(activated.sessionId);
                     yield* Ref.set(loadingSessionId, null);
                     yield* setActiveSessionSetup(activated);
                     yield* Ref.set(activeSelection, null);
@@ -14343,6 +15669,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   );
                   yield* Ref.set(activeSessionId, forked.sessionId);
                   yield* seedNativeContextVersion(forked.sessionId);
+                  yield* seedContinuationOutcomeBaseline(forked.sessionId);
                   yield* setActiveSessionSetup(forked);
                   yield* Ref.set(activeSelection, null);
                   yield* Ref.set(activeInteractionMode, null);

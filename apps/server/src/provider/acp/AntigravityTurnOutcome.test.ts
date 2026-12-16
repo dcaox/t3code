@@ -9,7 +9,10 @@ import type * as EffectAcpSchema from "effect-acp/compat";
 import type { OrchestrationV2ProviderFailure } from "@t3tools/contracts";
 
 import {
+  type AntigravityPromptOutcome,
+  type AntigravityPromptOutcomeFailure,
   readAntigravityContextVersion,
+  watchAntigravityContinuationOutcome,
   watchAntigravityPromptOutcome,
 } from "./AntigravityTurnOutcome.ts";
 
@@ -18,9 +21,12 @@ const PLANNER_RESPONSE = 15;
 const TOOL = 8;
 const ERROR_MESSAGE = 17;
 const CHECKPOINT = 23;
+const SYSTEM_MESSAGE = 101;
 const STATUS_RUNNING = 2;
 const STATUS_DONE = 3;
 const STATUS_ERROR = 4;
+const STATUS_CANCELED = 6;
+const STATUS_STEP_ERROR = 7;
 
 // Error-step payloads trimmed from Antigravity 1.4.5 against a local Gemini endpoint.
 const errorPayload = (error: string) =>
@@ -144,8 +150,15 @@ const QUOTED_NOTICE = Buffer.from(
 );
 const reusable = (failure: OrchestrationV2ProviderFailure) =>
   ({ failure, threadDisposition: "reusable" }) as const;
-const failureOf = <A>(outcome: A | "completed") =>
-  outcome === "completed" ? assert.fail("expected no completed outcome") : outcome;
+const failureOf = (
+  outcome: AntigravityPromptOutcome,
+): AntigravityPromptOutcomeFailure | undefined => {
+  if (outcome === "completed") return assert.fail("expected no completed outcome");
+  if (typeof outcome === "object" && outcome !== null && "state" in outcome) {
+    return assert.fail(`expected failure or undefined, got state ${outcome.state}`);
+  }
+  return outcome;
+};
 
 describe("watchAntigravityPromptOutcome", () => {
   it.effect("fails only turns whose own steps end in an upstream error", () =>
@@ -604,18 +617,561 @@ describe("watchAntigravityPromptOutcome", () => {
           ]),
           "completed",
         );
-        assert.isUndefined(
+        assert.deepEqual(
           yield* runRetired([
             [USER_INPUT, 3, 0, Buffer.from("Run command")],
             [PLANNER_RESPONSE, 3, 0, toolCallPlannerPayload],
           ]),
+          { state: "in_progress", reason: "running", lastStepIndex: 3 },
           "a DONE planner response that issued tool calls has not finished the turn",
         );
-        assert.isUndefined(
+        assert.deepEqual(
           yield* runRetired([
             [USER_INPUT, 3, 0, Buffer.from("Still thinking")],
             [PLANNER_RESPONSE, 2, 0, finalPlannerPayload],
           ]),
+          { state: "in_progress", reason: "running", lastStepIndex: 5 },
+        );
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "classifies 503 native retry, exhausted/canceled errors, continuation cursors, historical errors, and locked DBs",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const profileDirectory = yield* fs.makeTempDirectoryScoped();
+        const sessionId = "d7e8f9a0-1234-4567-89ab-cdef01234567";
+        const conversations = path.join(profileDirectory, "antigravity-acp", "conversations");
+        yield* fs.makeDirectory(conversations, { recursive: true });
+        const dbPath = path.join(conversations, `${sessionId}.db`);
+
+        const varint = (value: number) => {
+          const bytes: number[] = [];
+          let remaining = value;
+          do {
+            let byte = remaining & 0x7f;
+            remaining >>>= 7;
+            if (remaining > 0) byte |= 0x80;
+            bytes.push(byte);
+          } while (remaining > 0);
+          return Buffer.from(bytes);
+        };
+        const protoField = (field: number, body: Uint8Array) =>
+          Buffer.concat([varint((field << 3) | 2), varint(body.length), body]);
+        const finalPlannerPayload = (text: string) =>
+          protoField(20, protoField(1, Buffer.from(text)));
+        const writeSteps = (rows: ReadonlyArray<readonly [number, number, number, Uint8Array]>) => {
+          const database = new NodeSqlite.DatabaseSync(dbPath);
+          try {
+            database.exec(
+              "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_format INTEGER, step_payload BLOB)",
+            );
+            const stmt = database.prepare("INSERT OR REPLACE INTO steps VALUES (?, ?, ?, 0, ?)");
+            for (const [idx, type, status, payload] of rows) {
+              stmt.run(idx, type, status, payload);
+            }
+          } finally {
+            database.close();
+          }
+        };
+
+        const HTTP_503_ATTEMPT_1 = Buffer.from(
+          "API error (attempt 1): transport error (Unavailable, HTTP 503): The service is currently unavailable. Please try again later.: UNAVAILABLE (code 503): The service is currently unavailable. Please try again later.",
+        );
+        const HTTP_503_TERMINATED = errorPayload(
+          "UNAVAILABLE (code 503): The service is currently unavailable. Please try again later.",
+        );
+
+        // Turn 1 completes cleanly at idx 1.
+        const turn1Check = yield* watchAntigravityPromptOutcome(profileDirectory, sessionId);
+        writeSteps([
+          [0, USER_INPUT, STATUS_DONE, Buffer.from("Start")],
+          [1, PLANNER_RESPONSE, STATUS_DONE, finalPlannerPayload("Launched background task.")],
+        ]);
+        assert.isUndefined(yield* turn1Check({ stopReason: "end_turn" }));
+
+        // Scenario 5 + Scenario 1: wake + 503 attempt 1 written BEFORE continuation takeover,
+        // then native retry step 4 runs and succeeds -> error superseded by DONE planner response.
+        writeSteps([
+          [2, SYSTEM_MESSAGE, STATUS_DONE, Buffer.from("priority=MESSAGE_PRIORITY_HIGH wake")],
+          [3, PLANNER_RESPONSE, STATUS_STEP_ERROR, Buffer.from("HTTP 503): Service unavailable.")],
+          [4, ERROR_MESSAGE, STATUS_DONE, HTTP_503_ATTEMPT_1],
+        ]);
+        const cont1Check = yield* watchAntigravityContinuationOutcome(
+          profileDirectory,
+          sessionId,
+          turn1Check,
+        );
+        const retryingBackoff = yield* cont1Check(
+          { stopReason: "end_turn" },
+          { continuation: true },
+        );
+        assert.isObject(retryingBackoff);
+        assert.equal((retryingBackoff as { state?: string }).state, "in_progress");
+        assert.equal((retryingBackoff as { reason?: string }).reason, "retrying");
+        assert.equal((retryingBackoff as { lastStepIndex?: number }).lastStepIndex, 4);
+
+        writeSteps([[5, PLANNER_RESPONSE, STATUS_RUNNING, finalPlannerPayload("Working")]]);
+        const retryingRunning = yield* cont1Check(
+          { stopReason: "end_turn" },
+          { continuation: true },
+        );
+        assert.deepInclude(retryingRunning as Record<string, unknown>, {
+          state: "in_progress",
+          reason: "retrying",
+          lastStepIndex: 5,
+        });
+
+        writeSteps([[5, PLANNER_RESPONSE, STATUS_DONE, finalPlannerPayload("Recovered!")]]);
+        assert.equal(
+          yield* cont1Check({ stopReason: "end_turn" }, { continuation: true }),
+          "completed",
+        );
+
+        // Scenario 2a: PLANNER ERROR -> ERROR_MESSAGE 503 -> PLANNER CANCELED must fail explicitly
+        // (regression for LIMIT 1 missing earlier ERROR_MESSAGE).
+        const cont2Check = yield* watchAntigravityContinuationOutcome(
+          profileDirectory,
+          sessionId,
+          cont1Check,
+        );
+        writeSteps([
+          [6, SYSTEM_MESSAGE, STATUS_DONE, Buffer.from("priority=MESSAGE_PRIORITY_HIGH wake")],
+          [7, PLANNER_RESPONSE, STATUS_STEP_ERROR, Buffer.from("HTTP 503): unavailable")],
+          [8, ERROR_MESSAGE, STATUS_DONE, HTTP_503_ATTEMPT_1],
+          [9, PLANNER_RESPONSE, STATUS_CANCELED, finalPlannerPayload("")],
+        ]);
+        const canceledAfterError = failureOf(
+          yield* cont2Check({ stopReason: "end_turn" }, { continuation: true }),
+        );
+        assert.equal(canceledAfterError?.failure.code, "UNAVAILABLE");
+        assert.equal(canceledAfterError?.failure.retryable, true);
+
+        // Scenario 2b: native retries exhausted with "Agent execution terminated due to error."
+        const cont3Check = yield* watchAntigravityContinuationOutcome(
+          profileDirectory,
+          sessionId,
+          cont2Check,
+        );
+        writeSteps([
+          [10, SYSTEM_MESSAGE, STATUS_DONE, Buffer.from("priority=MESSAGE_PRIORITY_HIGH wake")],
+          [11, PLANNER_RESPONSE, STATUS_STEP_ERROR, Buffer.from("HTTP 503): unavailable")],
+          [12, ERROR_MESSAGE, STATUS_DONE, HTTP_503_ATTEMPT_1],
+          [13, ERROR_MESSAGE, STATUS_DONE, HTTP_503_TERMINATED],
+        ]);
+        const exhausted = failureOf(
+          yield* cont3Check({ stopReason: "end_turn" }, { continuation: true }),
+        );
+        assert.equal(exhausted?.failure.code, "UNAVAILABLE");
+        assert.equal(exhausted?.failure.retryable, true);
+
+        // Scenario 4: historical errors above do NOT poison a subsequent healthy prompt.
+        const turn4Check = yield* watchAntigravityPromptOutcome(profileDirectory, sessionId);
+        writeSteps([
+          [14, USER_INPUT, STATUS_DONE, Buffer.from("Fresh request")],
+          [15, PLANNER_RESPONSE, STATUS_DONE, finalPlannerPayload("All good now.")],
+        ]);
+        assert.isUndefined(yield* turn4Check({ stopReason: "end_turn" }));
+
+        // Scenario 8: temporarily locked SQLite returns indeterminate (unreadable), never completed;
+        // once unlocked, the same check reads the real outcome.
+        const turn5Check = yield* watchAntigravityPromptOutcome(profileDirectory, sessionId);
+        writeSteps([
+          [16, USER_INPUT, STATUS_DONE, Buffer.from("Check lock")],
+          [17, PLANNER_RESPONSE, STATUS_DONE, finalPlannerPayload("After unlock.")],
+        ]);
+        const lockDb = new NodeSqlite.DatabaseSync(dbPath);
+        try {
+          lockDb.exec("BEGIN EXCLUSIVE");
+          assert.deepEqual(yield* turn5Check({ stopReason: "end_turn" }, { continuation: true }), {
+            state: "indeterminate",
+            reason: "unreadable",
+          });
+          lockDb.exec("COMMIT");
+        } finally {
+          lockDb.close();
+        }
+        assert.equal(
+          yield* turn5Check({ stopReason: "end_turn" }, { continuation: true }),
+          "completed",
+        );
+
+        // Adversarial regression: normal prompt (not continuation) seeing API error (attempt 1)
+        // EOF backoff must wait for native retry instead of immediately returning `continue`.
+        const turn6Check = yield* watchAntigravityPromptOutcome(profileDirectory, sessionId);
+        const EOF_ATTEMPT_1 = Buffer.from(
+          'API error (attempt 1): request failed: Post "https://example.invalid/stream": EOF (retrying in 2s)',
+        );
+        writeSteps([
+          [18, USER_INPUT, STATUS_DONE, Buffer.from("Normal prompt EOF backoff")],
+          [19, PLANNER_RESPONSE, STATUS_DONE, finalPlannerPayload("Initial step")],
+          [20, ERROR_MESSAGE, STATUS_DONE, EOF_ATTEMPT_1],
+        ]);
+        const normalBackoff = yield* turn6Check({ stopReason: "end_turn" });
+        assert.deepInclude(normalBackoff as Record<string, unknown>, {
+          state: "in_progress",
+          reason: "retrying",
+          lastStepIndex: 20,
+        });
+
+        // Adversarial regression: chronological error selection — an earlier EOF retry error
+        // followed by a newer failed planner terminated with HTTP 400 must fail with HTTP 400,
+        // NOT stick to the older EOF `retrying` state.
+        writeSteps([
+          [
+            21,
+            PLANNER_RESPONSE,
+            STATUS_STEP_ERROR,
+            errorPayload("HTTP 400): Request contains an invalid argument."),
+          ],
+        ]);
+        const chronologicalFailure = failureOf(yield* turn6Check({ stopReason: "end_turn" }));
+        assert.equal(chronologicalFailure?.failure.code, "HTTP_400");
+        assert.equal(chronologicalFailure?.failure.retryable, false);
+
+        // Adversarial regression: a trailing USER_INPUT starts a new request and must NOT inherit
+        // an older HTTP 403 error from before the USER_INPUT boundary.
+        const turn7Check = yield* watchAntigravityPromptOutcome(profileDirectory, sessionId);
+        writeSteps([
+          [22, ERROR_MESSAGE, STATUS_DONE, errorPayload("HTTP 403): Forbidden")],
+          [23, USER_INPUT, STATUS_DONE, Buffer.from("New user prompt after 403")],
+        ]);
+        assert.isUndefined(yield* turn7Check({ stopReason: "end_turn" }));
+        assert.deepEqual(yield* turn7Check({ stopReason: "end_turn" }, { continuation: true }), {
+          state: "in_progress",
+          reason: "pending_reply",
+          lastStepIndex: 23,
+        });
+
+        // Adversarial regression: trailing CLEARED (5) steps after a final DONE PLANNER_RESPONSE
+        // must not downgrade completion to `running`.
+        const STATUS_CLEARED = 5;
+        const turn8Check = yield* watchAntigravityPromptOutcome(profileDirectory, sessionId);
+        writeSteps([
+          [24, USER_INPUT, STATUS_DONE, Buffer.from("Complete then compact")],
+          [25, PLANNER_RESPONSE, STATUS_DONE, finalPlannerPayload("All done.")],
+          [26, CHECKPOINT, STATUS_CLEARED, Buffer.from("cleared")],
+        ]);
+        assert.equal(
+          yield* turn8Check({ stopReason: "end_turn" }, { continuation: true }),
+          "completed",
+        );
+
+        // Adversarial regression: first request with ONLY a failed PLANNER_RESPONSE HTTP 404 must
+        // NOT count as `reachedModel` and must NOT grant `resumeWith: "continue"`.
+        const turn9Check = yield* watchAntigravityPromptOutcome(profileDirectory, sessionId);
+        writeSteps([
+          [27, USER_INPUT, STATUS_DONE, Buffer.from("Bad model first request")],
+          [
+            28,
+            PLANNER_RESPONSE,
+            STATUS_STEP_ERROR,
+            errorPayload("HTTP 404): Requested entity was not found."),
+          ],
+        ]);
+        const firstRequest404 = failureOf(yield* turn9Check({ stopReason: "end_turn" }));
+        assert.equal(firstRequest404?.failure.retryable, false);
+        assert.isUndefined(firstRequest404?.resumeWith);
+
+        // Adversarial regression: if the DB is locked at prompt start, reusing the prior trusted
+        // baseline recovers cleanly once the lock clears.
+        const lockAtStartDb = new NodeSqlite.DatabaseSync(dbPath);
+        let lockedStartCheck: Awaited<
+          ReturnType<typeof watchAntigravityPromptOutcome>
+        > extends Effect.Effect<infer Check, any, any>
+          ? Check
+          : never;
+        try {
+          lockAtStartDb.exec("BEGIN EXCLUSIVE");
+          lockedStartCheck = yield* watchAntigravityPromptOutcome(
+            profileDirectory,
+            sessionId,
+            undefined,
+            turn9Check,
+          );
+          assert.deepEqual(
+            yield* lockedStartCheck({ stopReason: "end_turn" }, { continuation: true }),
+            { state: "indeterminate", reason: "unreadable" },
+          );
+          lockAtStartDb.exec("COMMIT");
+        } finally {
+          lockAtStartDb.close();
+        }
+        writeSteps([
+          [29, USER_INPUT, STATUS_DONE, Buffer.from("After initial lock")],
+          [30, PLANNER_RESPONSE, STATUS_DONE, finalPlannerPayload("Recovered after start lock.")],
+        ]);
+        assert.equal(
+          yield* lockedStartCheck({ stopReason: "end_turn" }, { continuation: true }),
+          "completed",
+        );
+
+        // Adversarial regression: if the DB file identity changes before continuation, fail closed
+        // as unreadable rather than adopting the replacement file's `max(idx)`.
+        const replacementPath = path.join(conversations, `${sessionId}.replaced.db`);
+        const replacementDb = new NodeSqlite.DatabaseSync(replacementPath);
+        try {
+          replacementDb.exec(
+            "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_format INTEGER, step_payload BLOB)",
+          );
+          replacementDb
+            .prepare(
+              "INSERT INTO steps (idx, step_type, status, step_format, step_payload) VALUES (?, ?, ?, ?, ?)",
+            )
+            .run(31, PLANNER_RESPONSE, STATUS_DONE, 0, finalPlannerPayload("Different inode"));
+        } finally {
+          replacementDb.close();
+        }
+        yield* fs.rename(replacementPath, dbPath);
+        const identityChangedCheck = yield* watchAntigravityContinuationOutcome(
+          profileDirectory,
+          sessionId,
+          lockedStartCheck,
+        );
+        assert.deepEqual(
+          yield* identityChangedCheck({ stopReason: "end_turn" }, { continuation: true }),
+          { state: "indeterminate", reason: "unreadable" },
+        );
+
+        // Round 2 adversarial regressions:
+        // 1. Explicit native backoff (`retrying in <duration>`) is independent execution-state
+        //    evidence even when the error format is unrecognized (`retryable: null`), and parses
+        //    known backoff durations (e.g. 4s / 45s) into `retryAfterMillis`.
+        const sessionId2 = "a1b2c3d4-5678-4abc-9def-0123456789ab";
+        const dbPath2 = path.join(conversations, `${sessionId2}.db`);
+        const writeSteps2 = (
+          rows: ReadonlyArray<readonly [number, number, number, Uint8Array]>,
+        ) => {
+          const database = new NodeSqlite.DatabaseSync(dbPath2);
+          try {
+            database.exec(
+              "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_format INTEGER, step_payload BLOB)",
+            );
+            const insert = database.prepare(
+              "INSERT OR REPLACE INTO steps (idx, step_type, status, step_format, step_payload) VALUES (?, ?, ?, ?, ?)",
+            );
+            for (const [idx, type, status, payload] of rows) {
+              insert.run(idx, type, status, 0, payload);
+            }
+          } finally {
+            database.close();
+          }
+        };
+        const backoffCheck = yield* watchAntigravityPromptOutcome(profileDirectory, sessionId2);
+        writeSteps2([
+          [0, USER_INPUT, STATUS_DONE, Buffer.from("Unknown format backoff")],
+          [
+            1,
+            ERROR_MESSAGE,
+            STATUS_DONE,
+            Buffer.from("API error (attempt 1): HTTP 503, retrying in 4s"),
+          ],
+        ]);
+        assert.deepInclude(
+          (yield* backoffCheck({ stopReason: "end_turn" })) as Record<string, unknown>,
+          {
+            state: "in_progress",
+            reason: "retrying",
+            lastStepIndex: 1,
+            retryAfterMillis: 4_000,
+          },
+        );
+        writeSteps2([
+          [
+            2,
+            ERROR_MESSAGE,
+            STATUS_DONE,
+            Buffer.from("API error (attempt 2): upstream socket closed, retrying in 4s"),
+          ],
+        ]);
+        assert.deepInclude(
+          (yield* backoffCheck({ stopReason: "end_turn" })) as Record<string, unknown>,
+          {
+            state: "in_progress",
+            reason: "retrying",
+            lastStepIndex: 2,
+            retryAfterMillis: 4_000,
+          },
+        );
+        writeSteps2([
+          [
+            3,
+            ERROR_MESSAGE,
+            STATUS_DONE,
+            Buffer.from(
+              'API error (attempt 1): request failed: Post "https://example.invalid/stream": EOF (retrying in 45s)',
+            ),
+          ],
+        ]);
+        assert.deepInclude(
+          (yield* backoffCheck({ stopReason: "end_turn" })) as Record<string, unknown>,
+          {
+            state: "in_progress",
+            reason: "retrying",
+            lastStepIndex: 3,
+            retryAfterMillis: 45_000,
+          },
+        );
+
+        // 2. Low-priority SYSTEM_MESSAGE notices must NEVER mask a preceding RUNNING planner or
+        //    high-priority wake, nor advance the consumed cursor past them.
+        const lowPrioProfile = yield* fs.makeTempDirectoryScoped();
+        const lowPrioConv = path.join(lowPrioProfile, "antigravity-acp", "conversations");
+        yield* fs.makeDirectory(lowPrioConv, { recursive: true });
+        const lowPrioSession = "b2c3d4e5-6789-4bcd-8ef0-123456789abc";
+        const lowPrioDb = path.join(lowPrioConv, `${lowPrioSession}.db`);
+        const writeLowPrio = (
+          rows: ReadonlyArray<readonly [number, number, number, Uint8Array]>,
+        ) => {
+          const database = new NodeSqlite.DatabaseSync(lowPrioDb);
+          try {
+            database.exec(
+              "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_format INTEGER, step_payload BLOB)",
+            );
+            const insert = database.prepare(
+              "INSERT OR REPLACE INTO steps (idx, step_type, status, step_format, step_payload) VALUES (?, ?, ?, ?, ?)",
+            );
+            for (const [idx, type, status, payload] of rows) {
+              insert.run(idx, type, status, 0, payload);
+            }
+          } finally {
+            database.close();
+          }
+        };
+        const lowPrioCheck1 = yield* watchAntigravityPromptOutcome(lowPrioProfile, lowPrioSession);
+        writeLowPrio([
+          [0, PLANNER_RESPONSE, STATUS_RUNNING, finalPlannerPayload("Still working")],
+          [1, SYSTEM_MESSAGE, STATUS_DONE, Buffer.from("priority=MESSAGE_PRIORITY_LOW telemetry")],
+        ]);
+        assert.deepEqual(yield* lowPrioCheck1({ stopReason: "end_turn" }, { continuation: true }), {
+          state: "in_progress",
+          reason: "running",
+          lastStepIndex: 0,
+        });
+        writeLowPrio([
+          [0, PLANNER_RESPONSE, STATUS_DONE, finalPlannerPayload("Finished")],
+          [2, SYSTEM_MESSAGE, STATUS_DONE, Buffer.from("priority=MESSAGE_PRIORITY_HIGH wake")],
+          [3, SYSTEM_MESSAGE, STATUS_DONE, Buffer.from("priority=MESSAGE_PRIORITY_LOW notice")],
+        ]);
+        assert.deepEqual(yield* lowPrioCheck1({ stopReason: "end_turn" }, { continuation: true }), {
+          state: "in_progress",
+          reason: "pending_reply",
+          lastStepIndex: 2,
+        });
+        // Standalone low-priority notice after a completed turn is a valid silent notification.
+        writeLowPrio([[4, PLANNER_RESPONSE, STATUS_DONE, finalPlannerPayload("Done")]]);
+        assert.equal(
+          yield* lowPrioCheck1({ stopReason: "end_turn" }, { continuation: true }),
+          "completed",
+        );
+        const lowPrioOnlyCheck = yield* watchAntigravityContinuationOutcome(
+          lowPrioProfile,
+          lowPrioSession,
+          lowPrioCheck1,
+        );
+        writeLowPrio([
+          [5, SYSTEM_MESSAGE, STATUS_DONE, Buffer.from("priority=MESSAGE_PRIORITY_LOW ping")],
+        ]);
+        assert.isUndefined(
+          yield* lowPrioOnlyCheck({ stopReason: "end_turn" }, { continuation: true }),
+        );
+
+        // 3. Symlinked conversations directory fails closed as unreadable (never bypasses to
+        //    typedOnly); a conversations directory created after prompt start is observed strictly.
+        const symlinkProfile = yield* fs.makeTempDirectoryScoped();
+        const outsideDir = yield* fs.makeTempDirectoryScoped();
+        yield* fs.makeDirectory(path.join(symlinkProfile, "antigravity-acp"), { recursive: true });
+        yield* fs.symlink(
+          outsideDir,
+          path.join(symlinkProfile, "antigravity-acp", "conversations"),
+        );
+        const symlinkCheck = yield* watchAntigravityPromptOutcome(symlinkProfile, sessionId2);
+        assert.deepEqual(yield* symlinkCheck({ stopReason: "end_turn" }, { continuation: true }), {
+          state: "indeterminate",
+          reason: "unreadable",
+        });
+
+        const lateDirProfile = yield* fs.makeTempDirectoryScoped();
+        const lateCheck = yield* watchAntigravityPromptOutcome(lateDirProfile, sessionId2);
+        const lateConv = path.join(lateDirProfile, "antigravity-acp", "conversations");
+        yield* fs.makeDirectory(lateConv, { recursive: true });
+        assert.deepEqual(yield* lateCheck({ stopReason: "end_turn" }, { continuation: true }), {
+          state: "indeterminate",
+          reason: "missing",
+        });
+
+        // 4. Protobuf field tags following an explicit backoff duration (e.g. 0x32 = '2' + length)
+        //    do not strip or corrupt `retryAfterMillis`.
+        const protoBackoffProfile = yield* fs.makeTempDirectoryScoped();
+        const protoBackoffConv = path.join(protoBackoffProfile, "antigravity-acp", "conversations");
+        yield* fs.makeDirectory(protoBackoffConv, { recursive: true });
+        const protoBackoffSession = "33333333-4444-5555-6666-777777777777";
+        const protoBackoffDb = path.join(protoBackoffConv, `${protoBackoffSession}.db`);
+        const protoCheck = yield* watchAntigravityPromptOutcome(
+          protoBackoffProfile,
+          protoBackoffSession,
+        );
+        const writeProtoStep = (idx: number, payload: Buffer) => {
+          const database = new NodeSqlite.DatabaseSync(protoBackoffDb);
+          try {
+            database.exec(
+              "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_payload BLOB)",
+            );
+            database
+              .prepare("INSERT OR REPLACE INTO steps VALUES (?, ?, ?, ?)")
+              .run(idx, ERROR_MESSAGE, STATUS_DONE, payload);
+          } finally {
+            database.close();
+          }
+        };
+        writeProtoStep(
+          0,
+          Buffer.from(
+            'API error (attempt 1): request failed: Post "https://example.invalid/stream": EOF, retrying in 45s2&419c72e6-5854-4d01-8691-a181bc37a8e0-1',
+          ),
+        );
+        const protoRes1 = yield* protoCheck({ stopReason: "end_turn" }, { continuation: true });
+        assert.isTrue(
+          typeof protoRes1 === "object" &&
+            protoRes1 !== null &&
+            "state" in protoRes1 &&
+            protoRes1.state === "in_progress" &&
+            protoRes1.reason === "retrying" &&
+            protoRes1.retryAfterMillis === 45_000,
+          `expected 45000ms retryAfterMillis with 0x32+'&' suffix, got ${JSON.stringify(protoRes1)}`,
+        );
+        writeProtoStep(
+          1,
+          Buffer.from(
+            "API error (attempt 2): upstream socket closed, retrying in 45s2s-trailing-proto-bytes",
+          ),
+        );
+        const protoRes2 = yield* protoCheck({ stopReason: "end_turn" }, { continuation: true });
+        assert.isTrue(
+          typeof protoRes2 === "object" &&
+            protoRes2 !== null &&
+            "state" in protoRes2 &&
+            protoRes2.state === "in_progress" &&
+            protoRes2.reason === "retrying" &&
+            protoRes2.retryAfterMillis === 45_000,
+          `expected 45000ms retryAfterMillis with 0x32+'s' suffix, got ${JSON.stringify(protoRes2)}`,
+        );
+
+        // 5. Configured profile where conversations/ never existed returns indeterminate/missing
+        //    on continuation rather than silently returning undefined.
+        const noConvProfile = yield* fs.makeTempDirectoryScoped();
+        const noConvContinuation = yield* watchAntigravityContinuationOutcome(
+          noConvProfile,
+          sessionId2,
+        );
+        assert.deepEqual(
+          yield* noConvContinuation({ stopReason: "end_turn" }, { continuation: true }),
+          {
+            state: "indeterminate",
+            reason: "missing",
+          },
         );
       }).pipe(Effect.provide(NodeServices.layer)),
   );

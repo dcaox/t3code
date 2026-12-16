@@ -18,14 +18,35 @@ import {
   antigravityProfileRoot,
 } from "./AntigravityProfilePaths.ts";
 
-// CORTEX_STEP_TYPE_ERROR_MESSAGE in the native trajectory.
-const ERROR_STEP_TYPE = 17;
+// CORTEX_STEP_TYPE_USER_INPUT: a prompt boundary.
+const USER_INPUT_STEP_TYPE = 14;
 // CORTEX_STEP_TYPE_PLANNER_RESPONSE: the model answered within this turn.
 const PLANNER_RESPONSE_STEP_TYPE = 15;
+// CORTEX_STEP_TYPE_ERROR_MESSAGE in the native trajectory.
+const ERROR_STEP_TYPE = 17;
 // CORTEX_STEP_TYPE_CHECKPOINT: native auto-compaction checkpoint.
 const CHECKPOINT_STEP_TYPE = 23;
-// CORTEX_STEP_STATUS_DONE.
+// CORTEX_STEP_TYPE_SYSTEM_MESSAGE: background wake or system notice.
+const SYSTEM_MESSAGE_STEP_TYPE = 101;
+// CORTEX_STEP_STATUS_* values in Antigravity's native trajectory database.
+const PENDING_STEP_STATUS = 1;
+const RUNNING_STEP_STATUS = 2;
 const DONE_STEP_STATUS = 3;
+const CLEARED_STEP_STATUS = 5;
+const CANCELED_STEP_STATUS = 6;
+const ERROR_STEP_STATUS = 7;
+const WAITING_STEP_STATUS = 8;
+// Native retry attempts log "API error (attempt N): ..." before backoff; exhausted or fatal
+// errors append "Agent execution terminated due to error."
+const NATIVE_RETRY_ATTEMPT = /\bAPI error \(attempt \d+\):/i;
+// Protobuf field tags (such as `0x32` = '2') can follow strings directly, so avoid `\b` at the end
+// and require strictly descending Go duration units so trailing tag/length bytes cannot be absorbed.
+const NATIVE_RETRY_BACKOFF =
+  /\bretrying in(?:\s+((?=\d)(?:\d+(?:\.\d+)?h)?(?:\d+(?:\.\d+)?m(?!s))?(?:\d+(?:\.\d+)?s)?(?:\d+(?:\.\d+)?ms)?(?:\d+(?:\.\d+)?(?:us|µs|μs))?(?:\d+(?:\.\d+)?ns)?)(?![A-Za-z_]))?/i;
+const EXECUTION_TERMINATED_ERROR = /\bAgent execution terminated due to error\b/i;
+const HTTP_STATUS_ERROR = /\bHTTP (\d{3})\b[^\n:]*:\s*(\P{Cc}+)/u;
+const HIGH_PRIORITY_SYSTEM_MESSAGE = /\bpriority=MESSAGE_PRIORITY_HIGH\b/;
+const LOW_PRIORITY_SYSTEM_MESSAGE = /\bpriority=MESSAGE_PRIORITY_LOW\b/;
 // The harness error text leads the payload; a Go stack trace follows it.
 const MAX_ERROR_PAYLOAD_BYTES = 16_384;
 // Match AntigravityChildWork's per-step cap when inspecting a planner response for tool calls.
@@ -94,13 +115,53 @@ const TRANSPORT_ERROR_LINE =
   /\b(?:stream reading error|request failed: (?:Post|Get) "https?:\/\/[^"\n]{1,512}"): [^\n]{0,256}(?:unexpected EOF|(?<![A-Za-z0-9_])EOF|connection reset by peer|broken pipe|network is unreachable|no such host|TLS handshake timeout|i\/o timeout|context deadline exceeded|connection refused|use of closed network connection)(?![A-Za-z_])/;
 const NATIVE_SESSION_ID = /^[\w-]+$/;
 
-interface LastStep {
+interface StepMetaRow {
+  readonly idx: number;
   readonly type: number;
   readonly status: number | null;
-  readonly payload: Uint8Array | null;
-  readonly reachedModel: boolean;
-  readonly plannerFinal: boolean;
+  readonly format: number | null;
 }
+
+interface InspectedTurnSteps {
+  readonly reachedModel: boolean;
+  readonly maxRawIndex: number | undefined;
+  readonly onlyLowPrioritySystemMessages: boolean;
+  readonly lastStep: StepMetaRow | undefined;
+  readonly lastPlannerFinal: boolean;
+  readonly lastPlannerHasToolCalls: boolean;
+  readonly lastSystemMessagePayload: Uint8Array | null;
+  readonly tailError:
+    | {
+        readonly idx: number;
+        readonly source: "error_step" | "failed_planner";
+        readonly payload: Uint8Array | null;
+      }
+    | undefined;
+  readonly trailingCanceledPlanner: boolean;
+  readonly trailingInProgress: boolean;
+}
+
+export interface AntigravityPromptOutcomeFailure {
+  readonly failure: OrchestrationV2ProviderFailure;
+  readonly threadDisposition: "reusable" | "broken";
+  readonly resumeWith?: string;
+}
+
+export type AntigravityPromptOutcome =
+  | AntigravityPromptOutcomeFailure
+  | "completed"
+  | {
+      readonly state: "in_progress";
+      readonly reason: "running" | "retrying" | "pending_reply";
+      readonly lastStepIndex?: number;
+      readonly retryFailure?: AntigravityPromptOutcomeFailure;
+      readonly retryAfterMillis?: number;
+    }
+  | {
+      readonly state: "indeterminate";
+      readonly reason: "unreadable" | "missing" | "no_steps";
+    }
+  | undefined;
 
 class AntigravitySessionLogError extends Schema.TaggedError<AntigravitySessionLogError>()(
   "AntigravitySessionLogError",
@@ -155,10 +216,45 @@ const latestCompletedCheckpointIndex = (
   return typeof index === "number" && Number.isSafeInteger(index) ? index : undefined;
 };
 
-// The final step is the current prompt's own; whether the model answered spans the whole turn.
-const lastStepAfter =
+const isInProgressStepStatus = (status: number | null): boolean =>
+  status === PENDING_STEP_STATUS ||
+  status === RUNNING_STEP_STATUS ||
+  status === WAITING_STEP_STATUS;
+
+const readStepPayloadPrefix = (
+  database: NodeSqlite.DatabaseSync,
+  idx: number,
+  hasErrorDetails: boolean,
+): Uint8Array | null => {
+  const row = database
+    .prepare(
+      `SELECT substr(step_payload, 1, ?) AS payload,
+         ${hasErrorDetails ? "substr(error_details, 1, ?)" : "NULL"} AS errorDetails
+       FROM steps WHERE idx = ?`,
+    )
+    .get(
+      ...(hasErrorDetails
+        ? [MAX_ERROR_PAYLOAD_BYTES, MAX_ERROR_PAYLOAD_BYTES, idx]
+        : [MAX_ERROR_PAYLOAD_BYTES, idx]),
+    );
+  const payload = row?.payload instanceof Uint8Array ? row.payload : null;
+  const errorDetails = row?.errorDetails instanceof Uint8Array ? row.errorDetails : null;
+  if (payload !== null && errorDetails !== null && errorDetails.length > 0) {
+    const merged = new Uint8Array(payload.length + 1 + errorDetails.length);
+    merged.set(payload, 0);
+    merged[payload.length] = 0x0a;
+    merged.set(errorDetails, payload.length + 1);
+    return merged;
+  }
+  return payload ?? errorDetails;
+};
+
+// Inspects the entire step window added after `index` (not only LIMIT 1) so intermediate errors
+// followed by a CANCELED or RUNNING retry planner step are never missed, while errors superseded
+// by a later final DONE planner response still count as recovered.
+const inspectStepsAfter =
   (index: number, turnStartIndex: number) =>
-  (database: NodeSqlite.DatabaseSync): LastStep | undefined => {
+  (database: NodeSqlite.DatabaseSync): InspectedTurnSteps => {
     const columns = new Set(
       database
         .prepare("SELECT name FROM pragma_table_info('steps')")
@@ -167,44 +263,175 @@ const lastStepAfter =
     );
     const hasStatus = columns.has("status");
     const hasFormat = columns.has("step_format");
-    const row = database
+    const hasErrorDetails = columns.has("error_details");
+    const rawRows = database
       .prepare(
         `SELECT idx, step_type AS type, ${hasStatus ? "status" : "NULL"} AS status,
-           ${hasFormat ? "step_format" : "NULL"} AS format,
-           substr(step_payload, 1, ?) AS payload
-         FROM steps WHERE idx > ? ORDER BY idx DESC LIMIT 1`,
+           ${hasFormat ? "step_format" : "NULL"} AS format
+         FROM steps WHERE idx > ? ORDER BY idx ASC`,
       )
-      .get(MAX_ERROR_PAYLOAD_BYTES, index);
-    if (typeof row?.type !== "number") return undefined;
-    const status = typeof row.status === "number" ? row.status : null;
-    // A DONE planner step with tool calls still expects tool execution, not turn completion.
-    let plannerFinal = row.type === PLANNER_RESPONSE_STEP_TYPE && status === DONE_STEP_STATUS;
-    if (plannerFinal && hasFormat) {
-      if (row.format !== 0 || typeof row.idx !== "number") {
-        plannerFinal = false;
-      } else {
-        const full = database
-          .prepare(
-            "SELECT step_payload AS payload FROM steps WHERE idx = ? AND length(step_payload) <= ?",
-          )
-          .get(row.idx, MAX_PLANNER_PAYLOAD_BYTES);
-        plannerFinal =
-          full?.payload instanceof Uint8Array &&
-          antigravityPlannerStepHasToolCalls(full.payload) === false;
+      .all(index);
+    const rows: Array<StepMetaRow> = [];
+    let maxRawIndex: number | undefined;
+    for (const row of rawRows) {
+      if (typeof row?.idx !== "number" || typeof row?.type !== "number") continue;
+      maxRawIndex = row.idx;
+      const status = typeof row.status === "number" ? row.status : null;
+      // Ignore CLEARED (5) steps left behind by compaction when deriving tail state and errors.
+      if (status === CLEARED_STEP_STATUS) continue;
+      rows.push({
+        idx: row.idx,
+        type: row.type,
+        status,
+        format: typeof row.format === "number" ? row.format : null,
+      });
+    }
+    const reachedModel = hasStatus
+      ? database
+          .prepare("SELECT 1 FROM steps WHERE idx > ? AND step_type = ? AND status = ? LIMIT 1")
+          .get(turnStartIndex, PLANNER_RESPONSE_STEP_TYPE, DONE_STEP_STATUS) !== undefined
+      : database
+          .prepare("SELECT 1 FROM steps WHERE idx > ? AND step_type = ? LIMIT 1")
+          .get(turnStartIndex, PLANNER_RESPONSE_STEP_TYPE) !== undefined;
+    const lastRawStep = rows.at(-1);
+    if (lastRawStep === undefined) {
+      return {
+        reachedModel,
+        maxRawIndex,
+        onlyLowPrioritySystemMessages: false,
+        lastStep: undefined,
+        lastPlannerFinal: false,
+        lastPlannerHasToolCalls: false,
+        lastSystemMessagePayload: null,
+        tailError: undefined,
+        trailingCanceledPlanner: false,
+        trailingInProgress: false,
+      };
+    }
+
+    // Low-priority SYSTEM_MESSAGE notices are neutral with respect to execution state: strip any
+    // trailing low-priority notices so they never mask an earlier RUNNING planner, high-priority
+    // wake, or unresolved error. Only when the entire window consists solely of low-priority
+    // notices may it settle as a silent low-priority notification.
+    const isLowPrioritySystemStep = (row: StepMetaRow): boolean => {
+      if (row.type !== SYSTEM_MESSAGE_STEP_TYPE) return false;
+      const payload = readStepPayloadPrefix(database, row.idx, hasErrorDetails);
+      const text = new TextDecoder().decode(payload ?? new Uint8Array());
+      return LOW_PRIORITY_SYSTEM_MESSAGE.test(text) && !HIGH_PRIORITY_SYSTEM_MESSAGE.test(text);
+    };
+    let effectiveLength = rows.length;
+    while (effectiveLength > 0 && isLowPrioritySystemStep(rows[effectiveLength - 1]!)) {
+      effectiveLength -= 1;
+    }
+    if (effectiveLength === 0) {
+      return {
+        reachedModel,
+        maxRawIndex,
+        onlyLowPrioritySystemMessages: true,
+        lastStep: lastRawStep,
+        lastPlannerFinal: false,
+        lastPlannerHasToolCalls: false,
+        lastSystemMessagePayload: null,
+        tailError: undefined,
+        trailingCanceledPlanner: false,
+        trailingInProgress: false,
+      };
+    }
+    const effectiveRows = rows.slice(0, effectiveLength);
+    const lastStep = effectiveRows.at(-1)!;
+
+    const inspectPlannerCompletion = (
+      row: StepMetaRow,
+    ): { readonly final: boolean; readonly hasToolCalls: boolean } => {
+      const done =
+        row.type === PLANNER_RESPONSE_STEP_TYPE &&
+        (row.status === DONE_STEP_STATUS || (!hasStatus && row.status === null));
+      if (!done) return { final: false, hasToolCalls: false };
+      if (!hasFormat) return { final: true, hasToolCalls: false };
+      if (row.format !== 0) return { final: false, hasToolCalls: false };
+      const full = database
+        .prepare(
+          "SELECT step_payload AS payload FROM steps WHERE idx = ? AND length(step_payload) <= ?",
+        )
+        .get(row.idx, MAX_PLANNER_PAYLOAD_BYTES);
+      if (!(full?.payload instanceof Uint8Array)) {
+        return { final: false, hasToolCalls: false };
+      }
+      const hasToolCalls = antigravityPlannerStepHasToolCalls(full.payload);
+      return {
+        final: hasToolCalls === false,
+        hasToolCalls: hasToolCalls === true,
+      };
+    };
+
+    const lastPlanner = inspectPlannerCompletion(lastStep);
+    const trailingInProgress = isInProgressStepStatus(lastStep.status);
+    const trailingCanceledPlanner =
+      lastStep.type === PLANNER_RESPONSE_STEP_TYPE && lastStep.status === CANCELED_STEP_STATUS;
+    const lastSystemMessagePayload =
+      lastStep.type === SYSTEM_MESSAGE_STEP_TYPE
+        ? readStepPayloadPrefix(database, lastStep.idx, hasErrorDetails)
+        : null;
+
+    let tailError: InspectedTurnSteps["tailError"];
+    // Walk backwards from the latest effective step until a successful completed planner response
+    // or a user prompt boundary (including a trailing USER_INPUT starting a new request), picking
+    // the chronologically newest unsuperseded error step.
+    for (let i = effectiveRows.length - 1; i >= 0; i -= 1) {
+      const row = effectiveRows[i]!;
+      if (
+        row.type === PLANNER_RESPONSE_STEP_TYPE &&
+        (row.status === DONE_STEP_STATUS || (!hasStatus && row.status === null))
+      ) {
+        break;
+      }
+      if (row.type === USER_INPUT_STEP_TYPE) {
+        break;
+      }
+      if (row.type === ERROR_STEP_TYPE) {
+        tailError = {
+          idx: row.idx,
+          source: "error_step",
+          payload: readStepPayloadPrefix(database, row.idx, hasErrorDetails),
+        };
+        break;
+      }
+      if (row.type === PLANNER_RESPONSE_STEP_TYPE && row.status === ERROR_STEP_STATUS) {
+        tailError = {
+          idx: row.idx,
+          source: "failed_planner",
+          payload: readStepPayloadPrefix(database, row.idx, hasErrorDetails),
+        };
+        break;
       }
     }
-    const reachedModel =
-      database
-        .prepare("SELECT 1 FROM steps WHERE idx > ? AND step_type = ? LIMIT 1")
-        .get(turnStartIndex, PLANNER_RESPONSE_STEP_TYPE) !== undefined;
+
     return {
-      type: row.type,
-      status,
-      payload: row.payload instanceof Uint8Array ? row.payload : null,
       reachedModel,
-      plannerFinal,
+      maxRawIndex,
+      onlyLowPrioritySystemMessages: false,
+      lastStep,
+      lastPlannerFinal: lastPlanner.final,
+      lastPlannerHasToolCalls: lastPlanner.hasToolCalls,
+      lastSystemMessagePayload,
+      tailError,
+      trailingCanceledPlanner,
+      trailingInProgress,
     };
   };
+
+function parseGoDurationMillis(delay: string): number | undefined {
+  let delayMs = 0;
+  for (const [, amount, unit] of delay.matchAll(GO_DURATION_PART)) {
+    delayMs += Number(amount) * (GO_DURATION_UNIT_MS[unit!] ?? 0);
+  }
+  return delayMs > 0 ? Math.ceil(delayMs) : undefined;
+}
+
+function parseRetryAfterMillis(text: string): number | undefined {
+  const delay = NATIVE_RETRY_BACKOFF.exec(text)?.[1];
+  return delay === undefined || delay.length === 0 ? undefined : parseGoDurationMillis(delay);
+}
 
 function resetAtFrom(text: string, now: DateTime.Utc | undefined): string | undefined {
   // makeProviderFailure drops a timestamp that does not parse, so fall back to the delay.
@@ -213,11 +440,10 @@ function resetAtFrom(text: string, now: DateTime.Utc | undefined): string | unde
   const delay =
     RESET_DELAY.exec(text)?.[1] ?? RETRY_DELAY.exec(text)?.[1] ?? RESETS_IN.exec(text)?.[1];
   if (delay === undefined || now === undefined) return undefined;
-  let delayMs = 0;
-  for (const [, amount, unit] of delay.matchAll(GO_DURATION_PART)) {
-    delayMs += Number(amount) * (GO_DURATION_UNIT_MS[unit!] ?? 0);
-  }
-  return delayMs > 0 ? DateTime.formatIso(DateTime.add(now, { milliseconds: delayMs })) : undefined;
+  const delayMs = parseGoDurationMillis(delay);
+  return delayMs !== undefined
+    ? DateTime.formatIso(DateTime.add(now, { milliseconds: delayMs }))
+    : undefined;
 }
 
 // Reorders STATUS_ERROR's groups to API_ERROR's: HTTP status, message, status name.
@@ -268,25 +494,21 @@ function verificationErrorInfo(text: string) {
   return undefined;
 }
 
-function turnFailure(
+function httpStatusError(text: string) {
+  const match = HTTP_STATUS_ERROR.exec(text);
+  return match === null ? null : ([match[0], match[1], match[2], `HTTP_${match[1]}`] as const);
+}
+
+function classifyErrorText(
   stopReason: EffectAcpSchema.StopReason,
-  step: LastStep | undefined,
+  errorText: string | undefined,
+  reachedModel: boolean,
   now: DateTime.Utc | undefined,
-):
-  | {
-      readonly failure: OrchestrationV2ProviderFailure;
-      readonly threadDisposition: "reusable" | "broken";
-      readonly resumeWith?: string;
-    }
-  | undefined {
-  const errorText =
-    step?.type === ERROR_STEP_TYPE
-      ? new TextDecoder().decode(step.payload ?? new Uint8Array())
-      : undefined;
+): AntigravityPromptOutcomeFailure | undefined {
   // The agent maps only the SDK's QUOTA_EXHAUSTED stop reason to `refusal`.
   if (errorText === undefined && stopReason !== "refusal") return undefined;
   const text = errorText ?? "";
-  const apiError = API_ERROR.exec(text) ?? statusError(text);
+  const apiError = API_ERROR.exec(text) ?? statusError(text) ?? httpStatusError(text);
   const reusable = (failure: OrchestrationV2ProviderFailure) =>
     ({ failure, threadDisposition: "reusable" }) as const;
   if (stopReason === "refusal" || QUOTA_EXHAUSTED.test(text)) {
@@ -335,7 +557,7 @@ function turnFailure(
         code: streamIdleTimeout ? "STREAM_IDLE_TIMEOUT" : "NETWORK_ERROR",
         retryable: true,
       });
-      return step?.reachedModel === true
+      return reachedModel
         ? { failure, threadDisposition: "reusable", resumeWith: "continue" }
         : reusable(failure);
     }
@@ -349,7 +571,7 @@ function turnFailure(
   const [, httpStatus, message, status] = apiError;
   const rateLimited = httpStatus === "429" || status === "RESOURCE_EXHAUSTED";
   // A 404 before the model answered is an unknown or unentitled model; after, a transient edge error.
-  const transientNotFound = httpStatus === "404" && step?.reachedModel === true;
+  const transientNotFound = httpStatus === "404" && reachedModel;
   const failure = makeProviderFailure({
     class: rateLimited ? "usage_limit" : "provider_error",
     message: message!.trim(),
@@ -410,115 +632,512 @@ export const readAntigravityContextVersion = Effect.fn("AntigravityTurnOutcome.c
 
 type PromptOutcomeCheck = (
   result: EffectAcpSchema.PromptResponse,
-  options?: { readonly retired?: boolean },
-) => Effect.Effect<ReturnType<typeof turnFailure> | "completed">;
+  options?: { readonly retired?: boolean; readonly continuation?: boolean },
+) => Effect.Effect<AntigravityPromptOutcome>;
 
 interface PromptBaseline {
   readonly root: string;
   readonly sessionId: string;
-  readonly identity: { readonly dev: number; readonly ino: number } | undefined;
+  identity: { readonly dev: number; readonly ino: number } | undefined;
+  conversationsDirObserved: boolean;
   readonly startIndex: number;
+  consumedStepIndex: number | undefined;
 }
 
-// Where each check's prompt started, so a prompt-steer can read the whole turn.
+// Where each check's prompt started (and its last consumed step), so prompt-steers and
+// post-settle continuations delimit their native step windows accurately.
 const promptBaselines = new WeakMap<PromptOutcomeCheck, PromptBaseline>();
 
+function evaluateInspectedSteps(
+  result: EffectAcpSchema.PromptResponse,
+  inspected: InspectedTurnSteps,
+  now: DateTime.Utc | undefined,
+  options?: { readonly retired?: boolean; readonly continuation?: boolean },
+): {
+  readonly outcome: AntigravityPromptOutcome;
+  readonly consumedStepIndex?: number;
+} {
+  const withoutOpenPrompt = options?.retired === true || options?.continuation === true;
+  const lastStep = inspected.lastStep;
+  if (lastStep === undefined) {
+    const typed = classifyErrorText(result.stopReason, undefined, inspected.reachedModel, now);
+    if (typed !== undefined) return { outcome: typed };
+    return {
+      outcome: withoutOpenPrompt
+        ? ({ state: "indeterminate", reason: "no_steps" } as const)
+        : undefined,
+    };
+  }
+
+  const consumedIndex = inspected.maxRawIndex ?? lastStep.idx;
+
+  // 0. Window contains solely low-priority SYSTEM_MESSAGE notices (no pending planner/wake/error).
+  if (inspected.onlyLowPrioritySystemMessages) {
+    const typed = classifyErrorText(result.stopReason, undefined, inspected.reachedModel, now);
+    if (typed !== undefined) return { outcome: typed, consumedStepIndex: consumedIndex };
+    return { outcome: undefined, consumedStepIndex: consumedIndex };
+  }
+
+  // 1. A final completed PLANNER_RESPONSE without tool calls supersedes any earlier transient error.
+  if (inspected.lastPlannerFinal) {
+    const typed = classifyErrorText(result.stopReason, undefined, inspected.reachedModel, now);
+    if (typed !== undefined) return { outcome: typed, consumedStepIndex: consumedIndex };
+    return {
+      outcome: withoutOpenPrompt ? ("completed" as const) : undefined,
+      consumedStepIndex: consumedIndex,
+    };
+  }
+
+  // Classify the chronologically newest unsuperseded error in the tail segment.
+  const errorSource = inspected.tailError;
+  const errorText =
+    errorSource === undefined
+      ? undefined
+      : new TextDecoder().decode(errorSource.payload ?? new Uint8Array());
+  const classifiedFailure = classifyErrorText(
+    result.stopReason,
+    errorText,
+    inspected.reachedModel,
+    now,
+  );
+  const retryAfterMillis = errorText === undefined ? undefined : parseRetryAfterMillis(errorText);
+
+  // 2. An actively running/pending/waiting step means native execution (or native retry) is in flight.
+  if (inspected.trailingInProgress) {
+    if (
+      lastStep.type === PLANNER_RESPONSE_STEP_TYPE ||
+      lastStep.type === CHECKPOINT_STEP_TYPE ||
+      lastStep.type === USER_INPUT_STEP_TYPE ||
+      lastStep.type === SYSTEM_MESSAGE_STEP_TYPE ||
+      withoutOpenPrompt
+    ) {
+      return {
+        outcome: {
+          state: "in_progress",
+          reason: classifiedFailure !== undefined ? "retrying" : "running",
+          lastStepIndex: lastStep.idx,
+          ...(classifiedFailure === undefined ? {} : { retryFailure: classifiedFailure }),
+          ...(retryAfterMillis === undefined ? {} : { retryAfterMillis }),
+        },
+      };
+    }
+  }
+
+  // 3. A DONE planner response with tool calls still awaits tool execution.
+  if (inspected.lastPlannerHasToolCalls && withoutOpenPrompt) {
+    return {
+      outcome: {
+        state: "in_progress",
+        reason: "running",
+        lastStepIndex: lastStep.idx,
+      },
+    };
+  }
+
+  // 4. An unsuperseded error in the tail segment.
+  if (classifiedFailure !== undefined) {
+    const terminated = errorText !== undefined && EXECUTION_TERMINATED_ERROR.test(errorText);
+    const quota =
+      result.stopReason === "refusal" ||
+      (errorText !== undefined && QUOTA_EXHAUSTED.test(errorText));
+    // Explicit native backoff (`retrying in ...`) is independent execution-state evidence even when
+    // the error text format is unknown (`retryable: null`). Implicit backoff (failed planner before
+    // terminal error step, or continuation `API error (attempt N)` without an open RPC exit) still
+    // requires a retryable error classification.
+    const explicitNativeBackoff = errorText !== undefined && NATIVE_RETRY_BACKOFF.test(errorText);
+    const retryableNativeBackoff =
+      !inspected.trailingCanceledPlanner &&
+      !terminated &&
+      !quota &&
+      (explicitNativeBackoff ||
+        (classifiedFailure.failure.retryable === true &&
+          ((withoutOpenPrompt && errorText !== undefined && NATIVE_RETRY_ATTEMPT.test(errorText)) ||
+            errorSource?.source === "failed_planner")));
+    if (retryableNativeBackoff) {
+      return {
+        outcome: {
+          state: "in_progress",
+          reason: "retrying",
+          lastStepIndex: lastStep.idx,
+          retryFailure: classifiedFailure,
+          ...(retryAfterMillis === undefined ? {} : { retryAfterMillis }),
+        },
+      };
+    }
+    return {
+      outcome: classifiedFailure,
+      consumedStepIndex: consumedIndex,
+    };
+  }
+
+  // 5. A CANCELED planner step with no error step and no user interrupt did not complete cleanly.
+  if (inspected.trailingCanceledPlanner) {
+    return {
+      outcome: {
+        failure: makeProviderFailure({
+          class: "provider_error",
+          code: "NATIVE_TURN_CANCELED",
+          message: "Antigravity cancelled this turn before completing a response.",
+          retryable: true,
+        }),
+        threadDisposition: "reusable",
+      },
+      consumedStepIndex: consumedIndex,
+    };
+  }
+
+  // 6. Pending wake / input / checkpoint / tool result with no final planner response yet.
+  if (withoutOpenPrompt) {
+    if (lastStep.type === SYSTEM_MESSAGE_STEP_TYPE) {
+      const systemText = new TextDecoder().decode(
+        inspected.lastSystemMessagePayload ?? new Uint8Array(),
+      );
+      const lowPriorityOnly =
+        LOW_PRIORITY_SYSTEM_MESSAGE.test(systemText) &&
+        !HIGH_PRIORITY_SYSTEM_MESSAGE.test(systemText);
+      if (!lowPriorityOnly) {
+        return {
+          outcome: {
+            state: "in_progress",
+            reason: "pending_reply",
+            lastStepIndex: lastStep.idx,
+          },
+        };
+      }
+      return { outcome: undefined, consumedStepIndex: consumedIndex };
+    }
+    if (lastStep.type === USER_INPUT_STEP_TYPE || lastStep.type === CHECKPOINT_STEP_TYPE) {
+      return {
+        outcome: {
+          state: "in_progress",
+          reason: "pending_reply",
+          lastStepIndex: lastStep.idx,
+        },
+      };
+    }
+    return {
+      outcome: {
+        state: "in_progress",
+        reason: "running",
+        lastStepIndex: lastStep.idx,
+      },
+    };
+  }
+
+  return { outcome: undefined, consumedStepIndex: consumedIndex };
+}
+
+function makeUnreadableOutcomeCheck(): PromptOutcomeCheck {
+  return Effect.fn("AntigravityTurnOutcome.checkUnreadable")(function* (
+    result: EffectAcpSchema.PromptResponse,
+    options?: { readonly retired?: boolean; readonly continuation?: boolean },
+  ) {
+    const now = options?.retired === true ? undefined : yield* DateTime.now;
+    const typed = classifyErrorText(result.stopReason, undefined, false, now);
+    if (typed !== undefined) return typed;
+    return { state: "indeterminate", reason: "unreadable" } as const;
+  });
+}
+
+function makeBoundOutcomeCheck(input: {
+  readonly root: string;
+  readonly sessionId: string;
+  readonly segments: ReadonlyArray<string>;
+  readonly identity: { readonly dev: number; readonly ino: number } | undefined;
+  readonly conversationsDirObserved: boolean;
+  readonly startIndex: number;
+  readonly turnStartIndex: number;
+}): PromptOutcomeCheck {
+  const baseline: PromptBaseline = {
+    root: input.root,
+    sessionId: input.sessionId,
+    identity: input.identity,
+    conversationsDirObserved: input.conversationsDirObserved,
+    startIndex: input.startIndex,
+    consumedStepIndex: input.startIndex >= 0 ? input.startIndex : undefined,
+  };
+  const check: PromptOutcomeCheck = Effect.fn("AntigravityTurnOutcome.check")(function* (
+    result: EffectAcpSchema.PromptResponse,
+    options?: { readonly retired?: boolean; readonly continuation?: boolean },
+  ) {
+    const retired = options?.retired === true;
+    const withoutOpenPrompt = retired || options?.continuation === true;
+    const now = retired ? undefined : yield* DateTime.now;
+    if (!baseline.conversationsDirObserved) {
+      const dirStatus = yield* Effect.tryPromise({
+        try: () => antigravityManagedPathStatus(baseline.root, conversationSegments, "directory"),
+        catch: sessionLogError,
+      }).pipe(Effect.orElseSucceed(() => ({ _tag: "untrusted" }) as const));
+      if (dirStatus._tag === "untrusted") {
+        const typed = classifyErrorText(result.stopReason, undefined, false, now);
+        return typed ?? ({ state: "indeterminate", reason: "unreadable" } as const);
+      }
+      if (dirStatus._tag === "missing") {
+        const typed = classifyErrorText(result.stopReason, undefined, false, now);
+        if (typed !== undefined) return typed;
+        if (baseline.identity !== undefined) {
+          return { state: "indeterminate", reason: "unreadable" } as const;
+        }
+        return withoutOpenPrompt
+          ? ({ state: "indeterminate", reason: "missing" } as const)
+          : undefined;
+      }
+      baseline.conversationsDirObserved = true;
+    }
+    const afterStatus = yield* Effect.tryPromise({
+      try: () => antigravityManagedPathStatus(baseline.root, input.segments, "file"),
+      catch: sessionLogError,
+    }).pipe(Effect.orElseSucceed(() => ({ _tag: "untrusted" }) as const));
+    if (afterStatus._tag === "untrusted") {
+      const typed = classifyErrorText(result.stopReason, undefined, false, now);
+      return typed ?? ({ state: "indeterminate", reason: "unreadable" } as const);
+    }
+    if (afterStatus._tag === "missing") {
+      const typed = classifyErrorText(result.stopReason, undefined, false, now);
+      if (typed !== undefined) return typed;
+      if (baseline.identity !== undefined) {
+        return { state: "indeterminate", reason: "unreadable" } as const;
+      }
+      return withoutOpenPrompt
+        ? ({ state: "indeterminate", reason: "missing" } as const)
+        : undefined;
+    }
+    if (
+      baseline.identity !== undefined &&
+      (afterStatus.info.dev !== baseline.identity.dev ||
+        afterStatus.info.ino !== baseline.identity.ino)
+    ) {
+      const typed = classifyErrorText(result.stopReason, undefined, false, now);
+      return typed ?? ({ state: "indeterminate", reason: "unreadable" } as const);
+    }
+    baseline.identity ??= { dev: afterStatus.info.dev, ino: afterStatus.info.ino };
+    const readResult = yield* readSteps(
+      afterStatus.path,
+      inspectStepsAfter(baseline.startIndex, input.turnStartIndex),
+    ).pipe(
+      Effect.map((value) =>
+        value === undefined ? ({ _tag: "unreadable" } as const) : ({ _tag: "ok", value } as const),
+      ),
+      Effect.tapError(() =>
+        Effect.logWarning("Could not read the Antigravity session log after the prompt."),
+      ),
+      Effect.orElseSucceed(() => ({ _tag: "unreadable" }) as const),
+    );
+    if (readResult._tag === "unreadable") {
+      const typed = classifyErrorText(result.stopReason, undefined, false, now);
+      return typed ?? ({ state: "indeterminate", reason: "unreadable" } as const);
+    }
+    const evaluated = evaluateInspectedSteps(result, readResult.value, now, options);
+    if (evaluated.consumedStepIndex !== undefined) {
+      baseline.consumedStepIndex = Math.max(
+        baseline.consumedStepIndex ?? -1,
+        evaluated.consumedStepIndex,
+      );
+    }
+    return evaluated.outcome;
+  });
+  promptBaselines.set(check, baseline);
+  return check;
+}
+
 /**
- * Antigravity reports an upstream API failure as a chat message and `end_turn`. Its
- * session log ends that turn with an error step, so the check reads only steps the
- * current prompt added, read-only, from this session's own unlinked database. Without
- * that evidence a typed `refusal` still fails the turn.
+ * Antigravity reports an upstream API failure as a chat message and `end_turn`, or leaves a
+ * post-settle continuation retrying natively in the session log. Reads only steps added after the
+ * turn's baseline, read-only, from this session's own unlinked database, classifying the native
+ * state into in-progress/retrying, completed, explicit failure, or indeterminate (unreadable).
  */
 export const watchAntigravityPromptOutcome = Effect.fn("AntigravityTurnOutcome.watch")(function* (
   profileDirectory: string,
   sessionId: string,
   turnStart?: PromptOutcomeCheck,
+  previous?: PromptOutcomeCheck,
 ) {
   const typedOnly: PromptOutcomeCheck = (result) =>
-    DateTime.now.pipe(Effect.map((now) => turnFailure(result.stopReason, undefined, now)));
+    DateTime.now.pipe(
+      Effect.map((now) => classifyErrorText(result.stopReason, undefined, false, now)),
+    );
   if (!NATIVE_SESSION_ID.test(sessionId)) return typedOnly;
   const segments = [...conversationSegments, `${sessionId}.db`];
   const before = yield* Effect.tryPromise({
     try: async () => {
       const root = await antigravityProfileRoot(profileDirectory);
-      if (root === undefined) return undefined;
-      if ((await antigravityManagedPath(root, conversationSegments, "directory")) === undefined) {
-        return undefined;
+      if (root === undefined) {
+        try {
+          await NodeFSP.lstat(profileDirectory);
+          return { _tag: "untrusted" } as const;
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException | undefined)?.code;
+          return code === "ENOENT" || code === "ENOTDIR"
+            ? ({ _tag: "unavailable" } as const)
+            : ({ _tag: "untrusted" } as const);
+        }
       }
-      const database = await antigravityManagedPath(root, segments, "file");
-      // A path that exists but fails the proof is a link or other foreign entry.
-      if (database === undefined) {
-        const present = await NodeFSP.lstat(NodePath.join(root, ...segments)).then(
-          () => true,
-          () => false,
-        );
-        return present ? undefined : { root, identity: undefined, startIndex: -1 };
+      const dirStatus = await antigravityManagedPathStatus(root, conversationSegments, "directory");
+      if (dirStatus._tag === "untrusted") return { _tag: "untrusted" } as const;
+      if (dirStatus._tag === "missing") {
+        return {
+          _tag: "ready",
+          root,
+          identity: undefined,
+          conversationsDirObserved: false,
+          startIndex: -1,
+        } as const;
       }
-      return { root, identity: database.info, startIndex: undefined };
+      const status = await antigravityManagedPathStatus(root, segments, "file");
+      if (status._tag === "untrusted") return { _tag: "untrusted" } as const;
+      if (status._tag === "missing") {
+        return {
+          _tag: "ready",
+          root,
+          identity: undefined,
+          conversationsDirObserved: true,
+          startIndex: -1,
+        } as const;
+      }
+      return {
+        _tag: "ready",
+        root,
+        identity: { dev: status.info.dev, ino: status.info.ino },
+        conversationsDirObserved: true,
+        startIndex: undefined,
+      } as const;
     },
     catch: sessionLogError,
-  }).pipe(Effect.orElseSucceed(() => undefined));
-  if (before === undefined) {
-    yield* Effect.logWarning("The Antigravity session log is not this session's own file.");
+  }).pipe(Effect.orElseSucceed(() => ({ _tag: "untrusted" }) as const));
+  if (before._tag === "unavailable") {
     return typedOnly;
   }
+  if (before._tag === "untrusted") {
+    yield* Effect.logWarning("The Antigravity session log is not this session's own file.");
+    return makeUnreadableOutcomeCheck();
+  }
+  const matchesBaseline = (candidate: PromptBaseline | undefined): candidate is PromptBaseline =>
+    candidate !== undefined &&
+    candidate.root === before.root &&
+    candidate.sessionId === sessionId &&
+    (candidate.identity === undefined ||
+      (before.identity !== undefined &&
+        candidate.identity.dev === before.identity.dev &&
+        candidate.identity.ino === before.identity.ino));
+  const turnBaseline = turnStart === undefined ? undefined : promptBaselines.get(turnStart);
+  const previousBaseline = previous === undefined ? undefined : promptBaselines.get(previous);
   const startIndex =
     before.startIndex ??
     (yield* readSteps(NodePath.join(before.root, ...segments), lastStepIndex).pipe(
-      Effect.map((index) => index ?? -1),
       Effect.orElseSucceed(() => undefined),
     ));
   if (startIndex === undefined) {
+    // If the DB is temporarily locked at prompt start, reuse a trusted prior cursor on the same
+    // file identity so subsequent outcome checks recover once the lock clears. Without a trusted
+    // cursor, fail closed as unreadable rather than guessing a step boundary later.
+    const fallback = matchesBaseline(turnBaseline)
+      ? turnBaseline
+      : matchesBaseline(previousBaseline)
+        ? previousBaseline
+        : undefined;
+    if (fallback !== undefined) {
+      const anchoredStart = fallback.consumedStepIndex ?? fallback.startIndex;
+      return makeBoundOutcomeCheck({
+        root: before.root,
+        sessionId,
+        segments,
+        identity: before.identity,
+        conversationsDirObserved: true,
+        startIndex: anchoredStart,
+        turnStartIndex: matchesBaseline(turnBaseline) ? turnBaseline.startIndex : anchoredStart,
+      });
+    }
     yield* Effect.logWarning("Could not read the Antigravity session log before the prompt.");
-    return typedOnly;
+    return makeUnreadableOutcomeCheck();
   }
   // A turn baseline from an earlier copy of this session's log has no bearing on this one.
-  const turnBaseline = turnStart === undefined ? undefined : promptBaselines.get(turnStart);
   const turnStartIndex =
-    turnBaseline !== undefined &&
-    turnBaseline.root === before.root &&
-    turnBaseline.sessionId === sessionId &&
-    turnBaseline.startIndex <= startIndex &&
-    (turnBaseline.identity === undefined ||
-      (before.identity !== undefined &&
-        turnBaseline.identity.dev === before.identity.dev &&
-        turnBaseline.identity.ino === before.identity.ino))
+    matchesBaseline(turnBaseline) && turnBaseline.startIndex <= startIndex
       ? turnBaseline.startIndex
       : startIndex;
-  const check: PromptOutcomeCheck = Effect.fn("AntigravityTurnOutcome.check")(function* (
-    result: EffectAcpSchema.PromptResponse,
-    options?: { readonly retired?: boolean },
-  ) {
-    // The same file as before the prompt, or one this prompt created, still unlinked.
-    const after = yield* Effect.tryPromise({
-      try: () => antigravityManagedPath(before.root, segments, "file"),
-      catch: sessionLogError,
-    }).pipe(Effect.orElseSucceed(() => undefined));
-    const sameFile =
-      after !== undefined &&
-      (before.identity === undefined ||
-        (after.info.dev === before.identity.dev && after.info.ino === before.identity.ino));
-    const step = sameFile
-      ? yield* readSteps(after.path, lastStepAfter(startIndex, turnStartIndex)).pipe(
-          Effect.tapError(() =>
-            Effect.logWarning("Could not read the Antigravity session log after the prompt."),
-          ),
-          Effect.orElseSucceed(() => undefined),
-        )
-      : undefined;
-    // A retired prompt's check runs long after the error, so a relative delay has no anchor.
-    const retired = options?.retired === true;
-    const now = retired ? undefined : yield* DateTime.now;
-    const failure = turnFailure(result.stopReason, step, now);
-    // The reply finished but session/prompt never answered.
-    const finished = retired && failure === undefined && step?.plannerFinal === true;
-    return finished ? ("completed" as const) : failure;
-  });
-  promptBaselines.set(check, {
+  return makeBoundOutcomeCheck({
     root: before.root,
     sessionId,
+    segments,
     identity: before.identity,
+    conversationsDirObserved: before.conversationsDirObserved,
     startIndex,
+    turnStartIndex,
   });
-  return check;
+});
+
+/**
+ * Anchors a post-settle continuation check at the previous turn's last consumed native step
+ * (falling back to the current step index only when no prior turn baseline exists), so wake output
+ * or errors that landed before T3 took over the continuation are still inside the inspection
+ * window. If a prior trusted baseline exists and the DB identity changed or became untrusted, fails
+ * closed as unreadable rather than adopting a new file's `max(idx)`.
+ */
+export const watchAntigravityContinuationOutcome = Effect.fn(
+  "AntigravityTurnOutcome.watchContinuation",
+)(function* (profileDirectory: string, sessionId: string, previous?: PromptOutcomeCheck) {
+  const prev = previous === undefined ? undefined : promptBaselines.get(previous);
+  if (prev !== undefined && prev.sessionId === sessionId && NATIVE_SESSION_ID.test(sessionId)) {
+    const segments = [...conversationSegments, `${sessionId}.db`];
+    const currentStatus = yield* Effect.tryPromise({
+      try: async () => {
+        const root = await antigravityProfileRoot(profileDirectory);
+        if (root === undefined || root !== prev.root) return { _tag: "mismatch" } as const;
+        const dirStatus = await antigravityManagedPathStatus(
+          root,
+          conversationSegments,
+          "directory",
+        );
+        if (dirStatus._tag === "untrusted") return { _tag: "untrusted" } as const;
+        if (dirStatus._tag === "missing") {
+          return prev.conversationsDirObserved
+            ? ({ _tag: "untrusted" } as const)
+            : ({ _tag: "dir_missing" } as const);
+        }
+        const status = await antigravityManagedPathStatus(root, segments, "file");
+        return { _tag: "checked", status } as const;
+      },
+      catch: sessionLogError,
+    }).pipe(Effect.orElseSucceed(() => ({ _tag: "mismatch" }) as const));
+    if (currentStatus._tag === "dir_missing") {
+      return makeBoundOutcomeCheck({
+        root: prev.root,
+        sessionId,
+        segments,
+        identity: prev.identity,
+        conversationsDirObserved: false,
+        startIndex: prev.consumedStepIndex ?? prev.startIndex,
+        turnStartIndex: prev.consumedStepIndex ?? prev.startIndex,
+      });
+    }
+    if (currentStatus._tag !== "checked" || currentStatus.status._tag === "untrusted") {
+      yield* Effect.logWarning("The Antigravity session log is not this session's own file.");
+      return makeUnreadableOutcomeCheck();
+    }
+    if (
+      prev.identity !== undefined &&
+      currentStatus.status._tag === "present" &&
+      (currentStatus.status.info.dev !== prev.identity.dev ||
+        currentStatus.status.info.ino !== prev.identity.ino)
+    ) {
+      yield* Effect.logWarning("The Antigravity session log identity changed before continuation.");
+      return makeUnreadableOutcomeCheck();
+    }
+    const identity =
+      prev.identity ??
+      (currentStatus.status._tag === "present"
+        ? { dev: currentStatus.status.info.dev, ino: currentStatus.status.info.ino }
+        : undefined);
+    const startIndex = prev.consumedStepIndex ?? prev.startIndex;
+    return makeBoundOutcomeCheck({
+      root: prev.root,
+      sessionId,
+      segments,
+      identity,
+      conversationsDirObserved: true,
+      startIndex,
+      turnStartIndex: startIndex,
+    });
+  }
+  return yield* watchAntigravityPromptOutcome(profileDirectory, sessionId);
 });
