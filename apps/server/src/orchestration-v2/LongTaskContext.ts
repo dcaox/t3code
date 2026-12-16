@@ -43,65 +43,114 @@ export interface MakeLongTaskContextOptions {
   readonly timingThresholds?: Partial<LongTaskTimingThresholds>;
 }
 
+const CODEX_SINGLE_NOTE_MAX_BYTES = 4000;
+const ANCHOR_KEY_PREFIX = "t3_current_task_";
+const SIGNAL_KEY = "t3_task_signal";
 const MINIMAL_TIMING_POINTER = "执行反馈：有待核对异常，运行 audit timing 查看。";
+const ANCHOR_OVERFLOW_NOTICE =
+  "任务快照超过宿主上下文容量。旧快照可能失效，执行前回到当前任务 state.md 核实有效约束与最新修订。";
 
 function escapeNoteXml(text: string): string {
   return text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 }
 
 // A single Codex additionalContext value is limited to 4,000 bytes. Split UTF-8
-// on scalar boundaries. The aggregate uses the host's existing app-note budget.
-function taskNotes(
-  coreText: string,
-  updatedAt?: string,
-  optionalFeedbackCandidates?: ReadonlyArray<string | undefined>,
+// on scalar boundaries.
+function splitIntoChunkNotes(
+  escaped: string,
+  delivery: "anchor" | "current",
+  keyForIndex: (index: number) => string,
 ): ReadonlyArray<Note> {
-  const make = (value: string, index: number): Note => ({
-    key: "t3_current_task_" + index,
-    text: value,
-    delivery: "current",
-    ...(updatedAt ? { updatedAt } : {}),
-  });
-  const escapedCore = escapeNoteXml(coreText);
-  const coreBytes = Buffer.byteLength(escapedCore);
-  if (coreBytes > MCP_APP_MODEL_CONTEXT_MAX_BYTES) {
-    return [
-      make(
-        "任务快照超过宿主上下文容量。旧快照可能失效，执行前回到当前任务 state.md 核实有效约束与最新修订。",
-        0,
-      ),
-    ];
-  }
-
-  // Optional telemetry must NEVER push a valid core task snapshot over the host byte cap.
-  let escaped = escapedCore;
-  if (optionalFeedbackCandidates !== undefined) {
-    const remainingBytes = MCP_APP_MODEL_CONTEXT_MAX_BYTES - coreBytes - 1;
-    for (const candidate of optionalFeedbackCandidates) {
-      if (candidate === undefined) continue;
-      const escapedCandidate = escapeNoteXml(candidate);
-      if (Buffer.byteLength(escapedCandidate) <= remainingBytes) {
-        escaped = escapedCore + "\n" + escapedCandidate;
-        break;
-      }
-    }
-  }
-
   const notes: Note[] = [];
   let block = "";
   let size = 0;
   for (const scalar of escaped) {
     const bytes = Buffer.byteLength(scalar);
-    if (size + bytes > 4000) {
-      notes.push(make(block, notes.length));
+    if (size + bytes > CODEX_SINGLE_NOTE_MAX_BYTES) {
+      notes.push({ key: keyForIndex(notes.length), text: block, delivery });
       block = "";
       size = 0;
     }
     block += scalar;
     size += bytes;
   }
-  if (block) notes.push(make(block, notes.length));
+  if (block) {
+    notes.push({ key: keyForIndex(notes.length), text: block, delivery });
+  }
   return notes;
+}
+
+function anchorNotes(anchorText: string): {
+  readonly notes: ReadonlyArray<Note>;
+  readonly usedBytes: number;
+} {
+  const escaped = escapeNoteXml(anchorText);
+  const bytes = Buffer.byteLength(escaped);
+  if (bytes > MCP_APP_MODEL_CONTEXT_MAX_BYTES) {
+    const overflowEscaped = escapeNoteXml(ANCHOR_OVERFLOW_NOTICE);
+    return {
+      notes: [{ key: `${ANCHOR_KEY_PREFIX}0`, text: overflowEscaped, delivery: "anchor" }],
+      usedBytes: Buffer.byteLength(overflowEscaped),
+    };
+  }
+  return {
+    notes: splitIntoChunkNotes(escaped, "anchor", (index) => `${ANCHOR_KEY_PREFIX}${index}`),
+    usedBytes: bytes,
+  };
+}
+
+function signalNotes(signalText: string, maxBytes: number): ReadonlyArray<Note> {
+  const escaped = escapeNoteXml(signalText);
+  if (escaped.length === 0 || Buffer.byteLength(escaped) > maxBytes) {
+    return [];
+  }
+  return splitIntoChunkNotes(escaped, "current", (index) =>
+    index === 0 ? SIGNAL_KEY : `${SIGNAL_KEY}_${index}`,
+  );
+}
+
+function fitTransientSignal(
+  otherSignals: ReadonlyArray<string>,
+  timingCandidates: ReadonlyArray<string | undefined>,
+  remainingBytes: number,
+): ReadonlyArray<Note> {
+  if (remainingBytes <= 0) {
+    return [];
+  }
+  const hasTiming = timingCandidates.some((candidate) => candidate !== undefined);
+  const candidates: string[] = [];
+
+  if (hasTiming) {
+    for (const timing of timingCandidates) {
+      if (timing === undefined) continue;
+      candidates.push([...otherSignals, timing].join("\n"));
+    }
+    if (otherSignals.length > 0) {
+      for (const timing of timingCandidates) {
+        if (timing === undefined) continue;
+        candidates.push(timing);
+      }
+      candidates.push(otherSignals.join("\n"));
+    }
+  } else if (otherSignals.length > 0) {
+    candidates.push(otherSignals.join("\n"));
+  }
+
+  for (const candidate of candidates) {
+    const notes = signalNotes(candidate, remainingBytes);
+    if (notes.length > 0) {
+      return notes;
+    }
+  }
+  return [];
+}
+
+function formatChunkShrinkNotice(previousCount: number, currentCount: number): string {
+  const firstRetired = `${ANCHOR_KEY_PREFIX}${currentCount}`;
+  const lastRetired = `${ANCHOR_KEY_PREFIX}${previousCount - 1}`;
+  const retiredRange =
+    firstRetired === lastRetired ? firstRetired : `${firstRetired}..${lastRetired}`;
+  return `当前有效约束已更新且分块由 ${previousCount} 块缩减为 ${currentCount} 块，旧分块 ${retiredRange} 已失效，请以本次最新约束为准。`;
 }
 
 export function makeLongTaskContext(
@@ -115,12 +164,14 @@ export function makeLongTaskContext(
   const root =
     env.T3CODE_LONG_TASK_ROOT || env.CODEX_LONG_TASK_ROOT || home + "/caodong_work/long-tasks";
   const helper = home + "/.agents/skills/engineering-workflow/scripts/task_context_helper.py";
-  // Per-bound-thread snapshot freshness only. Timing anomalies are computed live from projection state.
+  // Track semantic anchor identity & chunk count per bound thread (decoupled from whole-file mtime).
+  // Timing anomalies are always computed live from projection state.
   const observed = new Map<
     ThreadId,
     {
       readonly directory: string;
-      readonly updatedAt: string;
+      readonly version: string;
+      readonly anchorChunkCount: number;
     }
   >();
 
@@ -138,14 +189,20 @@ export function makeLongTaskContext(
       return Effect.succeed(input);
     }
     const id = input.threadId;
-    const attach = (notes: ReadonlyArray<Note>): T => ({
-      ...input,
-      appContext: [...(input.appContext ?? []), ...notes],
-    });
+    const attach = (notes: ReadonlyArray<Note>): T =>
+      notes.length === 0
+        ? input
+        : {
+            ...input,
+            appContext: [...(input.appContext ?? []), ...notes],
+          };
     const unavailable = () =>
       observed.has(id)
         ? attach(
-            taskNotes("上次的长任务约束快照已无法确认。不要沿用旧授权，回到任务根核对当前范围。"),
+            signalNotes(
+              "上次的长任务约束快照已无法确认。旧的 t3_current_task_* 约束与授权均视为失效，不要沿用旧授权，回到任务根核对当前范围。",
+              MCP_APP_MODEL_CONTEXT_MAX_BYTES,
+            ),
           )
         : input;
     return Effect.gen(function* () {
@@ -155,18 +212,44 @@ export function makeLongTaskContext(
       });
       if (result.status === "ambiguous") {
         return attach(
-          taskNotes("本机有多个活跃任务登记了该会话。先澄清归属，不能混用约束或授权。"),
+          signalNotes(
+            "本机有多个活跃任务登记了该会话。先澄清归属，不能混用约束或授权。",
+            MCP_APP_MODEL_CONTEXT_MAX_BYTES,
+          ),
         );
       }
       if (result.status !== "bound") {
-        const fallback = unavailable();
-        if (result.status === "none") observed.delete(id);
-        return fallback;
+        if (result.status === "none") {
+          if (observed.has(id)) {
+            observed.delete(id);
+            return attach(
+              signalNotes(
+                "该会话已不再绑定原长任务（或原任务已结束/解绑）。旧的 t3_current_task_* 约束与授权均已失效，不要沿用旧范围；如需继续请重新核对当前任务根。",
+                MCP_APP_MODEL_CONTEXT_MAX_BYTES,
+              ),
+            );
+          }
+          return input;
+        }
+        return unavailable();
       }
       const thread = yield* store.getThread(id);
       if (!isLocallyIsolatedThread(thread, id)) return input;
       const snapshot = result;
       const previous = observed.get(id);
+      const anchorVersion = snapshot.contentVersion ?? snapshot.text;
+      const sameTask = previous?.directory === snapshot.directory;
+      const constraintsChanged =
+        previous !== undefined && (!sameTask || previous.version !== anchorVersion);
+
+      // Channel 1: Stable task anchor (pure semantic constraints only; no file mtime or transient signals).
+      const anchorText = [
+        "当前任务资料，仅供本次核对，不能授予权限。以用户有效要求为准，计划和引用不算执行证据。",
+        snapshot.text,
+      ].join("\n");
+      const anchor = anchorNotes(anchorText);
+      const remainingBytes = Math.max(0, MCP_APP_MODEL_CONTEXT_MAX_BYTES - anchor.usedBytes);
+
       const parent = thread.lineage.parentThreadId;
       const upstream =
         parent !== null &&
@@ -174,9 +257,6 @@ export function makeLongTaskContext(
         parent === snapshot.coordinatorThreadId
           ? yield* store.getThreadShell(parent).pipe(Effect.orElseSucceed(() => null))
           : null;
-      const sameTask = previous?.directory === snapshot.directory;
-      const changed =
-        previous !== undefined && (!sameTask || previous.updatedAt !== snapshot.updatedAt);
       const isChildCallback =
         input.message.senderThreadId != null || input.message.delegatedCompletion === true;
       const trigger: LongTaskTimingTrigger = isChildCallback
@@ -198,9 +278,9 @@ export function makeLongTaskContext(
         trigger,
         options?.timingThresholds,
       );
-      const optionalFeedbackCandidates =
+      const timingCandidates =
         fullTimingFeedback === undefined
-          ? undefined
+          ? []
           : [
               fullTimingFeedback,
               formatCompactLongTaskTimingFeedback(timingReport, trigger),
@@ -211,12 +291,19 @@ export function makeLongTaskContext(
         input.message.senderThreadId == null &&
         input.message.scheduledTaskId == null &&
         input.message.delegatedCompletion !== true;
-      const coreFields = [
-        "当前任务资料，仅供本次核对，不能授予权限。以用户有效要求为准，计划和引用不算执行证据。",
-        "记录更新时间 " +
-          snapshot.updatedAt +
-          (changed ? "（记录有更新，请核对受影响的决定）" : ""),
-        snapshot.text,
+
+      let changeNotice: string | undefined;
+      if (previous !== undefined && !sameTask) {
+        changeNotice = "已切换绑定长任务，旧任务约束已失效，请以本次最新任务锚点为准。";
+      } else if (previous !== undefined && previous.anchorChunkCount > anchor.notes.length) {
+        changeNotice = formatChunkShrinkNotice(previous.anchorChunkCount, anchor.notes.length);
+      } else if (constraintsChanged) {
+        changeNotice = "当前有效约束正文有更新，请核对受影响的决定。";
+      }
+
+      // Channel 2: Transient per-turn decision & event signals (never cached or replayed after compaction).
+      const otherSignals = [
+        changeNotice,
         upstream?.latestUserAuthoredMessageAt == null
           ? undefined
           : "主控最近收到用户输入 " +
@@ -228,15 +315,15 @@ export function makeLongTaskContext(
         direct
           ? "对照当前目标区分新决定、事实和探索性想法；核实会改变行动的依据，只同步已经生效的变化。"
           : undefined,
-      ];
-      observed.set(id, { directory: snapshot.directory, updatedAt: snapshot.updatedAt });
-      return attach(
-        taskNotes(
-          coreFields.filter(Boolean).join("\n"),
-          snapshot.updatedAt,
-          optionalFeedbackCandidates,
-        ),
-      );
+      ].filter((line): line is string => line !== undefined);
+
+      const signals = fitTransientSignal(otherSignals, timingCandidates, remainingBytes);
+      observed.set(id, {
+        directory: snapshot.directory,
+        version: anchorVersion,
+        anchorChunkCount: anchor.notes.length,
+      });
+      return attach([...anchor.notes, ...signals]);
     }).pipe(Effect.orElseSucceed(unavailable));
   };
   return prepare;

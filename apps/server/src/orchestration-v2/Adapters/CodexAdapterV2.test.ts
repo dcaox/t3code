@@ -298,6 +298,28 @@ describe("CodexAdapterV2 runtime policy", () => {
         value: "Filtered to overdue",
       });
       assert.isDefined(withT3.additionalContext?.["t3_code_runtime"]);
+
+      // Stable task anchors go to additionalContext; transient ("current") signals go to input only.
+      const splitParams = yield* CodexAdapterV2.buildCodexTurnStartParams({
+        nativeThreadId: "native-app-context",
+        codexInput: [{ type: "text", text: "check status" }],
+        runtimePolicy: policy,
+        modelSelection,
+        appContext: [
+          { key: "t3_current_task_0", text: "Stable constraints", delivery: "anchor" },
+          { key: "t3_task_signal", text: "Transient timing alert", delivery: "current" },
+        ],
+      });
+      assert.deepEqual(splitParams.additionalContext, {
+        t3_current_task_0: { kind: "untrusted", value: "Stable constraints" },
+      });
+      assert.deepEqual(splitParams.input, [
+        {
+          type: "text",
+          text: "<external_t3_task_signal>Transient timing alert</external_t3_task_signal>",
+        },
+        { type: "text", text: "check status" },
+      ]);
     }),
   );
 });
@@ -4033,6 +4055,451 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       );
     }).pipe(Effect.provide(layerAdapterTest)),
   );
+
+  it.effect(
+    "keeps transient task signals out of additionalContext and legacy compaction restore while pruning retired chunks on steer",
+    () =>
+      Effect.gen(function* () {
+        const nativeThreadId = "anchor-signal-thread";
+        const nativeTurnId = "anchor-signal-turn";
+        const steerMessageId = MessageId.make("anchor-signal-steer");
+        const startAppContext: ProviderAdapter.ProviderAdapterV2TurnInput["appContext"] = [
+          { key: "t3_current_task_0", text: "Anchor 0", delivery: "anchor" },
+          { key: "t3_current_task_1", text: "Anchor 1", delivery: "anchor" },
+          { key: "t3_task_signal", text: "Transient start signal", delivery: "current" },
+        ];
+        const params = yield* CodexAdapterV2.buildCodexTurnStartParams({
+          nativeThreadId,
+          codexInput: [{ type: "text", text: "work" }],
+          runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+          modelSelection: CODEX_TEST_MODEL_SELECTION,
+          appContext: startAppContext,
+        });
+        assert.deepEqual(params.additionalContext, {
+          t3_current_task_0: { kind: "untrusted", value: "Anchor 0" },
+          t3_current_task_1: { kind: "untrusted", value: "Anchor 1" },
+        });
+        assert.deepEqual(params.input, [
+          {
+            type: "text",
+            text: "<external_t3_task_signal>Transient start signal</external_t3_task_signal>",
+          },
+          { type: "text", text: "work" },
+        ]);
+
+        const entries = codexReplayPreamble({ nativeThreadId, nativeTurnId, prompt: "work" });
+        const transcript = makeCodexReplayTranscript({
+          scenario: "anchor-signal-compaction",
+          entries: [
+            ...entries.slice(0, 5),
+            {
+              type: "expect_outbound",
+              label: "turn/start with split anchor and transient signal",
+              frame: { id: 3, method: "turn/start", params },
+            },
+            ...entries.slice(6),
+            // Steer shrinks chunks 2 -> 1: unchanged Anchor 0 is NOT resent; only transient signal + prompt go on wire.
+            {
+              type: "expect_outbound",
+              label: "turn/steer with shrink signal only",
+              frame: {
+                id: 4,
+                method: "turn/steer",
+                params: {
+                  threadId: nativeThreadId,
+                  clientUserMessageId: steerMessageId,
+                  expectedTurnId: nativeTurnId,
+                  input: [
+                    {
+                      type: "text",
+                      text: "<external_t3_task_signal>Shrink to 1 chunk</external_t3_task_signal>",
+                    },
+                    { type: "text", text: "Continue with shrunk constraints" },
+                  ],
+                },
+              },
+            },
+            {
+              type: "emit_inbound",
+              label: "steer accepted",
+              frame: { id: 4, result: { turnId: nativeTurnId } },
+            },
+            {
+              type: "emit_inbound",
+              label: "legacy compaction completed",
+              frame: {
+                method: "item/completed",
+                params: {
+                  threadId: nativeThreadId,
+                  turnId: nativeTurnId,
+                  item: { type: "contextCompaction", id: "compact-anchor-only" },
+                },
+              },
+            },
+            {
+              type: "emit_inbound",
+              label: "turn completed",
+              frame: {
+                method: "turn/completed",
+                params: {
+                  threadId: nativeThreadId,
+                  turn: makeCodexReplayTurn({ id: nativeTurnId, status: "completed" }),
+                },
+              },
+            },
+            // Legacy compaction restore MUST inject ONLY surviving Anchor 0 — never retired Anchor 1 and never transient signals!
+            {
+              type: "expect_outbound",
+              label: "restore only surviving persistent anchor",
+              frame: {
+                id: 5,
+                method: "thread/inject_items",
+                params: {
+                  threadId: nativeThreadId,
+                  items: [
+                    {
+                      type: "message",
+                      role: "user",
+                      content: [
+                        {
+                          type: "input_text",
+                          text: "<external_t3_current_task_0>Anchor 0</external_t3_current_task_0>",
+                        },
+                      ],
+                    },
+                  ],
+                },
+              },
+            },
+            { type: "emit_inbound", label: "restored", frame: { id: 5, result: {} } },
+          ],
+        });
+        const restoreRequested = yield* Deferred.make<void>();
+        const harness = yield* makeCodexReplayHarness(transcript, undefined, (method) =>
+          method === "thread/inject_items"
+            ? Deferred.succeed(restoreRequested, undefined).pipe(Effect.asVoid)
+            : Effect.void,
+        );
+        const turnInput = {
+          ...makeCodexTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now: yield* DateTime.now,
+            attemptId: RunAttemptId.make("anchor-signal-attempt"),
+            text: "work",
+          }),
+          appContext: startAppContext,
+        };
+        yield* harness.runtime.startTurn(turnInput);
+        yield* harness.until(() =>
+          harness.events.some(
+            (event) =>
+              event.type === "provider_turn.updated" &&
+              event.providerTurn.nativeTurnRef?.nativeId === nativeTurnId,
+          ),
+        );
+        const providerTurnId = harness.events.flatMap((event) =>
+          event.type === "provider_turn.updated" ? [event.providerTurn.id] : [],
+        )[0];
+        assert.isDefined(providerTurnId);
+        if (providerTurnId === undefined) return;
+        yield* harness.runtime.steerTurn({
+          ...turnInput,
+          providerTurnId,
+          appContext: [
+            { key: "t3_current_task_0", text: "Anchor 0", delivery: "anchor" },
+            { key: "t3_task_signal", text: "Shrink to 1 chunk", delivery: "current" },
+          ],
+          message: {
+            ...turnInput.message,
+            messageId: steerMessageId,
+            text: "Continue with shrunk constraints",
+          },
+        });
+        yield* harness.firstTerminal;
+        yield* Deferred.await(restoreRequested);
+        assert.equal(harness.terminalEvents()[0]?.status, "completed");
+      }).pipe(Effect.provide(layerAdapterTest)),
+  );
+
+  for (const scenario of ["modify", "shrink", "unbind"] as const) {
+    it.effect(
+      `preserves steered persistent anchors across automatic retry and legacy compaction (${scenario})`,
+      () =>
+        Effect.gen(function* () {
+          const nativeThreadId = `steer-retry-compact-${scenario}-thread`;
+          const firstTurnId = `steer-retry-compact-${scenario}-turn-1`;
+          const retryTurnId = `steer-retry-compact-${scenario}-turn-2`;
+          const steerMessageId = MessageId.make(`steer-retry-compact-${scenario}-msg`);
+          const startAppContext: ProviderAdapter.ProviderAdapterV2TurnInput["appContext"] = [
+            { key: "mcp_app_keep", text: "Keep MCP", delivery: undefined },
+            { key: "t3_current_task_0", text: "Anchor A0", delivery: "anchor" },
+            { key: "t3_current_task_1", text: "Anchor A1", delivery: "anchor" },
+            { key: "t3_task_signal", text: "Start transient signal", delivery: "current" },
+          ];
+          const steerAppContext: ProviderAdapter.ProviderAdapterV2TurnInput["appContext"] =
+            scenario === "modify"
+              ? [
+                  { key: "mcp_app_keep", text: "Keep MCP" },
+                  { key: "t3_current_task_0", text: "Anchor B0", delivery: "anchor" },
+                  { key: "t3_current_task_1", text: "Anchor A1", delivery: "anchor" },
+                  { key: "t3_task_signal", text: "Modified signal", delivery: "current" },
+                ]
+              : scenario === "shrink"
+                ? [
+                    { key: "mcp_app_keep", text: "Keep MCP" },
+                    { key: "t3_current_task_0", text: "Anchor B0", delivery: "anchor" },
+                    { key: "t3_task_signal", text: "Shrunk signal", delivery: "current" },
+                  ]
+                : [
+                    { key: "mcp_app_keep", text: "Keep MCP" },
+                    { key: "t3_task_signal", text: "Unbound signal", delivery: "current" },
+                  ];
+          const expectedSteerInput =
+            scenario === "modify"
+              ? [
+                  {
+                    type: "text" as const,
+                    text: "<external_t3_current_task_0>Anchor B0</external_t3_current_task_0>",
+                  },
+                  {
+                    type: "text" as const,
+                    text: "<external_t3_task_signal>Modified signal</external_t3_task_signal>",
+                  },
+                  { type: "text" as const, text: "Apply steer" },
+                ]
+              : scenario === "shrink"
+                ? [
+                    {
+                      type: "text" as const,
+                      text: "<external_t3_current_task_0>Anchor B0</external_t3_current_task_0>",
+                    },
+                    {
+                      type: "text" as const,
+                      text: "<external_t3_task_signal>Shrunk signal</external_t3_task_signal>",
+                    },
+                    { type: "text" as const, text: "Apply steer" },
+                  ]
+                : [
+                    {
+                      type: "text" as const,
+                      text: "<external_t3_task_signal>Unbound signal</external_t3_task_signal>",
+                    },
+                    { type: "text" as const, text: "Apply steer" },
+                  ];
+          const expectedRetryAppContext =
+            scenario === "modify"
+              ? [
+                  { key: "mcp_app_keep", text: "Keep MCP" },
+                  { key: "t3_current_task_0", text: "Anchor B0", delivery: "anchor" as const },
+                  { key: "t3_current_task_1", text: "Anchor A1", delivery: "anchor" as const },
+                ]
+              : scenario === "shrink"
+                ? [
+                    { key: "mcp_app_keep", text: "Keep MCP" },
+                    { key: "t3_current_task_0", text: "Anchor B0", delivery: "anchor" as const },
+                  ]
+                : [{ key: "mcp_app_keep", text: "Keep MCP" }];
+
+          const firstParams = yield* CodexAdapterV2.buildCodexTurnStartParams({
+            nativeThreadId,
+            codexInput: [{ type: "text", text: "work" }],
+            runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+            modelSelection: CODEX_TEST_MODEL_SELECTION,
+            appContext: startAppContext,
+          });
+          const retryParams = yield* CodexAdapterV2.buildCodexTurnStartParams({
+            nativeThreadId,
+            codexInput: [],
+            runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+            modelSelection: CODEX_TEST_MODEL_SELECTION,
+            appContext: expectedRetryAppContext,
+          });
+          const expectedRestoredItems = Object.entries(retryParams.additionalContext ?? {}).map(
+            ([key, entry]) => ({
+              type: "message" as const,
+              role: "user" as const,
+              content: [
+                {
+                  type: "input_text" as const,
+                  text: `<external_${key}>${entry.value}</external_${key}>`,
+                },
+              ],
+            }),
+          );
+
+          const entries = codexReplayPreamble({
+            nativeThreadId,
+            nativeTurnId: firstTurnId,
+            prompt: "work",
+          });
+          const transcript = makeCodexReplayTranscript({
+            scenario: `steer-retry-compact-${scenario}`,
+            entries: [
+              ...entries.slice(0, 5),
+              {
+                type: "expect_outbound",
+                label: "initial turn/start",
+                frame: { id: 3, method: "turn/start", params: firstParams },
+              },
+              ...entries.slice(6),
+              {
+                type: "expect_outbound",
+                label: "turn/steer mutating anchor",
+                frame: {
+                  id: 4,
+                  method: "turn/steer",
+                  params: {
+                    threadId: nativeThreadId,
+                    clientUserMessageId: steerMessageId,
+                    expectedTurnId: firstTurnId,
+                    input: expectedSteerInput,
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                label: "steer accepted",
+                frame: { id: 4, result: { turnId: firstTurnId } },
+              },
+              {
+                type: "emit_inbound",
+                label: "retryable serverOverloaded failure",
+                frame: {
+                  method: "turn/completed",
+                  params: {
+                    threadId: nativeThreadId,
+                    turn: {
+                      ...makeCodexReplayTurn({ id: firstTurnId, status: "failed" }),
+                      error: {
+                        message: "Selected model is at capacity.",
+                        codexErrorInfo: "serverOverloaded",
+                      },
+                    },
+                  },
+                },
+              },
+              // Automatic retry MUST carry the steered persistent appContext (never reviving A0/A1 or transient signals).
+              {
+                type: "expect_outbound",
+                label: "retry turn/start with latest persistent context",
+                frame: { id: 5, method: "turn/start", params: retryParams },
+              },
+              {
+                type: "emit_inbound",
+                label: "retry accepted",
+                frame: {
+                  id: 5,
+                  result: {
+                    turn: makeCodexReplayTurn({ id: retryTurnId, status: "inProgress" }),
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                label: "retry started",
+                frame: {
+                  method: "turn/started",
+                  params: {
+                    threadId: nativeThreadId,
+                    turn: makeCodexReplayTurn({ id: retryTurnId, status: "inProgress" }),
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                label: "legacy compaction during retried turn",
+                frame: {
+                  method: "item/completed",
+                  params: {
+                    threadId: nativeThreadId,
+                    turnId: retryTurnId,
+                    item: { type: "contextCompaction", id: `compact-retry-${scenario}` },
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                label: "retried turn completed",
+                frame: {
+                  method: "turn/completed",
+                  params: {
+                    threadId: nativeThreadId,
+                    turn: makeCodexReplayTurn({ id: retryTurnId, status: "completed" }),
+                  },
+                },
+              },
+              // Compaction restore after retry MUST inject ONLY the surviving persistent entries.
+              {
+                type: "expect_outbound",
+                label: "restore surviving persistent context after retry compaction",
+                frame: {
+                  id: 6,
+                  method: "thread/inject_items",
+                  params: {
+                    threadId: nativeThreadId,
+                    items: expectedRestoredItems,
+                  },
+                },
+              },
+              { type: "emit_inbound", label: "restored", frame: { id: 6, result: {} } },
+            ],
+          });
+
+          const restoreRequested = yield* Deferred.make<void>();
+          const harness = yield* makeCodexReplayHarness(transcript, undefined, (method) =>
+            method === "thread/inject_items"
+              ? Deferred.succeed(restoreRequested, undefined).pipe(Effect.asVoid)
+              : Effect.void,
+          );
+          const turnInput = {
+            ...makeCodexTestTurnInput({
+              threadId: harness.threadId,
+              providerThread: harness.providerThread,
+              now: yield* DateTime.now,
+              attemptId: RunAttemptId.make(`steer-retry-compact-${scenario}-attempt`),
+              text: "work",
+            }),
+            appContext: startAppContext,
+          };
+          yield* harness.runtime.startTurn(turnInput);
+          yield* harness.until(() =>
+            harness.events.some(
+              (event) =>
+                event.type === "provider_turn.updated" &&
+                event.providerTurn.nativeTurnRef?.nativeId === firstTurnId,
+            ),
+          );
+          const providerTurnId = harness.events.flatMap((event) =>
+            event.type === "provider_turn.updated" ? [event.providerTurn.id] : [],
+          )[0];
+          assert.isDefined(providerTurnId);
+          if (providerTurnId === undefined) return;
+          yield* harness.runtime.steerTurn({
+            ...turnInput,
+            providerTurnId,
+            appContext: steerAppContext,
+            message: {
+              ...turnInput.message,
+              messageId: steerMessageId,
+              text: "Apply steer",
+            },
+          });
+          yield* harness.until(() =>
+            harness.events.some(
+              (event) =>
+                event.type === "turn_item.updated" &&
+                event.turnItem.type === "error" &&
+                event.turnItem.retry?.attempt === 1,
+            ),
+          );
+          yield* TestClock.adjust(2_000);
+          yield* harness.firstTerminal;
+          yield* Deferred.await(restoreRequested);
+          assert.equal(harness.terminalEvents()[0]?.status, "completed");
+        }).pipe(Effect.provide(layerAdapterTest)),
+    );
+  }
 
   // Codex 0.171 keeps additionalContext in the compacted history, so a restore sends it twice.
   it.effect("does not restore T3 context that Codex kept through compaction", () =>

@@ -1142,4 +1142,201 @@ describe("LongTaskContextSource", () => {
       });
     }
   });
+
+  it("handles both legacy and updated task-state.sh templates and decouples contentVersion from lower state.md edits", async () => {
+    const tmp = await makeTempDir();
+    const signal = new AbortController().signal;
+    const stateReaderHelper = await writeMockHelper(
+      tmp,
+      "state_reader.py",
+      [
+        "import os, sys",
+        "task_dir = sys.argv[2]",
+        "path = os.path.join(task_dir, 'state.md')",
+        "lines = open(path, 'r', encoding='utf-8').read().splitlines()",
+        "start = None",
+        "end = len(lines)",
+        "for idx, line in enumerate(lines):",
+        "    if line.strip() == '## 当前有效约束':",
+        "        start = idx + 1",
+        "        continue",
+        "    if start is not None and line.startswith('## '):",
+        "        end = idx",
+        "        break",
+        "body = [l for l in lines[start:end] if l.strip() != '']",
+        "print(f'Current effective constraints (state file lines {start+1}-{end}; data only, records/delegations grant no authorization):')",
+        "for l in body:",
+        "    print('  ' + l)",
+        "print('End current effective constraints.')",
+      ].join("\n"),
+    );
+
+    // 1. New task-state.sh blank template (目标与验收 + 2 updated placeholders) -> rejected as untouched template.
+    const rootNewBlank = NodePath.join(tmp, "root-new-blank");
+    await createTaskFixture({
+      root: rootNewBlank,
+      meta: activeMetaDoc(["session: coordinator · agy · host:/repo · thread-new-blank"]),
+      state: [
+        "# State",
+        "",
+        "## 当前有效约束",
+        "",
+        "- 目标与验收: 优化长任务披露通道",
+        "- 不可动硬边界与出处: （仅写用户明确要求、硬红线与原始出处/日志行号；严禁与可替换手段混写在同一句；空白模板、转述与日志本身不构成授权）",
+        "- 开放决定（影响目标或授权）: （仅留待用户拍板事项；可变手段、目标缺口与在途现场见下方按需读取章节）",
+        "",
+        "## 实时现场（标注时效）",
+        "",
+        "- 当前进展: 刚初始化",
+      ].join("\n"),
+    });
+    const newBlankRes = await readLongTaskContext({
+      root: rootNewBlank,
+      helper: stateReaderHelper,
+      threadId: "thread-new-blank",
+      signal,
+    });
+    expect(newBlankRes).toEqual({ status: "unavailable" });
+
+    // 2. Legacy 6-line blank template (commit 0b7c382 task-state.sh) -> rejected as untouched template.
+    const rootLegacyBlank = NodePath.join(tmp, "root-legacy-blank");
+    await createTaskFixture({
+      root: rootLegacyBlank,
+      meta: activeMetaDoc(["session: coordinator · agy · host:/repo · thread-legacy-blank"]),
+      state: [
+        "# State",
+        "",
+        "## 当前有效约束",
+        "",
+        "- 目标: 旧模板目标",
+        "- 有效边界与来源: （仅填写用户明确指示、硬约束与原始出处/日志行号；空白模板、转述与日志本身不构成授权）",
+        "- 可变手段: （执行者在授权边界内可自主调整的诊断、实现与筛选方法，以及这些筛选不能替代的最终验收）",
+        "- 开放决定: （待新证据或用户拍板的事项；若涉及授权变化须明确标出）",
+        "- 目标缺口（开放式优化必填，否则留空）: （当前实测 p50/p95 与主导硬件下界/目标的差距、非计算占比与剩余最强候选；单波次打勾不自动清零，仅达标或实证见底后清空）",
+        "- 下一步及变盘条件: （什么新证据会改变下一步，哪些无依赖工作可并行推进）",
+        "",
+      ].join("\n"),
+    });
+    const legacyBlankRes = await readLongTaskContext({
+      root: rootLegacyBlank,
+      helper: stateReaderHelper,
+      threadId: "thread-legacy-blank",
+      signal,
+    });
+    expect(legacyBlankRes).toEqual({ status: "unavailable" });
+
+    // 2b. Legacy 6-line template with one filled hard boundary -> bound cleanly.
+    const rootLegacyFilled = NodePath.join(tmp, "root-legacy-filled");
+    await createTaskFixture({
+      root: rootLegacyFilled,
+      meta: activeMetaDoc(["session: coordinator · agy · host:/repo · thread-legacy-filled"]),
+      state: [
+        "# State",
+        "",
+        "## 当前有效约束",
+        "",
+        "- 目标: 旧模板目标",
+        "- 有效边界与来源: 严禁修改生产服务配置（log.md:10）",
+        "- 可变手段: （执行者在授权边界内可自主调整的诊断、实现与筛选方法，以及这些筛选不能替代的最终验收）",
+        "- 开放决定: （待新证据或用户拍板的事项；若涉及授权变化须明确标出）",
+        "- 目标缺口（开放式优化必填，否则留空）: （当前实测 p50/p95 与主导硬件下界/目标的差距、非计算占比与剩余最强候选；单波次打勾不自动清零，仅达标或实证见底后清空）",
+        "- 下一步及变盘条件: （什么新证据会改变下一步，哪些无依赖工作可并行推进）",
+        "",
+      ].join("\n"),
+    });
+    const legacyFilledRes = await readLongTaskContext({
+      root: rootLegacyFilled,
+      helper: stateReaderHelper,
+      threadId: "thread-legacy-filled",
+      signal,
+    });
+    expect(legacyFilledRes.status).toBe("bound");
+    if (legacyFilledRes.status === "bound") {
+      expect(legacyFilledRes.text).toContain("严禁修改生产服务配置");
+    }
+
+    // 3. New task-state.sh template with filled hard boundary -> bound, and contentVersion stays
+    //    invariant when ONLY the lower live-status section and file mtime change.
+    const rootNewFilled = NodePath.join(tmp, "root-new-filled");
+    const filledHead = [
+      "# State",
+      "",
+      "## 当前有效约束",
+      "",
+      "- 目标与验收: 解耦稳定锚点与瞬态信号",
+      "- 不可动硬边界与出处: 严禁推送远端，禁止改动 Antigravity cue（log.md:42）",
+      "- 开放决定（影响目标或授权）: （仅留待用户拍板事项；可变手段、目标缺口与在途现场见下方按需读取章节）",
+      "",
+      "## 实时现场（标注时效）",
+      "",
+    ];
+    const fixture = await createTaskFixture({
+      root: rootNewFilled,
+      meta: activeMetaDoc(["session: coordinator · agy · host:/repo · thread-new-filled"]),
+      state: [...filledHead, "- 进展: 第一轮核实"].join("\n"),
+    });
+    const t1 = new Date("2026-12-16T08:00:00.000Z");
+    await NodeFSP.utimes(fixture.statePath, t1, t1);
+    const first = await readLongTaskContext({
+      root: rootNewFilled,
+      helper: stateReaderHelper,
+      threadId: "thread-new-filled",
+      signal,
+    });
+    expect(first.status).toBe("bound");
+    if (first.status !== "bound") return;
+    expect(first.text).toContain("严禁推送远端");
+    expect(first.contentVersion).toBeTruthy();
+
+    // Update ONLY lower section + advance mtime -> text and contentVersion MUST stay identical.
+    await NodeFSP.writeFile(
+      fixture.statePath,
+      [...filledHead, "- 进展: 第二轮实时现场更新", "- 在途作业: vitest running"].join("\n"),
+      "utf8",
+    );
+    const t2 = new Date("2026-12-16T08:05:00.000Z");
+    await NodeFSP.utimes(fixture.statePath, t2, t2);
+    const second = await readLongTaskContext({
+      root: rootNewFilled,
+      helper: stateReaderHelper,
+      threadId: "thread-new-filled",
+      signal,
+    });
+    expect(second.status).toBe("bound");
+    if (second.status !== "bound") return;
+    expect(second.updatedAt).not.toBe(first.updatedAt);
+    expect(second.contentVersion).toBe(first.contentVersion);
+    expect(second.text).toBe(first.text);
+
+    // Update semantic constraints section -> contentVersion MUST change.
+    await NodeFSP.writeFile(
+      fixture.statePath,
+      [
+        "# State",
+        "",
+        "## 当前有效约束",
+        "",
+        "- 目标与验收: 解耦稳定锚点与瞬态信号",
+        "- 不可动硬边界与出处: 严禁推送远端，新增 16 KiB 锚点优先保证（log.md:55）",
+        "- 开放决定（影响目标或授权）: 待用户确认是否裁剪旧提示",
+        "",
+        "## 实时现场（标注时效）",
+        "",
+        "- 进展: 第三轮",
+      ].join("\n"),
+      "utf8",
+    );
+    const t3 = new Date("2026-12-16T08:10:00.000Z");
+    await NodeFSP.utimes(fixture.statePath, t3, t3);
+    const third = await readLongTaskContext({
+      root: rootNewFilled,
+      helper: stateReaderHelper,
+      threadId: "thread-new-filled",
+      signal,
+    });
+    expect(third.status).toBe("bound");
+    if (third.status !== "bound") return;
+    expect(third.contentVersion).not.toBe(first.contentVersion);
+    expect(third.text).toContain("16 KiB 锚点优先保证");
+  });
 });

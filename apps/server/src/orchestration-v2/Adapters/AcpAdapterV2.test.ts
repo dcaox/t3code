@@ -10371,6 +10371,112 @@ describe("AcpAdapterV2", () => {
         });
         assert.notInclude(afterPostCompactTurn.prompt, "external_mcp_app_item-1");
 
+        // Stable task anchors (`delivery: "anchor"`) deduplicate on unchanged turns, resend on change/compaction,
+        // and prune retired chunk keys when chunk count shrinks or task unbinds, while transient signals stay per-turn.
+        const runCustomAppContextTurn = (
+          text: string,
+          appContext: ProviderAdapter.ProviderAdapterV2TurnInput["appContext"],
+        ) =>
+          Effect.gen(function* () {
+            ordinal += 1;
+            yield* runtime.startTurn({
+              ...makeTurnInput({
+                threadId,
+                providerThread,
+                instanceId,
+                runtimePolicy,
+                now: yield* DateTime.now,
+                ordinal,
+                messageText: text,
+              }),
+              ...(appContext === undefined ? {} : { appContext }),
+            });
+            yield* runtime.events.pipe(
+              Stream.takeUntil((event) => event.type === "turn.terminal"),
+              Stream.runDrain,
+            );
+            return prompts.at(-1) ?? "";
+          });
+
+        const anchorInitial = yield* runCustomAppContextTurn("Anchor turn 1", [
+          { key: "t3_current_task_0", text: "Chunk 0 v1", delivery: "anchor" },
+          { key: "t3_current_task_1", text: "Chunk 1 v1", delivery: "anchor" },
+          { key: "t3_task_signal", text: "Signal 1", delivery: "current" },
+        ]);
+        assert.include(
+          anchorInitial,
+          "<external_t3_current_task_0>Chunk 0 v1</external_t3_current_task_0>",
+        );
+        assert.include(
+          anchorInitial,
+          "<external_t3_current_task_1>Chunk 1 v1</external_t3_current_task_1>",
+        );
+        assert.include(
+          anchorInitial,
+          "<external_t3_task_signal>Signal 1</external_t3_task_signal>",
+        );
+
+        // Unchanged anchor is NOT resent; new transient signal IS sent.
+        const anchorDedup = yield* runCustomAppContextTurn("Anchor turn 2", [
+          { key: "t3_current_task_0", text: "Chunk 0 v1", delivery: "anchor" },
+          { key: "t3_current_task_1", text: "Chunk 1 v1", delivery: "anchor" },
+          { key: "t3_task_signal", text: "Signal 2", delivery: "current" },
+        ]);
+        assert.notInclude(anchorDedup, "external_t3_current_task_0");
+        assert.notInclude(anchorDedup, "external_t3_current_task_1");
+        assert.include(anchorDedup, "<external_t3_task_signal>Signal 2</external_t3_task_signal>");
+
+        // Chunk shrink (2 -> 1): retired t3_current_task_1 is pruned from deliveredAppContext.
+        const anchorShrunk = yield* runCustomAppContextTurn("Anchor turn 3", [
+          { key: "t3_current_task_0", text: "Chunk 0 v1", delivery: "anchor" },
+          { key: "t3_task_signal", text: "Shrink notice", delivery: "current" },
+        ]);
+        assert.notInclude(anchorShrunk, "external_t3_current_task_0");
+        assert.include(
+          anchorShrunk,
+          "<external_t3_task_signal>Shrink notice</external_t3_task_signal>",
+        );
+
+        // Re-adding the exact same Chunk 1 v1 MUST resend it (proving shrink pruned the retired key).
+        const anchorReexpanded = yield* runCustomAppContextTurn("Anchor turn 4", [
+          { key: "t3_current_task_0", text: "Chunk 0 v1", delivery: "anchor" },
+          { key: "t3_current_task_1", text: "Chunk 1 v1", delivery: "anchor" },
+        ]);
+        assert.notInclude(anchorReexpanded, "external_t3_current_task_0");
+        assert.include(
+          anchorReexpanded,
+          "<external_t3_current_task_1>Chunk 1 v1</external_t3_current_task_1>",
+        );
+
+        // Unbind (no t3_current_task_* entries) prunes all task anchors; re-binding resends them.
+        const anchorUnbound = yield* runCustomAppContextTurn("Anchor turn 5", undefined);
+        assert.notInclude(anchorUnbound, "external_t3_current_task_");
+        const anchorRebound = yield* runCustomAppContextTurn("Anchor turn 6", [
+          { key: "t3_current_task_0", text: "Chunk 0 v1", delivery: "anchor" },
+        ]);
+        assert.include(
+          anchorRebound,
+          "<external_t3_current_task_0>Chunk 0 v1</external_t3_current_task_0>",
+        );
+
+        // Compaction clears delivered anchors so unchanged anchor resends once.
+        yield* sessionUpdateHandler!({
+          sessionId,
+          update: {
+            sessionUpdate: "compaction_update",
+            compactionId: "compact-anchor-context",
+            status: "completed",
+          },
+        });
+        const anchorPostCompact = yield* runCustomAppContextTurn("Anchor turn 7", [
+          { key: "t3_current_task_0", text: "Chunk 0 v1", delivery: "anchor" },
+        ]);
+        assert.include(
+          anchorPostCompact,
+          "<external_t3_current_task_0>Chunk 0 v1</external_t3_current_task_0>",
+        );
+        assert.notInclude(anchorPostCompact, "t3_task_signal");
+
         // Runtime restart clears delivered appContext even when resuming the same session id.
         const restartStarted = yield* Deferred.make<void>();
         const restartGate = yield* Deferred.make<EffectAcpSchema.PromptResponse>();

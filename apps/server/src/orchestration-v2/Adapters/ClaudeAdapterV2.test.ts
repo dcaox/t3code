@@ -6743,6 +6743,162 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     }).pipe(Effect.provide(layerAdapterTest)),
   );
 
+  it.effect(
+    "deduplicates task anchors across turns, sends transient signals per turn, prunes retired chunks/unbinds, and re-anchors after compaction",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makeWakeHarnessWithOptions({
+          close: (sdkMessages) => Queue.shutdown(sdkMessages),
+          freshQueueOnReopen: true,
+        });
+        const lastOffered = () => {
+          const content = harness.offeredMessages.at(-1)?.message.content;
+          return typeof content === "string"
+            ? content
+            : (content ?? []).map((block) => (block.type === "text" ? block.text : "")).join("\n");
+        };
+        const runTurn = Effect.fnUntraced(function* (
+          ordinal: number,
+          appContext: ProviderAdapter.ProviderAdapterV2TurnInput["appContext"],
+        ) {
+          yield* harness.runtime.startTurn({
+            ...makeClaudeTestTurnInput({
+              threadId: harness.threadId,
+              providerThread: harness.providerThread,
+              now: yield* DateTime.now,
+              attemptId: RunAttemptId.make(`task-anchor-${ordinal}`),
+              providerTurnOrdinal: ordinal,
+              text: `Turn ${ordinal}`,
+              attachments: [],
+            }),
+            ...(appContext === undefined ? {} : { appContext }),
+          });
+          return lastOffered();
+        });
+        const steer = Effect.fnUntraced(function* (
+          ordinal: number,
+          appContext: ProviderAdapter.ProviderAdapterV2TurnInput["appContext"],
+        ) {
+          const attemptId = `task-anchor-${ordinal}`;
+          yield* harness.runtime.steerTurn({
+            threadId: harness.threadId,
+            runId: RunId.make(`run-${attemptId}`),
+            providerThread: harness.providerThread,
+            providerTurnId: (yield* IdAllocator.IdAllocatorV2).derive.providerTurn({
+              driver: ClaudeAdapterV2.CLAUDE_PROVIDER,
+              nativeTurnId: `turn:${attemptId}`,
+            }),
+            message: {
+              createdBy: "user",
+              creationSource: "web",
+              messageId: MessageId.make(`steer-${attemptId}-${harness.offeredMessages.length}`),
+              text: "Steer check",
+              attachments: [],
+            },
+            ...(appContext === undefined ? {} : { appContext }),
+          });
+          return lastOffered();
+        });
+        const finishTurn = Effect.fnUntraced(function* (ordinal: number) {
+          yield* harness.offerAndWait(
+            makeResultFrame({ uuid: `task-anchor-result-${ordinal}`, result: "Done." }),
+          );
+          yield* Queue.take(harness.terminalReceipts);
+        });
+
+        // Turn 1: sends both anchor chunks and transient signal.
+        const turn1 = yield* runTurn(1, [
+          { key: "t3_current_task_0", text: "Anchor 0 v1", delivery: "anchor" },
+          { key: "t3_current_task_1", text: "Anchor 1 v1", delivery: "anchor" },
+          { key: "t3_task_signal", text: "Signal 1", delivery: "current" },
+        ]);
+        assert.include(
+          turn1,
+          "<external_t3_current_task_0>Anchor 0 v1</external_t3_current_task_0>",
+        );
+        assert.include(
+          turn1,
+          "<external_t3_current_task_1>Anchor 1 v1</external_t3_current_task_1>",
+        );
+        assert.include(turn1, "<external_t3_task_signal>Signal 1</external_t3_task_signal>");
+        yield* finishTurn(1);
+
+        // Turn 2: unchanged anchors deduplicated; transient signal delivered fresh on both start and steer.
+        const turn2 = yield* runTurn(2, [
+          { key: "t3_current_task_0", text: "Anchor 0 v1", delivery: "anchor" },
+          { key: "t3_current_task_1", text: "Anchor 1 v1", delivery: "anchor" },
+          { key: "t3_task_signal", text: "Signal 2", delivery: "current" },
+        ]);
+        assert.notInclude(turn2, "external_t3_current_task_0");
+        assert.notInclude(turn2, "external_t3_current_task_1");
+        assert.include(turn2, "<external_t3_task_signal>Signal 2</external_t3_task_signal>");
+
+        const steer2 = yield* steer(2, [
+          { key: "t3_current_task_0", text: "Anchor 0 v1", delivery: "anchor" },
+          { key: "t3_current_task_1", text: "Anchor 1 v1", delivery: "anchor" },
+          { key: "t3_task_signal", text: "Steer Signal", delivery: "current" },
+        ]);
+        assert.notInclude(steer2, "external_t3_current_task_0");
+        assert.notInclude(steer2, "external_t3_current_task_1");
+        assert.include(steer2, "<external_t3_task_signal>Steer Signal</external_t3_task_signal>");
+        yield* finishTurn(2);
+
+        // Turn 3: chunk shrinks 2 -> 1 -> t3_current_task_1 pruned while Anchor 0 v1 stays deduplicated.
+        const turn3 = yield* runTurn(3, [
+          { key: "t3_current_task_0", text: "Anchor 0 v1", delivery: "anchor" },
+          { key: "t3_task_signal", text: "Chunk shrunk", delivery: "current" },
+        ]);
+        assert.notInclude(turn3, "external_t3_current_task_0");
+        assert.include(turn3, "<external_t3_task_signal>Chunk shrunk</external_t3_task_signal>");
+        yield* finishTurn(3);
+
+        // Turn 4: re-adding identical Anchor 1 v1 resends it (proving shrink pruned the retired key).
+        const turn4 = yield* runTurn(4, [
+          { key: "t3_current_task_0", text: "Anchor 0 v1", delivery: "anchor" },
+          { key: "t3_current_task_1", text: "Anchor 1 v1", delivery: "anchor" },
+        ]);
+        assert.notInclude(turn4, "external_t3_current_task_0");
+        assert.include(
+          turn4,
+          "<external_t3_current_task_1>Anchor 1 v1</external_t3_current_task_1>",
+        );
+        yield* finishTurn(4);
+
+        // Turn 5: silent unbind (empty appContext) prunes all task anchors.
+        const turn5 = yield* runTurn(5, undefined);
+        assert.notInclude(turn5, "external_t3_current_task_");
+        yield* finishTurn(5);
+
+        // Turn 6: re-binding identical Anchor 0 v1 resends it; compaction clears it so Turn 7 resends it again.
+        const turn6 = yield* runTurn(6, [
+          { key: "t3_current_task_0", text: "Anchor 0 v1", delivery: "anchor" },
+        ]);
+        assert.include(
+          turn6,
+          "<external_t3_current_task_0>Anchor 0 v1</external_t3_current_task_0>",
+        );
+        yield* harness.offerAndWait(
+          claudeSdkFrame({
+            type: "system",
+            subtype: "compact_boundary",
+            compact_metadata: { trigger: "auto", pre_tokens: 1500, post_tokens: 400 },
+            uuid: "00000000-0000-4000-8000-000000099901",
+            session_id: WAKE_NATIVE_SESSION,
+          }),
+        );
+        yield* finishTurn(6);
+
+        const turn7 = yield* runTurn(7, [
+          { key: "t3_current_task_0", text: "Anchor 0 v1", delivery: "anchor" },
+        ]);
+        assert.include(
+          turn7,
+          "<external_t3_current_task_0>Anchor 0 v1</external_t3_current_task_0>",
+        );
+        assert.notInclude(turn7, "external_t3_task_signal");
+      }).pipe(Effect.provide(layerAdapterTest)),
+  );
+
   it.effect("sends the model id Claude Code reported for the selected catalog model", () =>
     Effect.scoped(
       Effect.gen(function* () {

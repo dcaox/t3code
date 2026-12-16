@@ -214,12 +214,55 @@ function unsentAcpAppContext(
   );
 }
 
+const CURRENT_TASK_APP_CONTEXT_KEY_PREFIX = "t3_current_task_";
+
+function isPersistentAcpAppContextEntry(entry: AcpAppContextEntry): boolean {
+  return entry.delivery !== "current";
+}
+
+function persistentAcpAppContext(
+  appContext: ProviderAdapter.ProviderAdapterV2TurnInput["appContext"],
+): ReadonlyArray<AcpAppContextEntry> | undefined {
+  if (appContext === undefined) return undefined;
+  const persistent = appContext.filter(isPersistentAcpAppContextEntry);
+  return persistent.length > 0 ? persistent : undefined;
+}
+
+function retiredAcpTaskAppContextKeys(
+  seen: ReadonlyMap<string, string> | undefined,
+  appContext: ProviderAdapter.ProviderAdapterV2TurnInput["appContext"],
+  skip: boolean,
+): ReadonlyArray<string> {
+  if (skip || seen === undefined || seen.size === 0) return [];
+  const activeTaskKeys = new Set(
+    (appContext ?? [])
+      .filter(
+        (entry) =>
+          isPersistentAcpAppContextEntry(entry) &&
+          entry.key.startsWith(CURRENT_TASK_APP_CONTEXT_KEY_PREFIX),
+      )
+      .map((entry) => entry.key),
+  );
+  const retired: Array<string> = [];
+  for (const key of seen.keys()) {
+    if (key.startsWith(CURRENT_TASK_APP_CONTEXT_KEY_PREFIX) && !activeTaskKeys.has(key)) {
+      retired.push(key);
+    }
+  }
+  return retired;
+}
+
 function mergeAcpAppContext(
   base: ReadonlyMap<string, string> | undefined,
   entries: ReadonlyArray<AcpAppContextEntry>,
+  retiredKeys: ReadonlyArray<string> = [],
 ): ReadonlyMap<string, string> {
   const merged = new Map(base);
+  for (const key of retiredKeys) {
+    merged.delete(key);
+  }
   for (const entry of entries) {
+    if (!isPersistentAcpAppContextEntry(entry)) continue;
     merged.set(entry.key, entry.text);
   }
   return merged;
@@ -11873,6 +11916,11 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             deliveredContext,
             isNativeSlashCommand,
           );
+          const retiredAppContextKeys = retiredAcpTaskAppContextKeys(
+            deliveredContext,
+            turnInput.appContext,
+            isNativeSlashCommand,
+          );
           const instructions = yield* assembleSessionPromptInstructions({
             turnInput,
             sessionId,
@@ -11925,6 +11973,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             instructionState: instructions.instructionState,
             runtimeInstructions: instructions.runtimeInstructions,
             appContextEntries,
+            retiredAppContextKeys,
             compactionMarker,
             compactionEpoch,
           };
@@ -11961,11 +12010,14 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         const commitAcpAppContext = Effect.fnUntraced(function* (input: {
           readonly context: ActiveAcpTurn;
           readonly entries: ReadonlyArray<AcpAppContextEntry>;
+          readonly retiredKeys?: ReadonlyArray<string>;
           readonly compactionMarker: symbol | undefined;
           readonly compactionEpoch: number;
           readonly sequence: number;
         }) {
-          if (input.entries.length === 0) return;
+          const persistentEntries = input.entries.filter(isPersistentAcpAppContextEntry);
+          const retiredKeys = input.retiredKeys ?? [];
+          if (persistentEntries.length === 0 && retiredKeys.length === 0) return;
           if (
             ((yield* Ref.get(compactionEpochs)).get(input.context.nativeThreadId) ?? 0) !==
               input.compactionEpoch ||
@@ -11974,19 +12026,29 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           ) {
             return;
           }
-          const freshEntries = input.entries.filter(
+          const freshEntries = persistentEntries.filter(
             (entry) =>
               (input.context.appContextCommittedSequence.get(entry.key) ?? 0) < input.sequence,
           );
-          if (freshEntries.length === 0) return;
+          const freshRetiredKeys = retiredKeys.filter(
+            (key) => (input.context.appContextCommittedSequence.get(key) ?? 0) < input.sequence,
+          );
+          if (freshEntries.length === 0 && freshRetiredKeys.length === 0) return;
           for (const entry of freshEntries) {
             input.context.appContextCommittedSequence.set(entry.key, input.sequence);
+          }
+          for (const key of freshRetiredKeys) {
+            input.context.appContextCommittedSequence.set(key, input.sequence);
           }
           yield* Ref.update(deliveredAppContext, (current) => {
             const updated = new Map(current);
             updated.set(
               input.context.nativeThreadId,
-              mergeAcpAppContext(current.get(input.context.nativeThreadId), freshEntries),
+              mergeAcpAppContext(
+                current.get(input.context.nativeThreadId),
+                freshEntries,
+                freshRetiredKeys,
+              ),
             );
             return updated;
           });
@@ -12008,6 +12070,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             readonly appContext?:
               | {
                   readonly entries: ReadonlyArray<AcpAppContextEntry>;
+                  readonly retiredKeys: ReadonlyArray<string>;
                   readonly offered: ReadonlyMap<string, string> | undefined;
                   readonly before: ReadonlyMap<string, string> | undefined;
                   readonly compactionMarker: symbol | undefined;
@@ -12096,6 +12159,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                         yield* commitAcpAppContext({
                           context,
                           entries: settle.appContext.entries,
+                          retiredKeys: settle.appContext.retiredKeys,
                           compactionMarker: settle.appContext.compactionMarker,
                           compactionEpoch: settle.appContext.compactionEpoch,
                           sequence: settle.appContext.sequence,
@@ -12527,7 +12591,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   : undefined,
               appContextOffered:
                 promptParts !== null &&
-                promptParts.appContextEntries.length > 0 &&
+                (promptParts.appContextEntries.some(isPersistentAcpAppContextEntry) ||
+                  promptParts.retiredAppContextKeys.length > 0) &&
                 ((yield* Ref.get(compactionEpochs)).get(requestedSessionId) ?? 0) ===
                   promptParts.compactionEpoch &&
                 (yield* Ref.get(compactionMarkers)).get(requestedSessionId) ===
@@ -12535,9 +12600,10 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   ? mergeAcpAppContext(
                       (yield* Ref.get(deliveredAppContext)).get(requestedSessionId),
                       promptParts.appContextEntries,
+                      promptParts.retiredAppContextKeys,
                     )
                   : undefined,
-              latestAppContext: turnInput.appContext,
+              latestAppContext: persistentAcpAppContext(turnInput.appContext),
               appContextCommittedSequence: new Map(),
               appContextSequence: 0,
               user: { current: null, nextSegment: 0, closedNamedSegments: new Map() },
@@ -12798,9 +12864,12 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               ? flavor.compactSession
               : undefined;
             const initialAppContext =
-              promptParts !== null && promptParts.appContextEntries.length > 0
+              promptParts !== null &&
+              (promptParts.appContextEntries.some(isPersistentAcpAppContextEntry) ||
+                promptParts.retiredAppContextKeys.length > 0)
                 ? {
                     entries: promptParts.appContextEntries,
+                    retiredKeys: promptParts.retiredAppContextKeys,
                     offered: context.appContextOffered,
                     before: undefined,
                     compactionMarker: promptParts.compactionMarker,
@@ -12928,7 +12997,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 Effect.gen(function* () {
                   if (context.finalized || context.interrupted) return false;
                   if (options.isAutomaticRecovery !== true) {
-                    context.latestAppContext = turnInput.appContext;
+                    context.latestAppContext = persistentAcpAppContext(turnInput.appContext);
                   }
                   yield* syncNativeContextVersion(context.nativeThreadId);
                   const compactionMarker = (yield* Ref.get(compactionMarkers)).get(
@@ -12951,12 +13020,13 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   const seenAppContext =
                     context.appContextOffered ??
                     (yield* Ref.get(deliveredAppContext)).get(context.nativeThreadId);
-                  // Automatic recovery only restores the latest turn appContext after compaction;
-                  // ordinary non-compaction recovery keeps its bare `continue` payload.
+                  // Automatic recovery only restores persistent turn appContext after compaction;
+                  // transient signals are never replayed, and ordinary non-compaction recovery
+                  // keeps its bare `continue` payload.
                   const effectiveAppContext =
                     options.isAutomaticRecovery === true
                       ? compactionMarker !== undefined
-                        ? context.latestAppContext
+                        ? persistentAcpAppContext(context.latestAppContext)
                         : undefined
                       : turnInput.appContext;
                   const appContextEntries = unsentAcpAppContext(
@@ -12964,16 +13034,24 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     seenAppContext,
                     isNativeSlashCommand,
                   );
+                  const retiredAppContextKeys = retiredAcpTaskAppContextKeys(
+                    seenAppContext,
+                    effectiveAppContext,
+                    options.isAutomaticRecovery === true || isNativeSlashCommand,
+                  );
+                  const hasPersistentAppContextChange =
+                    appContextEntries.some(isPersistentAcpAppContextEntry) ||
+                    retiredAppContextKeys.length > 0;
                   const appContextBefore = context.appContextOffered;
-                  const appContextOffered =
-                    appContextEntries.length === 0
-                      ? undefined
-                      : mergeAcpAppContext(seenAppContext, appContextEntries);
+                  const appContextOffered = !hasPersistentAppContextChange
+                    ? undefined
+                    : mergeAcpAppContext(seenAppContext, appContextEntries, retiredAppContextKeys);
                   const steerAppContext =
                     appContextOffered === undefined
                       ? undefined
                       : {
                           entries: appContextEntries,
+                          retiredKeys: retiredAppContextKeys,
                           offered: appContextOffered,
                           before: appContextBefore,
                           compactionMarker,
@@ -13553,7 +13631,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               });
               const images = yield* imageAttachmentBlocks(turnInput.message.attachments);
               const isNativeSlashCommand = turnInput.message.text.trimStart().startsWith("/");
-              context.latestAppContext = turnInput.appContext;
+              context.latestAppContext = persistentAcpAppContext(turnInput.appContext);
               yield* syncNativeContextVersion(context.nativeThreadId);
               const compactionMarker = (yield* Ref.get(compactionMarkers)).get(
                 context.nativeThreadId,
@@ -13568,14 +13646,23 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 seenAppContext,
                 isNativeSlashCommand,
               );
+              const retiredAppContextKeys = retiredAcpTaskAppContextKeys(
+                seenAppContext,
+                turnInput.appContext,
+                isNativeSlashCommand,
+              );
+              const hasPersistentAppContextChange =
+                appContextEntries.some(isPersistentAcpAppContextEntry) ||
+                retiredAppContextKeys.length > 0;
               const steerText =
                 appContextEntries.length === 0
                   ? text
                   : text.length > 0
                     ? `${appContextEntries.map(formatAcpAppContextEntry).join("\n")}\n\n${text}`
                     : appContextEntries.map(formatAcpAppContextEntry).join("\n");
-              const appContextSequence =
-                appContextEntries.length === 0 ? 0 : ++context.appContextSequence;
+              const appContextSequence = !hasPersistentAppContextChange
+                ? 0
+                : ++context.appContextSequence;
               const steerId = yield* steering.send(
                 runtime,
                 context.nativeThreadId,
@@ -13604,7 +13691,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               }
               if (
                 steerConfirmed &&
-                appContextEntries.length > 0 &&
+                hasPersistentAppContextChange &&
                 !context.interrupted &&
                 ((yield* Ref.get(compactionEpochs)).get(context.nativeThreadId) ?? 0) ===
                   compactionEpoch &&
@@ -13614,10 +13701,12 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   context.appContextOffered ??
                     (yield* Ref.get(deliveredAppContext)).get(context.nativeThreadId),
                   appContextEntries,
+                  retiredAppContextKeys,
                 );
                 yield* commitAcpAppContext({
                   context,
                   entries: appContextEntries,
+                  retiredKeys: retiredAppContextKeys,
                   compactionMarker,
                   compactionEpoch,
                   sequence: appContextSequence,

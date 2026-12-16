@@ -613,8 +613,15 @@ export interface ProviderAdapterV2TurnInput {
   readonly appContext?: ReadonlyArray<{
     readonly key: string;
     readonly text: string;
-    /** Only server-generated task snapshots travel on each eligible prompt, even after silent compaction. */
-    readonly delivery?: "current";
+    /**
+     * - `"anchor"`: persistent server-generated task anchor (`t3_current_task_*`), deduplicated
+     *   across unchanged turns and restored after compaction.
+     * - `"current"`: transient per-turn signal (`t3_task_signal`), delivered on this turn only
+     *   and never cached or replayed after compaction.
+     * - `undefined`: ordinary MCP app note; deduplicated, compaction-restorable, and excluded
+     *   from `withCurrentTaskSnapshot`.
+     */
+    readonly delivery?: "current" | "anchor";
     /** ISO time the note was last set, so a resent note reads as earlier state, not news. */
     readonly updatedAt?: string;
   }>;
@@ -649,7 +656,9 @@ export function withCurrentTaskSnapshot(
 ): string {
   const text = input.message.text;
   if (text.trimStart().startsWith("/")) return text;
-  const notes = input.appContext?.filter((entry) => entry.delivery === "current");
+  const notes = input.appContext?.filter(
+    (entry) => entry.delivery === "anchor" || entry.delivery === "current",
+  );
   if (!notes?.length) return text;
   return [
     ...notes.map((note) => `<external_${note.key}>${note.text}</external_${note.key}>`),

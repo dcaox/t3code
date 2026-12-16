@@ -3858,14 +3858,44 @@ const reserveClaudePdfBudget = (
 
 type ClaudeAppContext = NonNullable<ProviderAdapter.ProviderAdapterV2TurnInput["appContext"]>;
 
+const CLAUDE_CURRENT_TASK_APP_CONTEXT_KEY_PREFIX = "t3_current_task_";
+
+const isPersistentClaudeAppContextEntry = (entry: ClaudeAppContext[number]): boolean =>
+  entry.delivery !== "current";
+
 // Digests keep the persisted record of delivered notes small; notes can be 16 KiB each.
+// Transient ("current") entries are excluded so they are never persisted across turns.
 const claudeAppContextDigests = (appContext: ClaudeAppContext): ReadonlyMap<string, string> =>
   new Map(
-    appContext.map((entry) => [
-      entry.key,
-      NodeCrypto.createHash("sha256").update(entry.text).digest("base64url"),
-    ]),
+    appContext
+      .filter(isPersistentClaudeAppContextEntry)
+      .map((entry) => [
+        entry.key,
+        NodeCrypto.createHash("sha256").update(entry.text).digest("base64url"),
+      ]),
   );
+
+const hasRetiredClaudeTaskAppContextKeys = (
+  seen: ReadonlyMap<string, string> | undefined,
+  appContext: ClaudeAppContext,
+): boolean => {
+  if (seen === undefined || seen.size === 0) return false;
+  const activeTaskKeys = new Set(
+    appContext
+      .filter(
+        (entry) =>
+          isPersistentClaudeAppContextEntry(entry) &&
+          entry.key.startsWith(CLAUDE_CURRENT_TASK_APP_CONTEXT_KEY_PREFIX),
+      )
+      .map((entry) => entry.key),
+  );
+  for (const key of seen.keys()) {
+    if (key.startsWith(CLAUDE_CURRENT_TASK_APP_CONTEXT_KEY_PREFIX) && !activeTaskKeys.has(key)) {
+      return true;
+    }
+  }
+  return false;
+};
 
 const unseenClaudeAppContext = (
   appContext: ClaudeAppContext,
@@ -3873,7 +3903,8 @@ const unseenClaudeAppContext = (
 ): ClaudeAppContext => {
   const digests = claudeAppContextDigests(appContext);
   return appContext.filter(
-    (entry) => entry.delivery === "current" || seen?.get(entry.key) !== digests.get(entry.key),
+    (entry) =>
+      !isPersistentClaudeAppContextEntry(entry) || seen?.get(entry.key) !== digests.get(entry.key),
   );
 };
 
@@ -15837,6 +15868,11 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             );
             const appContext = turnInput.appContext ?? [];
             const delivered = deliveredAppContext.get(nativeThreadId);
+            const appContextRetired =
+              promptUuid !== null &&
+              !turnInput.resume &&
+              !promptText.startsWith("/") &&
+              hasRetiredClaudeTaskAppContextKeys(delivered, appContext);
             let appContextSent = false;
             const userMessage =
               promptUuid === null
@@ -16065,7 +16101,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               if (offerCommitted) return;
               offerCommitted = true;
               pdfReservation.commit();
-              if (appContextSent) {
+              if (appContextSent || appContextRetired) {
                 context.appContextOffered = claudeAppContextDigests(appContext);
               }
             };
@@ -16530,8 +16566,15 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             // `offer` may call this twice; a second call must not restore notes compaction cleared.
             let offerCommitted = false;
             const appContextBefore = currentTurn.appContextOffered;
-            const appContextOffered =
-              userMessage === steerMessage ? undefined : claudeAppContextDigests(appContext);
+            const isSlashSteer =
+              typeof steerMessage.message.content === "string" &&
+              steerMessage.message.content.startsWith("/");
+            const appContextChanged =
+              userMessage !== steerMessage ||
+              (!isSlashSteer && hasRetiredClaudeTaskAppContextKeys(seenAppContext, appContext));
+            const appContextOffered = appContextChanged
+              ? claudeAppContextDigests(appContext)
+              : undefined;
             const commitOffer = () => {
               if (offerCommitted) return;
               offerCommitted = true;

@@ -130,14 +130,25 @@ it.effect(
         assert.notInclude(rendered, "other app");
         assert.ok(rendered.endsWith(input.message.text));
       }
-      result = { ...bound, text: "已撤回", updatedAt: "2026-12-15T07:00:00.000Z" };
+      result = {
+        ...bound,
+        text: "已撤回",
+        contentVersion: "ver-2",
+        updatedAt: "2026-12-15T07:00:00.000Z",
+      };
       const changed = withCurrentTaskSnapshot(yield* on("pi", input));
-      assert.include(changed, "记录有更新");
+      assert.include(changed, "当前有效约束正文有更新");
       assert.notInclude(changed, "32 卡");
+      result = { status: "unavailable" };
+      const unavailable = withCurrentTaskSnapshot(yield* on("pi", input));
+      assert.include(unavailable, "无法确认");
+      assert.notInclude(unavailable, "已撤回");
       result = { status: "none" };
       const withdrawn = withCurrentTaskSnapshot(yield* on("pi", input));
-      assert.include(withdrawn, "无法确认");
+      assert.include(withdrawn, "不再绑定原长任务");
       assert.notInclude(withdrawn, "已撤回");
+      // Once unbound invalidation is emitted, subsequent unbound turns stay silent.
+      assert.strictEqual(yield* on("pi", input), input);
     }),
 );
 
@@ -473,19 +484,29 @@ it.effect(
       const tightOut = yield* on("codex", tightTurn);
       const tightRendered = withCurrentTaskSnapshot(tightOut);
       const tightNoteBytes = tightOut.appContext
-        .filter((n) => n.delivery === "current")
+        .filter((n) => n.delivery === "anchor" || n.delivery === "current")
         .reduce((sum, n) => sum + Buffer.byteLength(n.text), 0);
       assert.isAtMost(tightNoteBytes, MCP_APP_MODEL_CONTEXT_MAX_BYTES);
       assert.include(tightRendered, "核心授权边界_KEEP_ME");
       assert.notInclude(tightRendered, "任务快照超过宿主上下文容量");
       assert.include(tightRendered, "执行反馈");
+      assert.isTrue(
+        tightOut.appContext
+          .filter((n) => n.key.startsWith("t3_current_task_"))
+          .every((n) => n.delivery === "anchor"),
+      );
+      assert.isTrue(
+        tightOut.appContext
+          .filter((n) => n.key.startsWith("t3_task_signal"))
+          .every((n) => n.delivery === "current"),
+      );
 
       // Even at 16,370 B where NO telemetry line fits, core constraints STILL survive intact!
       snapshotText = "核心授权边界_EXTREME\n" + "y".repeat(16_015);
       const extremeOut = yield* on("codex", tightTurn);
       const extremeRendered = withCurrentTaskSnapshot(extremeOut);
       const extremeNoteBytes = extremeOut.appContext
-        .filter((n) => n.delivery === "current")
+        .filter((n) => n.delivery === "anchor" || n.delivery === "current")
         .reduce((sum, n) => sum + Buffer.byteLength(n.text), 0);
       assert.isAtMost(extremeNoteBytes, MCP_APP_MODEL_CONTEXT_MAX_BYTES);
       assert.include(extremeRendered, "核心授权边界_EXTREME");
@@ -503,5 +524,105 @@ it.effect(
       assert.include(onConflictPatrol, "覆盖不完整");
       assert.include(onConflictPatrol, "main 与 coordinator 身份冲突");
       assert.notInclude(onConflictPatrol, "deploy-track");
+    }),
+);
+
+it.effect(
+  "decouples stable semantic anchors from transient signals, ignores mtime-only lower edits, and signals chunk shrink and unbind",
+  () =>
+    Effect.gen(function* () {
+      const longBody = "约束块".repeat(600); // > 4000 bytes UTF-8 -> 2 chunks
+      let result: ReadLongTaskContextResult = {
+        ...bound,
+        text: longBody,
+        contentVersion: "semantic-v1",
+        updatedAt: "2026-12-16T08:00:00.000Z",
+      };
+      const noUpstreamStore = {
+        ...baseStore,
+        getThreadShell: () => Effect.succeed(null),
+      };
+      const on = makeLongTaskContext(noUpstreamStore, enabled, async () => result);
+      const agentTurn = {
+        ...input,
+        message: {
+          ...input.message,
+          createdBy: "agent" as const,
+          creationSource: "server" as const,
+        },
+      };
+
+      // Turn 1: 2 stable anchor chunks (delivery: "anchor"), ZERO transient signal on quiet agent turn.
+      const turn1 = yield* on("codex", agentTurn);
+      const turn1Anchors = turn1.appContext.filter((n) => n.key.startsWith("t3_current_task_"));
+      const turn1Signals = turn1.appContext.filter((n) => n.key.startsWith("t3_task_signal"));
+      assert.equal(turn1Anchors.length, 2);
+      assert.deepEqual(
+        turn1Anchors.map((n) => [n.key, n.delivery]),
+        [
+          ["t3_current_task_0", "anchor"],
+          ["t3_current_task_1", "anchor"],
+        ],
+      );
+      assert.equal(turn1Signals.length, 0);
+      assert.notInclude(turn1Anchors.map((n) => n.text).join(""), "2026-12-16T08:00:00.000Z");
+
+      // Turn 2: lower state.md changed -> updatedAt advances, semantic contentVersion stays identical.
+      // Anchor bytes must be bit-for-bit identical and NO "有更新" transient signal is emitted.
+      result = {
+        ...bound,
+        text: longBody,
+        contentVersion: "semantic-v1",
+        updatedAt: "2026-12-16T09:30:00.000Z",
+      };
+      const turn2 = yield* on("codex", agentTurn);
+      const turn2Anchors = turn2.appContext.filter((n) => n.key.startsWith("t3_current_task_"));
+      const turn2Signals = turn2.appContext.filter((n) => n.key.startsWith("t3_task_signal"));
+      assert.deepEqual(turn2Anchors, turn1Anchors);
+      assert.equal(turn2Signals.length, 0);
+
+      // Turn 3: constraints shorten from 2 chunks to 1 chunk -> explicit retired-chunk invalidation in t3_task_signal.
+      result = {
+        ...bound,
+        text: "精简后的唯一有效约束",
+        contentVersion: "semantic-v2",
+        updatedAt: "2026-12-16T09:35:00.000Z",
+      };
+      const turn3 = yield* on("codex", agentTurn);
+      const turn3Anchors = turn3.appContext.filter((n) => n.key.startsWith("t3_current_task_"));
+      const turn3Signals = turn3.appContext.filter((n) => n.key.startsWith("t3_task_signal"));
+      assert.equal(turn3Anchors.length, 1);
+      assert.equal(turn3Anchors[0]?.key, "t3_current_task_0");
+      assert.equal(turn3Anchors[0]?.delivery, "anchor");
+      assert.equal(turn3Signals.length, 1);
+      assert.equal(turn3Signals[0]?.key, "t3_task_signal");
+      assert.equal(turn3Signals[0]?.delivery, "current");
+      assert.include(turn3Signals[0]?.text ?? "", "由 2 块缩减为 1 块");
+      assert.include(turn3Signals[0]?.text ?? "", "t3_current_task_1");
+
+      // Turn 4: task switch -> explicit task-switch invalidation in t3_task_signal.
+      result = {
+        ...bound,
+        directory: "/test/active/other-task",
+        text: "新任务约束",
+        contentVersion: "other-v1",
+        updatedAt: "2026-12-16T09:40:00.000Z",
+      };
+      const turn4 = yield* on("codex", agentTurn);
+      const turn4Signals = turn4.appContext.filter((n) => n.key.startsWith("t3_task_signal"));
+      assert.equal(turn4Signals.length, 1);
+      assert.include(turn4Signals[0]?.text ?? "", "已切换绑定长任务");
+
+      // Turn 5: unbind -> NO t3_current_task_* anchors, explicit unbind signal in t3_task_signal.
+      result = { status: "none" };
+      const turn5 = yield* on("codex", agentTurn);
+      assert.equal(turn5.appContext.filter((n) => n.key.startsWith("t3_current_task_")).length, 0);
+      const turn5Signals = turn5.appContext.filter((n) => n.key.startsWith("t3_task_signal"));
+      assert.equal(turn5Signals.length, 1);
+      assert.equal(turn5Signals[0]?.delivery, "current");
+      assert.include(turn5Signals[0]?.text ?? "", "不再绑定原长任务");
+
+      // Turn 6: still unbound -> completely silent (input returned unchanged).
+      assert.strictEqual(yield* on("codex", agentTurn), agentTurn);
     }),
 );

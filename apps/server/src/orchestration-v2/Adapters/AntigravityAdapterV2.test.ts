@@ -7026,7 +7026,8 @@ describe("AntigravityAdapterV2 native checkpoint compaction detection", () => {
             messageText: "Turn 1 with snapshot A",
           }),
           appContext: [
-            { key: "t3_current_task_0", text: "Snapshot A", delivery: "current" },
+            { key: "t3_current_task_0", text: "Snapshot A", delivery: "anchor" },
+            { key: "t3_task_signal", text: "Transient alert A", delivery: "current" },
             { key: "mcp_app_item-1", text: "Session A" },
           ],
         });
@@ -7034,6 +7035,10 @@ describe("AntigravityAdapterV2 native checkpoint compaction detection", () => {
         assert.include(
           harness.prompts[0] ?? "",
           "<external_t3_current_task_0>Snapshot A</external_t3_current_task_0>",
+        );
+        assert.include(
+          harness.prompts[0] ?? "",
+          "<external_t3_task_signal>Transient alert A</external_t3_task_signal>",
         );
         const turnStartedEvent = Option.getOrThrow(
           yield* Stream.fromQueue(harness.events).pipe(
@@ -7043,7 +7048,7 @@ describe("AntigravityAdapterV2 native checkpoint compaction detection", () => {
         );
         const providerTurnId = turnStartedEvent.providerTurn.id;
 
-        // Steer supplies updated snapshot B before compaction + 404.
+        // Steer supplies updated snapshot B + transient alert B before compaction + 404.
         yield* harness.session.steerTurn({
           threadId: harness.threadId,
           runId: RunId.make(`run:${harness.threadId}:1`),
@@ -7057,7 +7062,8 @@ describe("AntigravityAdapterV2 native checkpoint compaction detection", () => {
             attachments: [],
           },
           appContext: [
-            { key: "t3_current_task_0", text: "Snapshot B", delivery: "current" },
+            { key: "t3_current_task_0", text: "Snapshot B", delivery: "anchor" },
+            { key: "t3_task_signal", text: "Transient alert B", delivery: "current" },
             { key: "mcp_app_item-1", text: "Session B" },
           ],
         });
@@ -7066,7 +7072,8 @@ describe("AntigravityAdapterV2 native checkpoint compaction detection", () => {
         yield* Deferred.succeed(steerGate, { stopReason: "end_turn" });
         yield* harness.nextTerminal();
 
-        // Prompt 3 is the automatic `continue` recovery: must carry B (never stale A), full instructions, and no human cue.
+        // Prompt 3 is the automatic `continue` recovery: must carry persistent B (never stale A),
+        // full instructions, and NEVER replay transient t3_task_signal or human cue.
         assert.equal(harness.prompts.length, 3);
         const autoRecoveryPrompt = harness.prompts[2] ?? "";
         assert.include(autoRecoveryPrompt, "continue");
@@ -7080,6 +7087,8 @@ describe("AntigravityAdapterV2 native checkpoint compaction detection", () => {
         );
         assert.notInclude(autoRecoveryPrompt, "Snapshot A");
         assert.notInclude(autoRecoveryPrompt, "Session A");
+        assert.notInclude(autoRecoveryPrompt, "t3_task_signal");
+        assert.notInclude(autoRecoveryPrompt, "Transient alert");
         assert.include(autoRecoveryPrompt, "T3 Code interaction mode");
         assert.include(autoRecoveryPrompt, "<runtime_info>");
         assert.notInclude(autoRecoveryPrompt, ANTIGRAVITY_HUMAN_TURN_CUE);
@@ -7116,7 +7125,10 @@ describe("AntigravityAdapterV2 native checkpoint compaction detection", () => {
             ordinal: 1,
             messageText: "Turn 1 no compaction then 404",
           }),
-          appContext: [{ key: "t3_current_task_0", text: "Snapshot A", delivery: "current" }],
+          appContext: [
+            { key: "t3_current_task_0", text: "Snapshot A", delivery: "anchor" },
+            { key: "t3_task_signal", text: "Transient alert", delivery: "current" },
+          ],
         });
         yield* ordinaryHarness.nextTerminal();
         assert.equal(ordinaryHarness.prompts.length, 2);
