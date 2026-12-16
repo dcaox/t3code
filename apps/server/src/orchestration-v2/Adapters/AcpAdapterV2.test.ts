@@ -10943,4 +10943,598 @@ describe("AcpAdapterV2", () => {
         assert.notInclude(prompts.at(-1) ?? "", "external_mcp_app_item-1");
       }).pipe(Effect.provide(layerTest)),
   );
+
+  it.live(
+    "reinjects session context when readSessionContextVersion changes, preserves on failed/cancelled turns, degrades safely on unreadable reads, and coexists with compaction_update",
+    () =>
+      Effect.gen(function* () {
+        const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const selfInvocation = yield* resolveSelfInvocation();
+        const mockAgentPath = yield* bundledMockAgentPath;
+        type RuntimeService = AcpSessionRuntime.AcpSessionRuntime["Service"];
+        let sessionUpdateHandler: Parameters<RuntimeService["handleSessionUpdate"]>[0] | undefined;
+        let currentContextVersion: string | null | undefined = null;
+        const prompts: Array<string> = [];
+        const queuedResponses: Array<EffectAcpSchema.PromptResponse> = [];
+        const instanceId = ProviderInstanceId.make("acp-test-context-version");
+        const threadId = ThreadId.make("thread-acp-context-version");
+        const adapter = yield* makeAcpAdapterV2({
+          instanceId,
+          selfInvocation,
+          flavor: {
+            driver: ACP_TEST_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            readSessionContextVersion: () => Effect.sync(() => currentContextVersion),
+            makeRuntime: makeMockRuntime({
+              childProcessSpawner,
+              mockAgentPath,
+              wrapRuntime: (runtime) => ({
+                ...runtime,
+                handleSessionUpdate: (handler) =>
+                  Effect.sync(() => {
+                    sessionUpdateHandler = handler;
+                  }).pipe(Effect.andThen(runtime.handleSessionUpdate(handler))),
+                prompt: (payload, promptOptions) =>
+                  Effect.gen(function* () {
+                    prompts.push(
+                      payload.prompt
+                        .flatMap((block) => (block.type === "text" ? [block.text] : []))
+                        .join("\n"),
+                    );
+                    if (promptOptions?.dispatched) {
+                      yield* Deferred.succeed(promptOptions.dispatched, undefined);
+                    }
+                    return queuedResponses.shift() ?? { stopReason: "end_turn" as const };
+                  }),
+              }),
+            }),
+          },
+        });
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: process.cwd(),
+        });
+        const modelSelection = { instanceId, model: "default" } as const;
+        const runtime = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("provider-session-acp-context-version"),
+          modelSelection,
+          runtimePolicy,
+        });
+        const providerThread = yield* runtime.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const sessionId = providerThread.nativeThreadRef?.nativeId;
+        if (sessionId == null) return assert.fail("expected native session id");
+        let ordinal = 0;
+        const runTurn = (text: string, response?: EffectAcpSchema.PromptResponse) =>
+          Effect.gen(function* () {
+            ordinal += 1;
+            if (response !== undefined) queuedResponses.push(response);
+            yield* runtime.startTurn({
+              ...makeTurnInput({
+                threadId,
+                providerThread,
+                instanceId,
+                runtimePolicy,
+                now: yield* DateTime.now,
+                ordinal,
+                messageText: text,
+              }),
+              appContext: [{ key: "mcp_app_item-1", text: "Session note" }],
+            });
+            yield* runtime.events.pipe(
+              Stream.takeUntil((event) => event.type === "turn.terminal"),
+              Stream.runDrain,
+            );
+            return prompts.at(-1) ?? "";
+          });
+        const assertHasInjectedContext = (prompt: string) => {
+          assert.include(prompt, "<external_mcp_app_item-1>Session note</external_mcp_app_item-1>");
+          assert.include(prompt, "T3 Code interaction mode");
+          assert.include(prompt, "<runtime_info>");
+        };
+        const assertNoInjectedContext = (prompt: string) => {
+          assert.notInclude(prompt, "external_mcp_app_item-1");
+          assert.notInclude(prompt, "T3 Code interaction mode");
+          assert.notInclude(prompt, "<runtime_info>");
+        };
+
+        // Turn 1 sends initial context; Turn 2 with unchanged version omits it.
+        assertHasInjectedContext(yield* runTurn("Turn 1"));
+        assertNoInjectedContext(yield* runTurn("Turn 2"));
+
+        // Native context version change triggers full reinjection once; repeated observation does not.
+        currentContextVersion = "dev:ino:5";
+        assertHasInjectedContext(yield* runTurn("Turn 3 after checkpoint"));
+        assertNoInjectedContext(yield* runTurn("Turn 4 repeated checkpoint"));
+
+        // Unreadable native store degrades safely and keeps prior baseline intact.
+        currentContextVersion = undefined;
+        assertNoInjectedContext(yield* runTurn("Turn 5 unreadable store"));
+        currentContextVersion = "dev:ino:5";
+        assertNoInjectedContext(yield* runTurn("Turn 6 readable again same checkpoint"));
+
+        // Cancelled and failed turns after compaction keep invalidation pending until a prompt succeeds.
+        currentContextVersion = "dev:ino:12";
+        assertHasInjectedContext(yield* runTurn("Turn 7 cancelled", { stopReason: "cancelled" }));
+        assertHasInjectedContext(yield* runTurn("Turn 8 failed", { stopReason: "error" }));
+        assertHasInjectedContext(yield* runTurn("Turn 9 succeeds"));
+        assertNoInjectedContext(yield* runTurn("Turn 10 clean"));
+
+        // Coexistence: both ACP compaction_update and native version change collapse into one reinjection.
+        yield* sessionUpdateHandler!({
+          sessionId,
+          update: {
+            sessionUpdate: "compaction_update",
+            compactionId: "compact-coexist",
+            status: "completed",
+          },
+        });
+        currentContextVersion = "dev:ino:20";
+        assertHasInjectedContext(yield* runTurn("Turn 11 coexisting compaction"));
+        assertNoInjectedContext(yield* runTurn("Turn 12 no double reinjection"));
+
+        // Standard ACP compaction_update alone continues to work when native version is unchanged.
+        yield* sessionUpdateHandler!({
+          sessionId,
+          update: {
+            sessionUpdate: "compaction_update",
+            compactionId: "compact-acp-only",
+            status: "completed",
+          },
+        });
+        assertHasInjectedContext(yield* runTurn("Turn 13 acp compaction only"));
+        assertNoInjectedContext(yield* runTurn("Turn 14 clean after acp compaction"));
+
+        // Staggered coexistence: because ACP compactionId and native checkpoint version are
+        // independent ids, a second signal arriving AFTER reinjection remains conservatively eligible.
+        // Order A: ACP compaction_update -> Turn 15 reinjects -> native version changes -> Turn 16 reinjects -> Turn 17 clean.
+        yield* sessionUpdateHandler!({
+          sessionId,
+          update: {
+            sessionUpdate: "compaction_update",
+            compactionId: "compact-staggered-a",
+            status: "completed",
+          },
+        });
+        assertHasInjectedContext(yield* runTurn("Turn 15 staggered acp first"));
+        currentContextVersion = "dev:ino:25";
+        assertHasInjectedContext(yield* runTurn("Turn 16 staggered native second"));
+        assertNoInjectedContext(yield* runTurn("Turn 17 clean after staggered A"));
+
+        // Order B: native version changes -> Turn 18 reinjects -> ACP compaction_update arrives -> Turn 19 reinjects -> Turn 20 clean.
+        currentContextVersion = "dev:ino:30";
+        assertHasInjectedContext(yield* runTurn("Turn 18 staggered native first"));
+        yield* sessionUpdateHandler!({
+          sessionId,
+          update: {
+            sessionUpdate: "compaction_update",
+            compactionId: "compact-staggered-b",
+            status: "completed",
+          },
+        });
+        assertHasInjectedContext(yield* runTurn("Turn 19 staggered acp second"));
+        assertNoInjectedContext(yield* runTurn("Turn 20 clean after staggered B"));
+      }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.live(
+    "conservatively invalidates once when readSessionContextVersion recovers from initial unreadability after delivery",
+    () =>
+      Effect.gen(function* () {
+        const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const selfInvocation = yield* resolveSelfInvocation();
+        const mockAgentPath = yield* bundledMockAgentPath;
+        const runScenario = (initialRecoveredVersion: string | null) =>
+          Effect.gen(function* () {
+            let currentContextVersion: string | null | undefined = undefined;
+            const prompts: Array<string> = [];
+            const suffix = initialRecoveredVersion === null ? "null" : "version";
+            const instanceId = ProviderInstanceId.make(`acp-test-unreadable-recovery-${suffix}`);
+            const threadId = ThreadId.make(`thread-acp-unreadable-recovery-${suffix}`);
+            const adapter = yield* makeAcpAdapterV2({
+              instanceId,
+              selfInvocation,
+              flavor: {
+                driver: ACP_TEST_DRIVER,
+                capabilities: AcpProviderCapabilitiesV2,
+                readSessionContextVersion: () => Effect.sync(() => currentContextVersion),
+                makeRuntime: makeMockRuntime({
+                  childProcessSpawner,
+                  mockAgentPath,
+                  wrapRuntime: (runtime) => ({
+                    ...runtime,
+                    prompt: (payload, promptOptions) =>
+                      Effect.gen(function* () {
+                        prompts.push(
+                          payload.prompt
+                            .flatMap((block) => (block.type === "text" ? [block.text] : []))
+                            .join("\n"),
+                        );
+                        if (promptOptions?.dispatched) {
+                          yield* Deferred.succeed(promptOptions.dispatched, undefined);
+                        }
+                        return { stopReason: "end_turn" as const };
+                      }),
+                  }),
+                }),
+              },
+            });
+            const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              cwd: process.cwd(),
+            });
+            const modelSelection = { instanceId, model: "default" } as const;
+            const runtime = yield* adapter.openSession({
+              threadId,
+              providerSessionId: ProviderSessionId.make(
+                `provider-session-acp-unreadable-recovery-${suffix}`,
+              ),
+              modelSelection,
+              runtimePolicy,
+            });
+            const providerThread = yield* runtime.ensureThread({
+              threadId,
+              modelSelection,
+              runtimePolicy,
+            });
+            let ordinal = 0;
+            const runTurn = (text: string) =>
+              Effect.gen(function* () {
+                ordinal += 1;
+                yield* runtime.startTurn({
+                  ...makeTurnInput({
+                    threadId,
+                    providerThread,
+                    instanceId,
+                    runtimePolicy,
+                    now: yield* DateTime.now,
+                    ordinal,
+                    messageText: text,
+                  }),
+                  appContext: [{ key: "mcp_app_item-1", text: "Recovered note" }],
+                });
+                yield* runtime.events.pipe(
+                  Stream.takeUntil((event) => event.type === "turn.terminal"),
+                  Stream.runDrain,
+                );
+                return prompts.at(-1) ?? "";
+              });
+            return {
+              runTurn,
+              setVersion: (version: string | null | undefined) => {
+                currentContextVersion = version;
+              },
+            };
+          });
+
+        // Unreadable at open + Turn 1, then recovers with completed checkpoint v1 -> invalidates once.
+        const recoveredWithVersion = yield* runScenario("dev:ino:1");
+        const t1 = yield* recoveredWithVersion.runTurn("Turn 1 while unreadable");
+        assert.include(t1, "<external_mcp_app_item-1>Recovered note</external_mcp_app_item-1>");
+        recoveredWithVersion.setVersion("dev:ino:1");
+        const t2 = yield* recoveredWithVersion.runTurn("Turn 2 recovered with v1");
+        assert.include(t2, "<external_mcp_app_item-1>Recovered note</external_mcp_app_item-1>");
+        assert.include(t2, "T3 Code interaction mode");
+        assert.include(t2, "<runtime_info>");
+        const t3 = yield* recoveredWithVersion.runTurn("Turn 3 repeated v1");
+        assert.notInclude(t3, "external_mcp_app_item-1");
+        assert.notInclude(t3, "T3 Code interaction mode");
+        assert.notInclude(t3, "<runtime_info>");
+
+        // Negative control: unreadable at open + Turn 1, then recovers as null -> no false invalidation,
+        // and a subsequent checkpoint v2 still invalidates cleanly.
+        const recoveredWithNull = yield* runScenario(null);
+        assert.include(
+          yield* recoveredWithNull.runTurn("Turn 1 while unreadable"),
+          "<external_mcp_app_item-1>Recovered note</external_mcp_app_item-1>",
+        );
+        recoveredWithNull.setVersion(null);
+        const n2 = yield* recoveredWithNull.runTurn("Turn 2 recovered as null");
+        assert.notInclude(n2, "external_mcp_app_item-1");
+        assert.notInclude(n2, "T3 Code interaction mode");
+        assert.notInclude(n2, "<runtime_info>");
+        recoveredWithNull.setVersion("dev:ino:2");
+        const n3 = yield* recoveredWithNull.runTurn("Turn 3 after checkpoint v2");
+        assert.include(n3, "<external_mcp_app_item-1>Recovered note</external_mcp_app_item-1>");
+        assert.include(n3, "T3 Code interaction mode");
+        assert.include(n3, "<runtime_info>");
+
+        // Reactivation after cached delivery while unreadable must NOT bypass recovery via seedNativeContextVersion.
+        let reactivatedVersion: string | null | undefined = undefined;
+        const reactivatedPrompts: Array<string> = [];
+        const reactivateInstanceId = ProviderInstanceId.make("acp-test-unreadable-reactivate");
+        const reactivateThreadId = ThreadId.make("thread-acp-unreadable-reactivate");
+        const reactivateAdapter = yield* makeAcpAdapterV2({
+          instanceId: reactivateInstanceId,
+          selfInvocation,
+          flavor: {
+            driver: ACP_TEST_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            readSessionContextVersion: (sid) =>
+              Effect.sync(() => (sid === "mock-session-1" ? reactivatedVersion : null)),
+            makeRuntime: makeMockRuntime({
+              childProcessSpawner,
+              mockAgentPath,
+              wrapRuntime: (runtime) => ({
+                ...runtime,
+                prompt: (payload, promptOptions) =>
+                  Effect.gen(function* () {
+                    reactivatedPrompts.push(
+                      payload.prompt
+                        .flatMap((block) => (block.type === "text" ? [block.text] : []))
+                        .join("\n"),
+                    );
+                    if (promptOptions?.dispatched) {
+                      yield* Deferred.succeed(promptOptions.dispatched, undefined);
+                    }
+                    return { stopReason: "end_turn" as const };
+                  }),
+              }),
+            }),
+          },
+        });
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: process.cwd(),
+        });
+        const modelSelection = { instanceId: reactivateInstanceId, model: "default" } as const;
+        const reactivateRuntime = yield* reactivateAdapter.openSession({
+          threadId: reactivateThreadId,
+          providerSessionId: ProviderSessionId.make("provider-session-acp-unreadable-reactivate"),
+          modelSelection,
+          runtimePolicy,
+        });
+        const primaryThread = yield* reactivateRuntime.ensureThread({
+          threadId: reactivateThreadId,
+          modelSelection,
+          runtimePolicy,
+        });
+        // Turn 1 delivers & caches context while DB is unreadable.
+        yield* reactivateRuntime.startTurn({
+          ...makeTurnInput({
+            threadId: reactivateThreadId,
+            providerThread: primaryThread,
+            instanceId: reactivateInstanceId,
+            runtimePolicy,
+            now: yield* DateTime.now,
+            ordinal: 1,
+            messageText: "Primary turn 1 while unreadable",
+          }),
+          appContext: [{ key: "mcp_app_item-1", text: "Reactivated note" }],
+        });
+        yield* reactivateRuntime.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runDrain,
+        );
+        assert.include(
+          reactivatedPrompts.at(-1) ?? "",
+          "<external_mcp_app_item-1>Reactivated note</external_mcp_app_item-1>",
+        );
+        // Switch activeSessionId away to a second session, then make primary DB readable with v1
+        // and reactivate primary via resumeThread (triggers seedNativeContextVersion before Turn 2).
+        const otherThread = {
+          ...primaryThread,
+          nativeThreadRef: {
+            ...primaryThread.nativeThreadRef!,
+            nativeId: "mock-session-other",
+          },
+        };
+        yield* reactivateRuntime.resumeThread({ providerThread: otherThread });
+        reactivatedVersion = "dev:ino:9";
+        yield* reactivateRuntime.resumeThread({ providerThread: primaryThread });
+        yield* reactivateRuntime.startTurn({
+          ...makeTurnInput({
+            threadId: reactivateThreadId,
+            providerThread: primaryThread,
+            instanceId: reactivateInstanceId,
+            runtimePolicy,
+            now: yield* DateTime.now,
+            ordinal: 2,
+            messageText: "Primary turn 2 after reactivation",
+          }),
+          appContext: [{ key: "mcp_app_item-1", text: "Reactivated note" }],
+        });
+        yield* reactivateRuntime.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runDrain,
+        );
+        const r2 = reactivatedPrompts.at(-1) ?? "";
+        assert.include(r2, "<external_mcp_app_item-1>Reactivated note</external_mcp_app_item-1>");
+        assert.include(r2, "T3 Code interaction mode");
+        assert.include(r2, "<runtime_info>");
+      }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.live(
+    "reinjects appContext on native flavor.steering after readSessionContextVersion changes mid-turn",
+    () =>
+      Effect.gen(function* () {
+        const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const selfInvocation = yield* resolveSelfInvocation();
+        const mockAgentPath = yield* bundledMockAgentPath;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        let currentContextVersion: string | null | undefined = null;
+        const prompts: Array<string> = [];
+        const steeredTexts: Array<string> = [];
+        const turn1Started = yield* Deferred.make<void>();
+        const turn1Gate = yield* Deferred.make<EffectAcpSchema.PromptResponse>();
+        let promptIndex = 0;
+        const instanceId = ProviderInstanceId.make("acp-test-context-version-native-steer");
+        const threadId = ThreadId.make("thread-acp-context-version-native-steer");
+        const adapter = yield* makeAcpAdapterV2({
+          instanceId,
+          selfInvocation,
+          flavor: {
+            driver: ACP_TEST_DRIVER,
+            capabilities: {
+              ...AcpProviderCapabilitiesV2,
+              turns: {
+                ...AcpProviderCapabilitiesV2.turns,
+                supportsActiveSteering: true,
+              },
+            },
+            readSessionContextVersion: () => Effect.sync(() => currentContextVersion),
+            steering: {
+              send: (_runtime, _sessionId, text) =>
+                Effect.sync(() => {
+                  steeredTexts.push(text);
+                  return undefined;
+                }),
+            },
+            makeRuntime: makeMockRuntime({
+              childProcessSpawner,
+              mockAgentPath,
+              wrapRuntime: (runtime) => ({
+                ...runtime,
+                prompt: (payload, promptOptions) =>
+                  Effect.gen(function* () {
+                    promptIndex += 1;
+                    prompts.push(
+                      payload.prompt
+                        .flatMap((block) => (block.type === "text" ? [block.text] : []))
+                        .join("\n"),
+                    );
+                    if (promptOptions?.dispatched) {
+                      yield* Deferred.succeed(promptOptions.dispatched, undefined);
+                    }
+                    if (promptIndex === 1) {
+                      yield* Deferred.succeed(turn1Started, undefined);
+                      return yield* Deferred.await(turn1Gate);
+                    }
+                    return { stopReason: "end_turn" as const };
+                  }),
+              }),
+            }),
+          },
+        });
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: process.cwd(),
+        });
+        const modelSelection = { instanceId, model: "default" } as const;
+        const runtime = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make(
+            "provider-session-acp-context-version-native-steer",
+          ),
+          modelSelection,
+          runtimePolicy,
+        });
+        const providerThread = yield* runtime.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const sessionId = providerThread.nativeThreadRef?.nativeId;
+        if (sessionId == null) return assert.fail("expected native session id");
+        const providerTurnId = idAllocator.derive.providerTurn({
+          driver: ACP_TEST_DRIVER,
+          nativeTurnId: acpScopedNativeId(instanceId, `${sessionId}:turn:1`),
+        });
+        const tag = "<external_mcp_app_item-1>Note A</external_mcp_app_item-1>";
+
+        yield* runtime.startTurn({
+          ...makeTurnInput({
+            threadId,
+            providerThread,
+            instanceId,
+            runtimePolicy,
+            now: yield* DateTime.now,
+            ordinal: 1,
+            messageText: "Start turn 1",
+          }),
+          appContext: [{ key: "mcp_app_item-1", text: "Note A" }],
+        });
+        yield* Deferred.await(turn1Started);
+        assert.include(prompts[0] ?? "", tag);
+
+        // Before checkpoint: unchanged note is omitted on steer.
+        yield* runtime.steerTurn({
+          threadId,
+          runId: RunId.make(`run:${threadId}:1`),
+          providerThread,
+          providerTurnId,
+          message: {
+            createdBy: "user",
+            creationSource: "web",
+            messageId: MessageId.make("steer-before-checkpoint"),
+            text: "Before checkpoint",
+            attachments: [],
+          },
+          appContext: [{ key: "mcp_app_item-1", text: "Note A" }],
+        });
+        assert.equal(steeredTexts.at(-1), "Before checkpoint");
+
+        // Mid-turn native checkpoint invalidates appContext for the very next steer.
+        currentContextVersion = "dev:ino:7";
+        yield* runtime.steerTurn({
+          threadId,
+          runId: RunId.make(`run:${threadId}:1`),
+          providerThread,
+          providerTurnId,
+          message: {
+            createdBy: "user",
+            creationSource: "web",
+            messageId: MessageId.make("steer-after-checkpoint"),
+            text: "After checkpoint",
+            attachments: [],
+          },
+          appContext: [{ key: "mcp_app_item-1", text: "Note A" }],
+        });
+        assert.include(steeredTexts.at(-1) ?? "", tag);
+
+        // Repeated steer at same version does not duplicate appContext.
+        yield* runtime.steerTurn({
+          threadId,
+          runId: RunId.make(`run:${threadId}:1`),
+          providerThread,
+          providerTurnId,
+          message: {
+            createdBy: "user",
+            creationSource: "web",
+            messageId: MessageId.make("steer-repeated-checkpoint"),
+            text: "Repeated steer",
+            attachments: [],
+          },
+          appContext: [{ key: "mcp_app_item-1", text: "Note A" }],
+        });
+        assert.equal(steeredTexts.at(-1), "Repeated steer");
+
+        // Complete turn 1; turn 2 still reinjects runtime/T3 instructions while preserving steer's appContext.
+        yield* Deferred.succeed(turn1Gate, { stopReason: "end_turn" });
+        yield* runtime.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runDrain,
+        );
+
+        yield* runtime.startTurn({
+          ...makeTurnInput({
+            threadId,
+            providerThread,
+            instanceId,
+            runtimePolicy,
+            now: yield* DateTime.now,
+            ordinal: 2,
+            messageText: "Turn 2 after steered compaction",
+          }),
+          appContext: [{ key: "mcp_app_item-1", text: "Note A" }],
+        });
+        yield* runtime.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runDrain,
+        );
+        const turn2Prompt = prompts[1] ?? "";
+        assert.include(turn2Prompt, "T3 Code interaction mode");
+        assert.include(turn2Prompt, "<runtime_info>");
+        assert.notInclude(turn2Prompt, "external_mcp_app_item-1");
+      }).pipe(Effect.provide(layerTest)),
+  );
 });

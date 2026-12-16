@@ -12,12 +12,18 @@ import * as Schema from "effect/Schema";
 import type * as EffectAcpSchema from "effect-acp/compat";
 
 import { antigravityPlannerStepHasToolCalls } from "./AntigravityChildWork.ts";
-import { antigravityManagedPath, antigravityProfileRoot } from "./AntigravityProfilePaths.ts";
+import {
+  antigravityManagedPath,
+  antigravityManagedPathStatus,
+  antigravityProfileRoot,
+} from "./AntigravityProfilePaths.ts";
 
 // CORTEX_STEP_TYPE_ERROR_MESSAGE in the native trajectory.
 const ERROR_STEP_TYPE = 17;
 // CORTEX_STEP_TYPE_PLANNER_RESPONSE: the model answered within this turn.
 const PLANNER_RESPONSE_STEP_TYPE = 15;
+// CORTEX_STEP_TYPE_CHECKPOINT: native auto-compaction checkpoint.
+const CHECKPOINT_STEP_TYPE = 23;
 // CORTEX_STEP_STATUS_DONE.
 const DONE_STEP_STATUS = 3;
 // The harness error text leads the payload; a Go stack trace follows it.
@@ -128,6 +134,25 @@ const readSteps = <A>(file: string, read: (database: NodeSqlite.DatabaseSync) =>
 const lastStepIndex = (database: NodeSqlite.DatabaseSync) => {
   const index = database.prepare("SELECT max(idx) AS idx FROM steps").get()?.idx;
   return typeof index === "number" ? index : -1;
+};
+
+const latestCompletedCheckpointIndex = (
+  database: NodeSqlite.DatabaseSync,
+): number | null | undefined => {
+  const columns = new Set(
+    database
+      .prepare("SELECT name FROM pragma_table_info('steps')")
+      .all()
+      .flatMap((column) => (typeof column.name === "string" ? [column.name] : [])),
+  );
+  if (!columns.has("idx") || !columns.has("step_type") || !columns.has("status")) {
+    return undefined;
+  }
+  const index = database
+    .prepare("SELECT max(idx) AS idx FROM steps WHERE step_type = ? AND status = ?")
+    .get(CHECKPOINT_STEP_TYPE, DONE_STEP_STATUS)?.idx;
+  if (index == null) return null;
+  return typeof index === "number" && Number.isSafeInteger(index) ? index : undefined;
 };
 
 // The final step is the current prompt's own; whether the model answered spans the whole turn.
@@ -338,6 +363,50 @@ function turnFailure(
 }
 
 const conversationSegments = ["antigravity-acp", "conversations"];
+
+/**
+ * Reads the latest completed native compaction checkpoint (`CORTEX_STEP_TYPE_CHECKPOINT`,
+ * `DONE`) from this session's own unlinked database, scoped by DB file identity (`dev`/`ino`).
+ * Returns a version token when a completed checkpoint exists, `null` when the managed path is
+ * valid and has no completed checkpoint yet, or `undefined` when unreadable or untrusted.
+ */
+export const readAntigravityContextVersion = Effect.fn("AntigravityTurnOutcome.contextVersion")(
+  function* (profileDirectory: string, sessionId: string) {
+    if (!NATIVE_SESSION_ID.test(sessionId)) return undefined;
+    const segments = [...conversationSegments, `${sessionId}.db`];
+    const resolved = yield* Effect.tryPromise({
+      try: async () => {
+        const root = await antigravityProfileRoot(profileDirectory);
+        if (root === undefined) return { _tag: "untrusted" } as const;
+        const status = await antigravityManagedPathStatus(root, segments, "file");
+        return status._tag === "present"
+          ? ({
+              _tag: "file",
+              root,
+              path: status.path,
+              dev: status.info.dev,
+              ino: status.info.ino,
+            } as const)
+          : status;
+      },
+      catch: sessionLogError,
+    }).pipe(Effect.orElseSucceed(() => ({ _tag: "untrusted" }) as const));
+    if (resolved._tag === "untrusted") return undefined;
+    if (resolved._tag === "missing") return null;
+    const checkpointIndex = yield* readSteps(resolved.path, latestCompletedCheckpointIndex).pipe(
+      Effect.orElseSucceed(() => undefined),
+    );
+    if (checkpointIndex === undefined) return undefined;
+    const after = yield* Effect.tryPromise({
+      try: () => antigravityManagedPath(resolved.root, segments, "file"),
+      catch: sessionLogError,
+    }).pipe(Effect.orElseSucceed(() => undefined));
+    if (after === undefined || after.info.dev !== resolved.dev || after.info.ino !== resolved.ino) {
+      return undefined;
+    }
+    return checkpointIndex === null ? null : `${resolved.dev}:${resolved.ino}:${checkpointIndex}`;
+  },
+);
 
 type PromptOutcomeCheck = (
   result: EffectAcpSchema.PromptResponse,

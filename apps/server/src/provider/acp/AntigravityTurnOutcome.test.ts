@@ -8,12 +8,19 @@ import * as Path from "effect/Path";
 import type * as EffectAcpSchema from "effect-acp/compat";
 import type { OrchestrationV2ProviderFailure } from "@t3tools/contracts";
 
-import { watchAntigravityPromptOutcome } from "./AntigravityTurnOutcome.ts";
+import {
+  readAntigravityContextVersion,
+  watchAntigravityPromptOutcome,
+} from "./AntigravityTurnOutcome.ts";
 
 const USER_INPUT = 14;
 const PLANNER_RESPONSE = 15;
 const TOOL = 8;
 const ERROR_MESSAGE = 17;
+const CHECKPOINT = 23;
+const STATUS_RUNNING = 2;
+const STATUS_DONE = 3;
+const STATUS_ERROR = 4;
 
 // Error-step payloads trimmed from Antigravity 1.4.5 against a local Gemini endpoint.
 const errorPayload = (error: string) =>
@@ -610,6 +617,183 @@ describe("watchAntigravityPromptOutcome", () => {
             [PLANNER_RESPONSE, 2, 0, finalPlannerPayload],
           ]),
         );
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+});
+
+describe("readAntigravityContextVersion", () => {
+  it.effect(
+    "tracks max completed checkpoint idx with file identity even when later steps follow",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const profileDirectory = yield* fs.makeTempDirectoryScoped();
+        const sessionId = "c9f1d204-8b11-4f4c-9f2a-1e8b3c7d6e5f";
+        const conversations = path.join(profileDirectory, "antigravity-acp", "conversations");
+        const dbPath = path.join(conversations, `${sessionId}.db`);
+
+        // Missing antigravity-acp / conversations / DB under a valid profile means no checkpoint yet.
+        assert.isNull(yield* readAntigravityContextVersion(profileDirectory, sessionId));
+        yield* fs.makeDirectory(conversations, { recursive: true });
+        assert.isNull(yield* readAntigravityContextVersion(profileDirectory, sessionId));
+
+        const writeSteps = (rows: ReadonlyArray<readonly [number, number, number | null]>) => {
+          const database = new NodeSqlite.DatabaseSync(dbPath);
+          try {
+            database.exec(
+              "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_payload BLOB)",
+            );
+            const insert = database.prepare(
+              "INSERT OR REPLACE INTO steps (idx, step_type, status, step_payload) VALUES (?, ?, ?, ?)",
+            );
+            for (const [idx, type, status] of rows) {
+              insert.run(idx, type, status, Buffer.from("step"));
+            }
+          } finally {
+            database.close();
+          }
+        };
+
+        // Non-checkpoint steps and non-DONE checkpoints do not produce a checkpoint version.
+        writeSteps([
+          [0, USER_INPUT, STATUS_DONE],
+          [1, PLANNER_RESPONSE, STATUS_DONE],
+          [2, CHECKPOINT, STATUS_RUNNING],
+          [3, CHECKPOINT, STATUS_ERROR],
+          [4, CHECKPOINT, null],
+        ]);
+        assert.isNull(yield* readAntigravityContextVersion(profileDirectory, sessionId));
+
+        // Completed checkpoint followed by subsequent steps still reports max completed checkpoint idx.
+        writeSteps([
+          [5, CHECKPOINT, STATUS_DONE],
+          [6, PLANNER_RESPONSE, STATUS_DONE],
+          [7, TOOL, STATUS_DONE],
+          [8, PLANNER_RESPONSE, STATUS_DONE],
+          [9, USER_INPUT, STATUS_DONE],
+          [10, PLANNER_RESPONSE, STATUS_DONE],
+        ]);
+        const v1 = yield* readAntigravityContextVersion(profileDirectory, sessionId);
+        assert.isString(v1);
+        assert.isTrue(v1!.endsWith(":5"), `expected version ending in :5, got ${v1}`);
+        // Repeated reads return the exact same token.
+        assert.equal(yield* readAntigravityContextVersion(profileDirectory, sessionId), v1);
+
+        // An in-progress later checkpoint does not advance the version until it becomes DONE.
+        writeSteps([[11, CHECKPOINT, STATUS_RUNNING]]);
+        assert.equal(yield* readAntigravityContextVersion(profileDirectory, sessionId), v1);
+
+        writeSteps([
+          [11, CHECKPOINT, STATUS_DONE],
+          [12, PLANNER_RESPONSE, STATUS_DONE],
+          [13, TOOL, STATUS_DONE],
+        ]);
+        const v2 = yield* readAntigravityContextVersion(profileDirectory, sessionId);
+        assert.isString(v2);
+        assert.notEqual(v2, v1);
+        assert.isTrue(v2!.endsWith(":11"), `expected version ending in :11, got ${v2}`);
+
+        // Replacing the DB with a new file (different inode) changes the file-identity token.
+        const replacementPath = path.join(conversations, `${sessionId}.replacement.db`);
+        const replacementDb = new NodeSqlite.DatabaseSync(replacementPath);
+        try {
+          replacementDb.exec(
+            "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_payload BLOB)",
+          );
+          replacementDb
+            .prepare("INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, ?, ?, ?)")
+            .run(11, CHECKPOINT, STATUS_DONE, Buffer.from("step"));
+        } finally {
+          replacementDb.close();
+        }
+        yield* fs.rename(replacementPath, dbPath);
+        const v2Replaced = yield* readAntigravityContextVersion(profileDirectory, sessionId);
+        assert.isString(v2Replaced);
+        assert.isTrue(v2Replaced!.endsWith(":11"));
+        assert.notEqual(v2Replaced, v2);
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "degrades safely to undefined for invalid session ids, symlinks, missing schema, locked or corrupt DBs",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const profileDirectory = yield* fs.makeTempDirectoryScoped();
+        const conversations = path.join(profileDirectory, "antigravity-acp", "conversations");
+        yield* fs.makeDirectory(conversations, { recursive: true });
+
+        // Invalid session id or nonexistent profile root.
+        assert.isUndefined(yield* readAntigravityContextVersion(profileDirectory, "../escape"));
+        assert.isUndefined(yield* readAntigravityContextVersion(profileDirectory, ""));
+        assert.isUndefined(
+          yield* readAntigravityContextVersion(
+            path.join(profileDirectory, "missing-profile"),
+            "valid-session-1",
+          ),
+        );
+
+        // Missing steps table.
+        const noTableId = "session-no-table";
+        const noTableDb = new NodeSqlite.DatabaseSync(path.join(conversations, `${noTableId}.db`));
+        try {
+          noTableDb.exec("CREATE TABLE other (id INTEGER PRIMARY KEY)");
+        } finally {
+          noTableDb.close();
+        }
+        assert.isUndefined(yield* readAntigravityContextVersion(profileDirectory, noTableId));
+
+        // Missing status column.
+        const noStatusId = "session-no-status";
+        const noStatusDb = new NodeSqlite.DatabaseSync(
+          path.join(conversations, `${noStatusId}.db`),
+        );
+        try {
+          noStatusDb.exec(
+            "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_payload BLOB)",
+          );
+          noStatusDb
+            .prepare("INSERT INTO steps VALUES (?, ?, ?)")
+            .run(0, CHECKPOINT, Buffer.from(""));
+        } finally {
+          noStatusDb.close();
+        }
+        assert.isUndefined(yield* readAntigravityContextVersion(profileDirectory, noStatusId));
+
+        // Corrupt (non-SQLite) database file.
+        const corruptId = "session-corrupt";
+        yield* fs.writeFileString(
+          path.join(conversations, `${corruptId}.db`),
+          "not a sqlite database",
+        );
+        assert.isUndefined(yield* readAntigravityContextVersion(profileDirectory, corruptId));
+
+        // Locked database (another connection holds EXCLUSIVE lock).
+        const lockedId = "session-locked";
+        const lockedPath = path.join(conversations, `${lockedId}.db`);
+        const lockedDb = new NodeSqlite.DatabaseSync(lockedPath);
+        try {
+          lockedDb.exec(
+            "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER)",
+          );
+          lockedDb.prepare("INSERT INTO steps VALUES (?, ?, ?)").run(2, CHECKPOINT, STATUS_DONE);
+          lockedDb.exec("BEGIN EXCLUSIVE");
+          assert.isUndefined(yield* readAntigravityContextVersion(profileDirectory, lockedId));
+          lockedDb.exec("COMMIT");
+        } finally {
+          lockedDb.close();
+        }
+        // Once unlocked, reading succeeds cleanly.
+        const unlockedVersion = yield* readAntigravityContextVersion(profileDirectory, lockedId);
+        assert.isString(unlockedVersion);
+        assert.isTrue(unlockedVersion!.endsWith(":2"));
+
+        // Symlinked DB pointing to a valid DB is rejected.
+        const symlinkId = "session-symlink";
+        yield* fs.symlink(lockedPath, path.join(conversations, `${symlinkId}.db`));
+        assert.isUndefined(yield* readAntigravityContextVersion(profileDirectory, symlinkId));
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 });

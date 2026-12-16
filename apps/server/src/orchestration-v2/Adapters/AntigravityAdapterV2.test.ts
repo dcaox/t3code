@@ -6556,3 +6556,662 @@ describe("AntigravityAdapterV2 mid-turn restart recovery", () => {
     }).pipe(Effect.provide(layerSession)),
   );
 });
+
+describe("AntigravityAdapterV2 native checkpoint compaction detection", () => {
+  const USER_INPUT_STEP = 14;
+  const PLANNER_RESPONSE_STEP = 15;
+  const TOOL_STEP = 8;
+  const ERROR_MESSAGE_STEP = 17;
+  const CHECKPOINT_STEP = 23;
+  const STATUS_RUNNING = 2;
+  const STATUS_DONE = 3;
+
+  const appendNativeSteps = (
+    dbPath: string,
+    rows: ReadonlyArray<readonly [number, number, number, Uint8Array?]>,
+  ) => {
+    const database = new NodeSqlite.DatabaseSync(dbPath);
+    try {
+      database.exec(
+        "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_payload BLOB)",
+      );
+      const insert = database.prepare(
+        "INSERT OR REPLACE INTO steps (idx, step_type, status, step_payload) VALUES (?, ?, ?, ?)",
+      );
+      for (const [idx, stepType, status, payload] of rows) {
+        insert.run(idx, stepType, status, payload ?? Buffer.from("step"));
+      }
+    } finally {
+      database.close();
+    }
+  };
+
+  const makeCheckpointHarness = (options?: {
+    readonly initialNativeThreadId?: string;
+    readonly humanTurnCueEnabled?: boolean;
+    readonly preSeedDb?: (input: {
+      readonly conversationsDir: string;
+      readonly profileDirectory: string;
+    }) => Effect.Effect<void>;
+    readonly onPrompt?: (input: {
+      readonly index: number;
+      readonly sessionId: string;
+      readonly dbPath: string;
+    }) => Effect.Effect<void>;
+  }) =>
+    Effect.gen(function* () {
+      const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const crypto = yield* SecureRandom.SecureRandom;
+      const mockAgentPath = yield* path.fromFileUrl(
+        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
+      );
+      const profileDirectory = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "t3-agy-checkpoint-",
+      });
+      const conversationsDir = path.join(profileDirectory, "antigravity-acp", "conversations");
+      yield* fileSystem.makeDirectory(conversationsDir, { recursive: true });
+      if (options?.preSeedDb !== undefined) {
+        yield* options.preSeedDb({ conversationsDir, profileDirectory });
+      }
+      type RuntimeService = AcpSessionRuntime.AcpSessionRuntime["Service"];
+      let sessionUpdateHandler: Parameters<RuntimeService["handleSessionUpdate"]>[0] | undefined;
+      let activeNativeSessionId = options?.initialNativeThreadId ?? "";
+      const prompts: Array<string> = [];
+      const queuedResponses: Array<
+        | { readonly _tag: "immediate"; readonly response: EffectAcpSchema.PromptResponse }
+        | {
+            readonly _tag: "gated";
+            readonly started: Deferred.Deferred<void>;
+            readonly gate: Deferred.Deferred<EffectAcpSchema.PromptResponse>;
+          }
+      > = [];
+      const instanceId = ProviderInstanceId.make(
+        `antigravity-checkpoint-${yield* crypto.uuidV4()}`,
+      );
+      const threadId = ThreadId.make(`thread-antigravity-checkpoint-${yield* crypto.uuidV4()}`);
+      const adapter = yield* makeAntigravityAdapterV2({
+        instanceId,
+        selfInvocation: yield* resolveSelfInvocation(),
+        profileDirectory,
+        ...(options?.humanTurnCueEnabled === undefined
+          ? {}
+          : { humanTurnCueEnabled: options.humanTurnCueEnabled }),
+        withProcess: (_stop, task) => task,
+        defaultModel: Effect.undefined,
+        makeRuntime: (input) =>
+          makeAntigravityAcpRuntime({
+            ...input,
+            childProcessSpawner,
+            spawn: {
+              command: process.execPath,
+              args: [mockAgentPath],
+              cwd: input.cwd,
+              env: {
+                T3_ACP_ANTIGRAVITY: "1",
+                T3_ACP_AGENT_VERSION: "1.5.11",
+              },
+            },
+          }).pipe(
+            Effect.provideService(SecureRandom.SecureRandom, crypto),
+            Effect.map((runtime): RuntimeService => ({
+              ...runtime,
+              start: () =>
+                runtime.start().pipe(
+                  Effect.tap((started) =>
+                    Effect.sync(() => {
+                      activeNativeSessionId = started.sessionId;
+                    }),
+                  ),
+                ),
+              handleSessionUpdate: (handler) =>
+                Effect.sync(() => {
+                  sessionUpdateHandler = handler;
+                }).pipe(Effect.andThen(runtime.handleSessionUpdate(handler))),
+              prompt: (payload, promptOptions) =>
+                Effect.gen(function* () {
+                  const index = prompts.length + 1;
+                  prompts.push(
+                    payload.prompt
+                      .flatMap((block) => (block.type === "text" ? [block.text] : []))
+                      .join("\n"),
+                  );
+                  if (promptOptions?.dispatched) {
+                    yield* Deferred.succeed(promptOptions.dispatched, undefined);
+                  }
+                  if (options?.onPrompt !== undefined) {
+                    yield* options.onPrompt({
+                      index,
+                      sessionId: activeNativeSessionId,
+                      dbPath: path.join(conversationsDir, `${activeNativeSessionId}.db`),
+                    });
+                  }
+                  const next = queuedResponses.shift();
+                  if (next === undefined) {
+                    return { stopReason: "end_turn" as const };
+                  }
+                  if (next._tag === "immediate") {
+                    return next.response;
+                  }
+                  yield* Deferred.succeed(next.started, undefined);
+                  return yield* Deferred.await(next.gate);
+                }),
+            })),
+          ),
+      });
+      const modelSelection = { instanceId, model: "gemini-test-low" } as const;
+      const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        cwd: process.cwd(),
+      });
+      const session = yield* adapter.openSession({
+        threadId,
+        providerSessionId: ProviderSessionId.make(
+          `provider-session-agy-checkpoint-${yield* crypto.uuidV4()}`,
+        ),
+        ...(options?.initialNativeThreadId === undefined
+          ? {}
+          : { initialNativeThreadId: options.initialNativeThreadId }),
+        modelSelection,
+        runtimePolicy,
+      });
+      const providerThread = yield* session.ensureThread({
+        threadId,
+        modelSelection,
+        runtimePolicy,
+      });
+      const sessionId = providerThread.nativeThreadRef?.nativeId;
+      if (sessionId == null) return assert.fail("expected native session id");
+      const dbPath = path.join(conversationsDir, `${sessionId}.db`);
+      let ordinal = 0;
+      const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+      yield* session.events.pipe(
+        Stream.runForEach((event) => Queue.offer(events, event)),
+        Effect.forkScoped,
+      );
+      const nextTerminal = () =>
+        Stream.fromQueue(events).pipe(
+          Stream.filter((event) => event.type === "turn.terminal"),
+          Stream.runHead,
+          Effect.map(Option.getOrThrow),
+        );
+      const runTurn = (input: {
+        readonly text: string;
+        readonly note?: string;
+        readonly response?: EffectAcpSchema.PromptResponse;
+        readonly createdBy?: "user" | "agent";
+        readonly creationSource?: "web" | "server";
+        readonly restartContinuationOfRunId?: RunId;
+      }) =>
+        Effect.gen(function* () {
+          ordinal += 1;
+          if (input.response !== undefined) {
+            queuedResponses.push({ _tag: "immediate", response: input.response });
+          }
+          yield* session.startTurn({
+            ...makeTurnInput({
+              threadId,
+              providerThread,
+              instanceId,
+              runtimePolicy,
+              modelSelection,
+              now: yield* DateTime.now,
+              ordinal,
+              messageText: input.text,
+              ...(input.createdBy === undefined ? {} : { messageCreatedBy: input.createdBy }),
+              ...(input.creationSource === undefined
+                ? {}
+                : { messageCreationSource: input.creationSource }),
+            }),
+            ...(input.restartContinuationOfRunId === undefined
+              ? {}
+              : { restartContinuationOfRunId: input.restartContinuationOfRunId }),
+            appContext: [{ key: "mcp_app_item-1", text: input.note ?? "Active task context" }],
+          });
+          yield* nextTerminal();
+          return prompts.at(-1) ?? "";
+        });
+      return {
+        threadId,
+        instanceId,
+        session,
+        providerThread,
+        sessionId,
+        dbPath,
+        runtimePolicy,
+        modelSelection,
+        prompts,
+        queuedResponses,
+        events,
+        nextTerminal,
+        runTurn,
+        emitSessionUpdate: (notification: EffectAcpSchema.SessionNotification) =>
+          sessionUpdateHandler === undefined
+            ? Effect.fail(new Error("expected session update handler"))
+            : sessionUpdateHandler(notification),
+      };
+    });
+
+  const assertReinjected = (prompt: string, note = "Active task context") => {
+    assert.include(prompt, `<external_mcp_app_item-1>${note}</external_mcp_app_item-1>`);
+    assert.include(prompt, "T3 Code interaction mode");
+    assert.include(prompt, "<runtime_info>");
+  };
+
+  const assertNotReinjected = (prompt: string) => {
+    assert.notInclude(prompt, "external_mcp_app_item-1");
+    assert.notInclude(prompt, "T3 Code interaction mode");
+    assert.notInclude(prompt, "<runtime_info>");
+  };
+
+  it.live(
+    "detects completed SQLite checkpoints with trailing steps, deduplicates repeats, preserves on failed/cancelled turns, and coexists with ACP compaction_update",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makeCheckpointHarness();
+
+        // Turn 1 delivers initial context; Turn 2 with only a RUNNING checkpoint does not reinject.
+        assertReinjected(yield* harness.runTurn({ text: "Turn 1" }));
+        appendNativeSteps(harness.dbPath, [
+          [0, USER_INPUT_STEP, STATUS_DONE],
+          [1, CHECKPOINT_STEP, STATUS_RUNNING],
+        ]);
+        assertNotReinjected(yield* harness.runTurn({ text: "Turn 2 running checkpoint" }));
+
+        // Completed checkpoint followed by idx+1..idx+5 non-checkpoint steps triggers reinjection.
+        appendNativeSteps(harness.dbPath, [
+          [2, CHECKPOINT_STEP, STATUS_DONE],
+          [3, PLANNER_RESPONSE_STEP, STATUS_DONE],
+          [4, TOOL_STEP, STATUS_DONE],
+          [5, PLANNER_RESPONSE_STEP, STATUS_DONE],
+          [6, USER_INPUT_STEP, STATUS_DONE],
+          [7, PLANNER_RESPONSE_STEP, STATUS_DONE],
+        ]);
+        assertReinjected(yield* harness.runTurn({ text: "Turn 3 after checkpoint" }));
+
+        // Repeated observation of the same checkpoint idx does not re-trigger invalidation.
+        assertNotReinjected(yield* harness.runTurn({ text: "Turn 4 same checkpoint" }));
+
+        // New checkpoint followed by cancelled and failed turns keeps invalidation pending until success.
+        appendNativeSteps(harness.dbPath, [
+          [10, CHECKPOINT_STEP, STATUS_DONE],
+          [11, PLANNER_RESPONSE_STEP, STATUS_DONE],
+          [12, TOOL_STEP, STATUS_DONE],
+        ]);
+        assertReinjected(
+          yield* harness.runTurn({
+            text: "Turn 5 cancelled",
+            response: { stopReason: "cancelled" },
+          }),
+        );
+        assertReinjected(
+          yield* harness.runTurn({
+            text: "Turn 6 failed",
+            response: { stopReason: "error" },
+          }),
+        );
+        assertReinjected(yield* harness.runTurn({ text: "Turn 7 succeeds" }));
+        assertNotReinjected(yield* harness.runTurn({ text: "Turn 8 clean" }));
+
+        // Coexistence with standard ACP compaction_update: no double invalidation.
+        appendNativeSteps(harness.dbPath, [
+          [15, CHECKPOINT_STEP, STATUS_DONE],
+          [16, PLANNER_RESPONSE_STEP, STATUS_DONE],
+        ]);
+        yield* harness.emitSessionUpdate({
+          sessionId: harness.sessionId,
+          update: {
+            sessionUpdate: "compaction_update",
+            compactionId: "agy-acp-compact-1",
+            status: "completed",
+          },
+        });
+        assertReinjected(yield* harness.runTurn({ text: "Turn 9 both native and acp" }));
+        assertNotReinjected(yield* harness.runTurn({ text: "Turn 10 clean after both" }));
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.live(
+    "reinjects full session context on same-turn steer after SQLite checkpoint, rejects late pre-compaction acknowledgements after marker clears, and deduplicates afterward",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makeCheckpointHarness();
+        const turn1Started = yield* Deferred.make<void>();
+        const turn1Gate = yield* Deferred.make<EffectAcpSchema.PromptResponse>();
+        const steer1Started = yield* Deferred.make<void>();
+        const steer1Gate = yield* Deferred.make<EffectAcpSchema.PromptResponse>();
+        harness.queuedResponses.push(
+          { _tag: "gated", started: turn1Started, gate: turn1Gate },
+          { _tag: "gated", started: steer1Started, gate: steer1Gate },
+        );
+
+        yield* harness.session.startTurn({
+          ...makeTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            instanceId: harness.instanceId,
+            runtimePolicy: harness.runtimePolicy,
+            modelSelection: harness.modelSelection,
+            now: yield* DateTime.now,
+            ordinal: 1,
+            messageText: "Turn 1 long task",
+          }),
+          appContext: [{ key: "mcp_app_item_a", text: "Initial A" }],
+        });
+        yield* Deferred.await(turn1Started);
+        assert.include(
+          harness.prompts[0] ?? "",
+          "<external_mcp_app_item_a>Initial A</external_mcp_app_item_a>",
+        );
+        const turnStartedEvent = Option.getOrThrow(
+          yield* Stream.fromQueue(harness.events).pipe(
+            Stream.filter((event) => event.type === "provider_turn.updated"),
+            Stream.runHead,
+          ),
+        );
+        const providerTurnId = turnStartedEvent.providerTurn.id;
+
+        // Antigravity auto-compacts mid-turn before the steer arrives.
+        appendNativeSteps(harness.dbPath, [
+          [0, USER_INPUT_STEP, STATUS_DONE],
+          [1, CHECKPOINT_STEP, STATUS_DONE],
+          [2, PLANNER_RESPONSE_STEP, STATUS_DONE],
+          [3, TOOL_STEP, STATUS_DONE],
+        ]);
+
+        // Same-turn steer restores key B plus interaction mode and runtime info.
+        yield* harness.session.steerTurn({
+          threadId: harness.threadId,
+          runId: RunId.make(`run:${harness.threadId}:1`),
+          providerThread: harness.providerThread,
+          providerTurnId,
+          message: {
+            createdBy: "user",
+            creationSource: "web",
+            messageId: MessageId.make("agy-steer-after-checkpoint"),
+            text: "Focus on tests",
+            attachments: [],
+          },
+          appContext: [{ key: "mcp_app_item_b", text: "Steered B" }],
+        });
+        yield* Deferred.await(steer1Started);
+        assert.include(
+          harness.prompts[1] ?? "",
+          "<external_mcp_app_item_b>Steered B</external_mcp_app_item_b>",
+        );
+        assert.include(harness.prompts[1] ?? "", "T3 Code interaction mode");
+        assert.include(harness.prompts[1] ?? "", "<runtime_info>");
+
+        // Resolve the steer FIRST so it commits B and clears compactionMarkers back to undefined.
+        yield* Deferred.succeed(steer1Gate, { stopReason: "end_turn" });
+        yield* harness.nextTerminal();
+
+        // Now resolve the pre-compaction Turn 1 prompt LATE: its older compactionEpoch must prevent
+        // it from repopulating invalidated key A into deliveredAppContext.
+        yield* Deferred.succeed(turn1Gate, { stopReason: "end_turn" });
+        yield* Effect.yieldNow;
+
+        // Turn 2 requesting both A and B must resend A (never restored post-compaction), omit B
+        // (already restored by steer), and omit interaction/runtime instructions.
+        yield* harness.session.startTurn({
+          ...makeTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            instanceId: harness.instanceId,
+            runtimePolicy: harness.runtimePolicy,
+            modelSelection: harness.modelSelection,
+            now: yield* DateTime.now,
+            ordinal: 2,
+            messageText: "Turn 2 after late pre-compaction completion",
+          }),
+          appContext: [
+            { key: "mcp_app_item_a", text: "Initial A" },
+            { key: "mcp_app_item_b", text: "Steered B" },
+          ],
+        });
+        yield* harness.nextTerminal();
+        const turn2Prompt = harness.prompts[2] ?? "";
+        assert.include(turn2Prompt, "<external_mcp_app_item_a>Initial A</external_mcp_app_item_a>");
+        assert.notInclude(turn2Prompt, "external_mcp_app_item_b");
+        assert.notInclude(turn2Prompt, "T3 Code interaction mode");
+        assert.notInclude(turn2Prompt, "<runtime_info>");
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.live(
+    "restores latest steered appContext without human cue on post-checkpoint automatic recovery and keeps ordinary non-compaction recovery bare",
+    () =>
+      Effect.gen(function* () {
+        const notFoundPayload = Buffer.from(
+          "Agent execution terminated due to error.\u0012agent executor error: Error 404, Message: Requested entity was not found., Status: NOT_FOUND, Details: []",
+        );
+
+        // Part 1: A -> human steer updates to B (delivery: "current") -> checkpoint -> 404 -> recovery sends B (not A).
+        const turn1Started = yield* Deferred.make<void>();
+        const turn1Gate = yield* Deferred.make<EffectAcpSchema.PromptResponse>();
+        const steerStarted = yield* Deferred.make<void>();
+        const steerGate = yield* Deferred.make<EffectAcpSchema.PromptResponse>();
+        const harness = yield* makeCheckpointHarness({
+          humanTurnCueEnabled: true,
+          onPrompt: ({ index, dbPath }) =>
+            Effect.sync(() => {
+              // During the steered prompt (index 2), Antigravity reaches the model, compacts at idx=2, then hits 404.
+              if (index === 2) {
+                appendNativeSteps(dbPath, [
+                  [0, USER_INPUT_STEP, STATUS_DONE],
+                  [1, PLANNER_RESPONSE_STEP, STATUS_DONE],
+                  [2, CHECKPOINT_STEP, STATUS_DONE],
+                  [3, PLANNER_RESPONSE_STEP, STATUS_DONE],
+                  [4, ERROR_MESSAGE_STEP, STATUS_DONE, notFoundPayload],
+                ]);
+              }
+            }),
+        });
+        harness.queuedResponses.push(
+          { _tag: "gated", started: turn1Started, gate: turn1Gate },
+          { _tag: "gated", started: steerStarted, gate: steerGate },
+        );
+
+        yield* harness.session.startTurn({
+          ...makeTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            instanceId: harness.instanceId,
+            runtimePolicy: harness.runtimePolicy,
+            modelSelection: harness.modelSelection,
+            now: yield* DateTime.now,
+            ordinal: 1,
+            messageText: "Turn 1 with snapshot A",
+          }),
+          appContext: [
+            { key: "t3_current_task_0", text: "Snapshot A", delivery: "current" },
+            { key: "mcp_app_item-1", text: "Session A" },
+          ],
+        });
+        yield* Deferred.await(turn1Started);
+        assert.include(
+          harness.prompts[0] ?? "",
+          "<external_t3_current_task_0>Snapshot A</external_t3_current_task_0>",
+        );
+        const turnStartedEvent = Option.getOrThrow(
+          yield* Stream.fromQueue(harness.events).pipe(
+            Stream.filter((event) => event.type === "provider_turn.updated"),
+            Stream.runHead,
+          ),
+        );
+        const providerTurnId = turnStartedEvent.providerTurn.id;
+
+        // Steer supplies updated snapshot B before compaction + 404.
+        yield* harness.session.steerTurn({
+          threadId: harness.threadId,
+          runId: RunId.make(`run:${harness.threadId}:1`),
+          providerThread: harness.providerThread,
+          providerTurnId,
+          message: {
+            createdBy: "user",
+            creationSource: "web",
+            messageId: MessageId.make("agy-steer-snapshot-b"),
+            text: "Switch to snapshot B",
+            attachments: [],
+          },
+          appContext: [
+            { key: "t3_current_task_0", text: "Snapshot B", delivery: "current" },
+            { key: "mcp_app_item-1", text: "Session B" },
+          ],
+        });
+        yield* Deferred.await(steerStarted);
+        yield* Deferred.succeed(turn1Gate, { stopReason: "end_turn" });
+        yield* Deferred.succeed(steerGate, { stopReason: "end_turn" });
+        yield* harness.nextTerminal();
+
+        // Prompt 3 is the automatic `continue` recovery: must carry B (never stale A), full instructions, and no human cue.
+        assert.equal(harness.prompts.length, 3);
+        const autoRecoveryPrompt = harness.prompts[2] ?? "";
+        assert.include(autoRecoveryPrompt, "continue");
+        assert.include(
+          autoRecoveryPrompt,
+          "<external_t3_current_task_0>Snapshot B</external_t3_current_task_0>",
+        );
+        assert.include(
+          autoRecoveryPrompt,
+          "<external_mcp_app_item-1>Session B</external_mcp_app_item-1>",
+        );
+        assert.notInclude(autoRecoveryPrompt, "Snapshot A");
+        assert.notInclude(autoRecoveryPrompt, "Session A");
+        assert.include(autoRecoveryPrompt, "T3 Code interaction mode");
+        assert.include(autoRecoveryPrompt, "<runtime_info>");
+        assert.notInclude(autoRecoveryPrompt, ANTIGRAVITY_HUMAN_TURN_CUE);
+
+        // Next turn at same checkpoint idx deduplicates session context.
+        const turn2Prompt = yield* harness.runTurn({
+          text: "Turn 2 after steered recovery",
+          note: "Session B",
+        });
+        assertNotReinjected(turn2Prompt);
+
+        // Part 2 (negative control): ordinary 404 recovery WITHOUT compaction must NOT replay current-delivery appContext.
+        const ordinaryHarness = yield* makeCheckpointHarness({
+          humanTurnCueEnabled: true,
+          onPrompt: ({ index, dbPath }) =>
+            Effect.sync(() => {
+              if (index === 1) {
+                appendNativeSteps(dbPath, [
+                  [0, USER_INPUT_STEP, STATUS_DONE],
+                  [1, PLANNER_RESPONSE_STEP, STATUS_DONE],
+                  [2, ERROR_MESSAGE_STEP, STATUS_DONE, notFoundPayload],
+                ]);
+              }
+            }),
+        });
+        yield* ordinaryHarness.session.startTurn({
+          ...makeTurnInput({
+            threadId: ordinaryHarness.threadId,
+            providerThread: ordinaryHarness.providerThread,
+            instanceId: ordinaryHarness.instanceId,
+            runtimePolicy: ordinaryHarness.runtimePolicy,
+            modelSelection: ordinaryHarness.modelSelection,
+            now: yield* DateTime.now,
+            ordinal: 1,
+            messageText: "Turn 1 no compaction then 404",
+          }),
+          appContext: [{ key: "t3_current_task_0", text: "Snapshot A", delivery: "current" }],
+        });
+        yield* ordinaryHarness.nextTerminal();
+        assert.equal(ordinaryHarness.prompts.length, 2);
+        assert.equal(ordinaryHarness.prompts[1], "continue");
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.live(
+    "reinjects session context on an internal continuation turn after a SQLite checkpoint",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makeCheckpointHarness();
+        assertReinjected(yield* harness.runTurn({ text: "Turn 1" }));
+        assertNotReinjected(yield* harness.runTurn({ text: "Turn 2" }));
+
+        appendNativeSteps(harness.dbPath, [
+          [0, USER_INPUT_STEP, STATUS_DONE],
+          [1, CHECKPOINT_STEP, STATUS_DONE],
+          [2, PLANNER_RESPONSE_STEP, STATUS_DONE],
+          [3, TOOL_STEP, STATUS_DONE],
+        ]);
+
+        // Internal server-originated continuation / app-owned wake turn reinjects full context.
+        const continuationPrompt = yield* harness.runTurn({
+          text: "Continue where you left off.",
+          createdBy: "agent",
+          creationSource: "server",
+          restartContinuationOfRunId: RunId.make("run:internal-continuation"),
+        });
+        assertReinjected(continuationPrompt);
+
+        // Next turn at the same checkpoint idx does not duplicate reinjection.
+        assertNotReinjected(yield* harness.runTurn({ text: "Turn 4 after continuation" }));
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.live(
+    "establishes baseline cleanly on a resumed session with a historical checkpoint and detects later checkpoints",
+    () =>
+      Effect.gen(function* () {
+        const resumedSessionId = "mock-session-1";
+        const harness = yield* makeCheckpointHarness({
+          initialNativeThreadId: resumedSessionId,
+          preSeedDb: ({ conversationsDir }) =>
+            Effect.sync(() => {
+              appendNativeSteps(`${conversationsDir}/${resumedSessionId}.db`, [
+                [0, USER_INPUT_STEP, STATUS_DONE],
+                [1, PLANNER_RESPONSE_STEP, STATUS_DONE],
+                [2, CHECKPOINT_STEP, STATUS_DONE],
+                [3, PLANNER_RESPONSE_STEP, STATUS_DONE],
+              ]);
+            }),
+        });
+
+        // Turn 1 after resume performs normal initial injection while historical idx=2 is baseline.
+        assertReinjected(yield* harness.runTurn({ text: "Resumed turn 1" }));
+        // Turn 2 with unchanged historical checkpoint idx=2 must NOT spuriously reinject.
+        assertNotReinjected(yield* harness.runTurn({ text: "Resumed turn 2" }));
+
+        // A new checkpoint idx=9 (> 2) triggers reinjection cleanly.
+        appendNativeSteps(harness.dbPath, [
+          [9, CHECKPOINT_STEP, STATUS_DONE],
+          [10, PLANNER_RESPONSE_STEP, STATUS_DONE],
+          [11, TOOL_STEP, STATUS_DONE],
+        ]);
+        assertReinjected(yield* harness.runTurn({ text: "Resumed turn 3 after new checkpoint" }));
+        assertNotReinjected(yield* harness.runTurn({ text: "Resumed turn 4 clean" }));
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.live("degrades safely when the session DB is missing the status column or unreadable", () =>
+    Effect.gen(function* () {
+      const resumedSessionId = "mock-session-1";
+      const harness = yield* makeCheckpointHarness({
+        initialNativeThreadId: resumedSessionId,
+        preSeedDb: ({ conversationsDir }) =>
+          Effect.sync(() => {
+            const database = new NodeSqlite.DatabaseSync(
+              `${conversationsDir}/${resumedSessionId}.db`,
+            );
+            try {
+              database.exec(
+                "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_payload BLOB)",
+              );
+              database
+                .prepare("INSERT INTO steps VALUES (?, ?, ?)")
+                .run(0, CHECKPOINT_STEP, Buffer.from("legacy"));
+            } finally {
+              database.close();
+            }
+          }),
+      });
+
+      assertReinjected(yield* harness.runTurn({ text: "Legacy schema turn 1" }));
+      assertNotReinjected(yield* harness.runTurn({ text: "Legacy schema turn 2" }));
+    }).pipe(Effect.provide(layerSession)),
+  );
+});
