@@ -1554,5 +1554,350 @@ describe("readAntigravityContextVersion", () => {
           assert.strictEqual(getAntigravityOutcomeDetails(out5).resumeWithContinue, true);
         }).pipe(Effect.provide(NodeServices.layer)),
     );
+
+    it.effect(
+      "cleans protobuf length prefixes from gRPC statuses and allows bounded resume only for mid-stream 400 INVALID_ARGUMENT",
+      () =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const profileDirectory = yield* fs.makeTempDirectoryScoped();
+          const conversations = path.join(profileDirectory, "antigravity-acp", "conversations");
+          yield* fs.makeDirectory(conversations, { recursive: true });
+          const sessionId = "77777777-7777-4777-8777-777777777777";
+          const dbPath = path.join(conversations, `${sessionId}.db`);
+          const varint = (value: number) => {
+            const bytes: number[] = [];
+            let remaining = value;
+            do {
+              let byte = remaining & 0x7f;
+              remaining >>>= 7;
+              if (remaining > 0) byte |= 0x80;
+              bytes.push(byte);
+            } while (remaining > 0);
+            return Buffer.from(bytes);
+          };
+          const protoField = (field: number, body: Uint8Array) =>
+            Buffer.concat([varint((field << 3) | 2), varint(body.length), body]);
+          const append = (rows: ReadonlyArray<readonly [number, number, number, Uint8Array]>) => {
+            const database = new NodeSqlite.DatabaseSync(dbPath);
+            try {
+              database.exec(
+                "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_format INTEGER, step_payload BLOB)",
+              );
+              const insert = database.prepare("INSERT INTO steps VALUES (?, ?, ?, 0, ?)");
+              for (const [idx, type, status, payload] of rows) {
+                insert.run(idx, type, status, payload);
+              }
+            } finally {
+              database.close();
+            }
+          };
+
+          // 66-byte message -> varint length byte is 0x42 ('B'), previously captured as BINVALID_ARGUMENT.
+          const prefixedInvalidArg = Buffer.concat([
+            Buffer.from("\n(Agent execution terminated due to error.\u0012"),
+            Buffer.from([0x42]),
+            Buffer.from("INVALID_ARGUMENT (code 400): Request contains an invalid argument."),
+          ]);
+          // 79-byte message -> varint length byte is 0x4f ('O'), previously captured as OFAILED_PRECONDITION.
+          const prefixedFailedPrecondition = Buffer.concat([
+            Buffer.from("\n(Agent execution terminated due to error.\u0012"),
+            Buffer.from([0x4f]),
+            Buffer.from(
+              "FAILED_PRECONDITION (code 400): User location is not supported for the API use.",
+            ),
+          ]);
+          const streamedPlannerErrorPayload = Buffer.concat([
+            protoField(
+              20,
+              Buffer.concat([
+                protoField(3, Buffer.from("Checking scheduled tasks...")),
+                protoField(7, protoField(2, Buffer.from("call_mcp_tool"))),
+              ]),
+            ),
+            protoField(
+              31,
+              protoField(
+                2,
+                Buffer.from(
+                  "transport error (InvalidArgument, HTTP 400): Request contains an invalid argument.: INVALID_ARGUMENT (code 400): Request contains an invalid argument.",
+                ),
+              ),
+            ),
+          ]);
+          const donePlannerPayload = protoField(20, protoField(1, Buffer.from("Step 1 done.")));
+
+          // 1. Mid-stream 400 INVALID_ARGUMENT after thinking+tool_call streamed in failed planner -> recoverable
+          append([[0, USER_INPUT, STATUS_DONE, Buffer.from("turn 1")]]);
+          const checkMidStream = yield* watchAntigravityPromptOutcome(profileDirectory, sessionId);
+          append([
+            [1, PLANNER_RESPONSE, STATUS_STEP_ERROR, streamedPlannerErrorPayload],
+            [2, ERROR_MESSAGE, STATUS_DONE, prefixedInvalidArg],
+          ]);
+          const midOut = yield* checkMidStream({ stopReason: "end_turn" });
+          const midFailure = failureOf(midOut);
+          assert.deepEqual(midFailure, {
+            failure: {
+              class: "provider_error",
+              message: "Request contains an invalid argument.",
+              code: "INVALID_ARGUMENT",
+              retryable: true,
+            },
+            threadDisposition: "reusable",
+            resumeWith: "continue",
+          });
+          assert.strictEqual(getAntigravityOutcomeDetails(midOut).resumeWithContinue, true);
+
+          // 2. Pre-flight 400 INVALID_ARGUMENT (no streamed output on failing planner, even if an earlier
+          // planner step in the same turn succeeded) -> NOT retryable, clean INVALID_ARGUMENT code
+          append([[3, USER_INPUT, STATUS_DONE, Buffer.from("turn 2")]]);
+          const checkPreFlight = yield* watchAntigravityPromptOutcome(profileDirectory, sessionId);
+          append([
+            [4, PLANNER_RESPONSE, STATUS_DONE, donePlannerPayload],
+            [5, PLANNER_RESPONSE, STATUS_STEP_ERROR, errorPayload("HTTP 400): bad request")],
+            [6, ERROR_MESSAGE, STATUS_DONE, prefixedInvalidArg],
+          ]);
+          const preOut = yield* checkPreFlight({ stopReason: "end_turn" });
+          const preFailure = failureOf(preOut);
+          assert.strictEqual(preFailure?.failure.code, "INVALID_ARGUMENT");
+          assert.strictEqual(preFailure?.failure.retryable, false);
+          assert.isUndefined(preFailure?.resumeWith);
+          assert.strictEqual(getAntigravityOutcomeDetails(preOut).resumeWithContinue, false);
+
+          // 3. FAILED_PRECONDITION (400) even after streamed planner step -> NOT retryable, clean code
+          append([[7, USER_INPUT, STATUS_DONE, Buffer.from("turn 3")]]);
+          const checkPrecondition = yield* watchAntigravityPromptOutcome(
+            profileDirectory,
+            sessionId,
+          );
+          append([
+            [8, PLANNER_RESPONSE, STATUS_STEP_ERROR, streamedPlannerErrorPayload],
+            [9, ERROR_MESSAGE, STATUS_DONE, prefixedFailedPrecondition],
+          ]);
+          const preconditionFailure = failureOf(
+            yield* checkPrecondition({ stopReason: "end_turn" }),
+          );
+          assert.strictEqual(preconditionFailure?.failure.code, "FAILED_PRECONDITION");
+          assert.strictEqual(preconditionFailure?.failure.retryable, false);
+          assert.isUndefined(preconditionFailure?.resumeWith);
+
+          // 4. Permanent INVALID_ARGUMENT variants (context length, signature, thought_signature) -> NOT retryable
+          append([[10, USER_INPUT, STATUS_DONE, Buffer.from("turn 4")]]);
+          const checkPermanentVariants = yield* watchAntigravityPromptOutcome(
+            profileDirectory,
+            sessionId,
+          );
+          for (const [offset, errMsg] of [
+            "INVALID_ARGUMENT (code 400): Request exceeds the maximum context length.",
+            "INVALID_ARGUMENT (code 400): context_length_exceeded",
+            "INVALID_ARGUMENT (code 400): Function call is missing a thought_signature in functionCall parts.",
+            "INVALID_ARGUMENT (code 400): Invalid `signature` in `thinking` block",
+          ].entries()) {
+            const base = 11 + offset * 3;
+            append([
+              [base, USER_INPUT, STATUS_DONE, Buffer.from(`perm ${offset}`)],
+              [base + 1, PLANNER_RESPONSE, STATUS_STEP_ERROR, streamedPlannerErrorPayload],
+              [base + 2, ERROR_MESSAGE, STATUS_DONE, errorPayload(errMsg)],
+            ]);
+            const permFailure = failureOf(
+              yield* checkPermanentVariants({ stopReason: "end_turn" }),
+            );
+            assert.strictEqual(permFailure?.failure.code, "INVALID_ARGUMENT");
+            assert.strictEqual(permFailure?.failure.retryable, false);
+            assert.isUndefined(permFailure?.resumeWith);
+          }
+
+          // 5. Old streamed failed planner must NOT bleed across intervening 503 or CANCELED planner
+          const checkBoundary1 = yield* watchAntigravityPromptOutcome(profileDirectory, sessionId);
+          append([
+            [30, USER_INPUT, STATUS_DONE, Buffer.from("boundary 1")],
+            [31, PLANNER_RESPONSE, STATUS_STEP_ERROR, streamedPlannerErrorPayload],
+            [32, ERROR_MESSAGE, STATUS_DONE, errorPayload("UNAVAILABLE (code 503): Unavailable")],
+            [33, PLANNER_RESPONSE, STATUS_CANCELED, Buffer.from("")],
+            [34, ERROR_MESSAGE, STATUS_DONE, prefixedInvalidArg],
+          ]);
+          const boundary1Failure = failureOf(yield* checkBoundary1({ stopReason: "end_turn" }));
+          assert.strictEqual(boundary1Failure?.failure.code, "INVALID_ARGUMENT");
+          assert.strictEqual(boundary1Failure?.failure.retryable, false);
+          assert.isUndefined(boundary1Failure?.resumeWith);
+
+          const checkBoundary2 = yield* watchAntigravityPromptOutcome(profileDirectory, sessionId);
+          append([
+            [40, USER_INPUT, STATUS_DONE, Buffer.from("boundary 2")],
+            [41, PLANNER_RESPONSE, STATUS_STEP_ERROR, streamedPlannerErrorPayload],
+            [42, ERROR_MESSAGE, STATUS_DONE, errorPayload("UNAVAILABLE (code 503): Unavailable")],
+            [43, ERROR_MESSAGE, STATUS_DONE, prefixedInvalidArg],
+          ]);
+          const boundary2Failure = failureOf(yield* checkBoundary2({ stopReason: "end_turn" }));
+          assert.strictEqual(boundary2Failure?.failure.code, "INVALID_ARGUMENT");
+          assert.strictEqual(boundary2Failure?.failure.retryable, false);
+          assert.isUndefined(boundary2Failure?.resumeWith);
+
+          // 5b. NATIVE_RETRY_ATTEMPT ("API error (attempt 1)... 503") must NOT let earlier 503
+          // streamed planner bleed into a later 400 error (normal or continuation check).
+          const http503Attempt1 = Buffer.from(
+            "API error (attempt 1): transport error (Unavailable, HTTP 503): The service is currently unavailable. Please try again later.: UNAVAILABLE (code 503): The service is currently unavailable. Please try again later.",
+          );
+          append([[44, USER_INPUT, STATUS_DONE, Buffer.from("boundary 3")]]);
+          const checkBoundary3 = yield* watchAntigravityPromptOutcome(profileDirectory, sessionId);
+          const checkBoundary3ContAnchor = yield* watchAntigravityPromptOutcome(
+            profileDirectory,
+            sessionId,
+          );
+          append([
+            [45, PLANNER_RESPONSE, STATUS_STEP_ERROR, streamedPlannerErrorPayload],
+            [46, ERROR_MESSAGE, STATUS_DONE, http503Attempt1],
+            [47, ERROR_MESSAGE, STATUS_DONE, prefixedInvalidArg],
+          ]);
+          const boundary3Failure = failureOf(yield* checkBoundary3({ stopReason: "end_turn" }));
+          assert.strictEqual(boundary3Failure?.failure.code, "INVALID_ARGUMENT");
+          assert.strictEqual(boundary3Failure?.failure.retryable, false);
+          assert.isUndefined(boundary3Failure?.resumeWith);
+          const boundary3ContCheck = yield* watchAntigravityContinuationOutcome(
+            profileDirectory,
+            sessionId,
+            checkBoundary3ContAnchor,
+          );
+          const boundary3ContFailure = failureOf(
+            yield* boundary3ContCheck({ stopReason: "end_turn" }, { continuation: true }),
+          );
+          assert.strictEqual(boundary3ContFailure?.failure.code, "INVALID_ARGUMENT");
+          assert.strictEqual(boundary3ContFailure?.failure.retryable, false);
+          assert.isUndefined(boundary3ContFailure?.resumeWith);
+
+          // 6. 95-byte protobuf string field (varint length byte = 0x5f '_') must decode cleanly
+          // at protobuf boundary without polluting status code as `_INVALID_ARGUMENT`.
+          const ninetyFiveByteInvalidArg =
+            "INVALID_ARGUMENT (code 400): Request contains an invalid argument from upstream stream abort!!!";
+          assert.strictEqual(ninetyFiveByteInvalidArg.length, 0x5f);
+          const protobufLen5fInvalidArg = Buffer.concat([
+            protoField(1, Buffer.from("Agent execution terminated due to error.")),
+            protoField(2, Buffer.from(ninetyFiveByteInvalidArg)),
+          ]);
+          const check5f = yield* watchAntigravityPromptOutcome(profileDirectory, sessionId);
+          append([
+            [48, USER_INPUT, STATUS_DONE, Buffer.from("proto 0x5f")],
+            [49, PLANNER_RESPONSE, STATUS_STEP_ERROR, streamedPlannerErrorPayload],
+            [50, ERROR_MESSAGE, STATUS_DONE, protobufLen5fInvalidArg],
+          ]);
+          const proto5fFailure = failureOf(yield* check5f({ stopReason: "end_turn" }));
+          assert.strictEqual(proto5fFailure?.failure.code, "INVALID_ARGUMENT");
+          assert.strictEqual(proto5fFailure?.failure.retryable, true);
+          assert.strictEqual(proto5fFailure?.resumeWith, "continue");
+
+          // 7. Compound non-canonical status names must keep their full name and not strip suffixes
+          for (const [idxOffset, rawStatus] of [
+            [0, "CUSTOM_INVALID_ARGUMENT"],
+            [1, "X_INTERNAL"],
+            [2, "_INVALID_ARGUMENT"],
+          ] as const) {
+            const checkCustom = yield* watchAntigravityPromptOutcome(profileDirectory, sessionId);
+            const base = 60 + idxOffset * 2;
+            append([
+              [base, USER_INPUT, STATUS_DONE, Buffer.from(`custom ${idxOffset}`)],
+              [
+                base + 1,
+                ERROR_MESSAGE,
+                STATUS_DONE,
+                errorPayload(`${rawStatus} (code 400): Custom error.`),
+              ],
+            ]);
+            const customFailure = failureOf(yield* checkCustom({ stopReason: "end_turn" }));
+            assert.strictEqual(customFailure?.failure.code, rawStatus);
+            assert.strictEqual(customFailure?.failure.retryable, false);
+          }
+
+          // 8. Normal ASCII error strings whose bytes happen to look like protobuf tags/lengths
+          // (82-byte INVALID_ARGUMENT, 71-byte RESOURCE_EXHAUSTED) stay intact in both plain
+          // text and valid protobuf envelopes.
+          const plain82InvalidArg =
+            "INVALID_ARGUMENT (code 400): Request contains an invalid argument. Try again soon.";
+          assert.strictEqual(plain82InvalidArg.length, 82);
+          for (const [offset, payload] of [
+            [0, Buffer.from(plain82InvalidArg)],
+            [1, protoField(2, Buffer.from(plain82InvalidArg))],
+          ] as const) {
+            const check82 = yield* watchAntigravityPromptOutcome(profileDirectory, sessionId);
+            const base = 70 + offset * 3;
+            append([
+              [base, USER_INPUT, STATUS_DONE, Buffer.from(`ascii 82 ${offset}`)],
+              [base + 1, PLANNER_RESPONSE, STATUS_STEP_ERROR, streamedPlannerErrorPayload],
+              [base + 2, ERROR_MESSAGE, STATUS_DONE, payload],
+            ]);
+            const f82 = failureOf(yield* check82({ stopReason: "end_turn" }));
+            assert.strictEqual(f82?.failure.code, "INVALID_ARGUMENT");
+            assert.strictEqual(f82?.failure.retryable, true);
+            assert.strictEqual(f82?.resumeWith, "continue");
+          }
+
+          const plain71Quota =
+            "RESOURCE_EXHAUSTED (code 429): Rate limit exceeded. Please retry later.";
+          assert.strictEqual(plain71Quota.length, 71);
+          for (const [offset, payload] of [
+            [0, Buffer.from(plain71Quota)],
+            [1, protoField(2, Buffer.from(plain71Quota))],
+          ] as const) {
+            const check71 = yield* watchAntigravityPromptOutcome(profileDirectory, sessionId);
+            const base = 80 + offset * 2;
+            append([
+              [base, USER_INPUT, STATUS_DONE, Buffer.from(`ascii 71 ${offset}`)],
+              [base + 1, ERROR_MESSAGE, STATUS_DONE, payload],
+            ]);
+            const f71 = failureOf(yield* check71({ stopReason: "end_turn" }));
+            assert.strictEqual(f71?.failure.code, "RESOURCE_EXHAUSTED");
+            assert.strictEqual(f71?.failure.class, "usage_limit");
+            assert.strictEqual(f71?.failure.retryable, true);
+          }
+
+          // 9. Empty/NULL error payloads still emit generic provider_error (never undefined/in_progress).
+          const appendNullable = (
+            rows: ReadonlyArray<readonly [number, number, number, Uint8Array | null]>,
+          ) => {
+            const database = new NodeSqlite.DatabaseSync(dbPath);
+            try {
+              const insert = database.prepare("INSERT INTO steps VALUES (?, ?, ?, 0, ?)");
+              for (const [idx, type, status, payload] of rows) {
+                insert.run(idx, type, status, payload);
+              }
+            } finally {
+              database.close();
+            }
+          };
+          for (const [offset, errType, errStatus, errBlob] of [
+            [0, ERROR_MESSAGE, STATUS_DONE, Buffer.alloc(0)],
+            [1, ERROR_MESSAGE, STATUS_DONE, null],
+            [2, PLANNER_RESPONSE, STATUS_STEP_ERROR, Buffer.alloc(0)],
+          ] as const) {
+            const base = 90 + offset * 2;
+            append([[base, USER_INPUT, STATUS_DONE, Buffer.from(`empty err ${offset}`)]]);
+            const checkEmpty = yield* watchAntigravityPromptOutcome(profileDirectory, sessionId);
+            const checkEmptyContAnchor = yield* watchAntigravityPromptOutcome(
+              profileDirectory,
+              sessionId,
+            );
+            appendNullable([[base + 1, errType, errStatus, errBlob]]);
+            const normEmpty = failureOf(yield* checkEmpty({ stopReason: "end_turn" }));
+            assert.strictEqual(normEmpty?.failure.class, "provider_error");
+            assert.strictEqual(
+              normEmpty?.failure.message,
+              "Antigravity stopped this turn because of an error.",
+            );
+            const contCheck = yield* watchAntigravityContinuationOutcome(
+              profileDirectory,
+              sessionId,
+              checkEmptyContAnchor,
+            );
+            const contEmpty = failureOf(
+              yield* contCheck({ stopReason: "end_turn" }, { continuation: true }),
+            );
+            assert.strictEqual(contEmpty?.failure.class, "provider_error");
+            assert.strictEqual(
+              contEmpty?.failure.message,
+              "Antigravity stopped this turn because of an error.",
+            );
+          }
+        }).pipe(Effect.provide(NodeServices.layer)),
+    );
   });
 });

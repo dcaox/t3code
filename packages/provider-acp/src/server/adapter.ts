@@ -196,6 +196,7 @@ const ACP_DEFAULT_RUNNING_INACTIVITY_LIMIT_MILLIS = 15 * 60_000;
 const ACP_RECOVERY_TIER_A_MAX_NO_PROGRESS = 4;
 const ACP_RECOVERY_TIER_B_MAX_NO_PROGRESS = 3;
 const ACP_RECOVERY_TOTAL_MAX_ATTEMPTS = 24;
+const ACP_INVALID_ARGUMENT_MAX_ATTEMPTS = 2;
 const ACP_RECOVERY_EXECUTOR_EXIT_TIMEOUT_MILLIS = 8_000;
 const ACP_BUSY_PROMPT_MAX_ATTEMPTS = 15;
 const ACP_BUSY_PROMPT_MAX_MILLIS = 60_000;
@@ -665,6 +666,7 @@ export interface AcpTurnRecoveryState {
   attemptEpoch: number;
   consecutiveInProcessFailures: number;
   consecutiveRestartRecoveries: number;
+  noProgressInvalidArgumentFailures: number;
   totalRecoveryAttempts: number;
   inFlight: boolean;
   oldRuntimeClosed: boolean;
@@ -4442,6 +4444,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   if (context.nativeOutcomeWait?.inProgress?.reason !== "retrying") {
                     context.recovery.consecutiveInProcessFailures = 0;
                     context.recovery.consecutiveRestartRecoveries = 0;
+                    context.recovery.noProgressInvalidArgumentFailures = 0;
                     if (context.providerRetry !== undefined) {
                       yield* completeProviderRetryIfActive(context);
                     }
@@ -12261,6 +12264,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             if (resumedHealthyGeneration && context !== undefined) {
               context.recovery.consecutiveInProcessFailures = 0;
               context.recovery.consecutiveRestartRecoveries = 0;
+              context.recovery.noProgressInvalidArgumentFailures = 0;
             }
             const stepAdvanced =
               recorded.lastStepIndex !== undefined &&
@@ -12296,6 +12300,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               context.maxConfirmedStepIndex = recorded.lastStepIndex;
               context.recovery.consecutiveInProcessFailures = 0;
               context.recovery.consecutiveRestartRecoveries = 0;
+              context.recovery.noProgressInvalidArgumentFailures = 0;
             }
             const limitMillis = nativeInProgressLimitMillis(effectiveReason, retryAfterMillis);
             const episodeExceeded =
@@ -12375,6 +12380,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             if (prevResumedHealthy && context !== undefined) {
               context.recovery.consecutiveInProcessFailures = 0;
               context.recovery.consecutiveRestartRecoveries = 0;
+              context.recovery.noProgressInvalidArgumentFailures = 0;
             }
             const episodeExceeded =
               prevInProgress.retryEpisodeStartedAt !== undefined &&
@@ -12639,6 +12645,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   if (recorded === "completed") {
                     context.recovery.consecutiveInProcessFailures = 0;
                     context.recovery.consecutiveRestartRecoveries = 0;
+                    context.recovery.noProgressInvalidArgumentFailures = 0;
                     yield* completeProviderRetryIfActive(context);
                   }
                   context.nativeRecoveryInProgress = false;
@@ -14255,6 +14262,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   ) {
                     context.recovery.consecutiveInProcessFailures = 0;
                     context.recovery.consecutiveRestartRecoveries = 0;
+                    context.recovery.noProgressInvalidArgumentFailures = 0;
                     yield* completeProviderRetryIfActive(context);
                   }
                   const failure =
@@ -14735,6 +14743,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 attemptEpoch: 0,
                 consecutiveInProcessFailures: 0,
                 consecutiveRestartRecoveries: 0,
+                noProgressInvalidArgumentFailures: 0,
                 totalRecoveryAttempts: 0,
                 inFlight: false,
                 oldRuntimeClosed: false,
@@ -15522,6 +15531,11 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           }
         });
 
+        const isTransientInvalidArgumentFailure = (failed: AcpPromptOutcomeFailure): boolean =>
+          failed.failure.class === "provider_error" &&
+          failed.failure.code === "INVALID_ARGUMENT" &&
+          failed.failure.retryable === true;
+
         const isHardNonRecoverableFailure = (
           failed: AcpPromptOutcomeFailure,
           nowMillis: number,
@@ -15529,6 +15543,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           if (failed.threadDisposition === "broken") return true;
           const failure = failed.failure;
           if (
+            failure.retryable === false ||
             failure.code === "VALIDATION_REQUIRED" ||
             failure.code === "-32000" ||
             failure.code === "-32602" ||
@@ -15549,6 +15564,29 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             return !details.resumeWithContinue && backoffMs > ACP_NATIVE_RETRY_MAX_BACKOFF_MILLIS;
           }
           return false;
+        };
+
+        const hasActionableRecoveryPath = (
+          context: ActiveAcpTurn,
+          failed: AcpPromptOutcomeFailure,
+          runtimeDead: boolean,
+        ): boolean => {
+          if (runtimeDead) return true;
+          if (
+            (context.dispatchEvidence.dispatchState === "definitely_not_sent" &&
+              !context.dispatchEvidence.isContinuationNoPrompt) ||
+            context.dispatchEvidence.dispatchState === "possibly_sent" ||
+            context.dispatchEvidence.dispatchState === "agent_rejected_busy"
+          ) {
+            return true;
+          }
+          const details = readOutcomeDetails(failed);
+          return (
+            details.trailingCanceledPlanner ||
+            details.resumeWithContinue ||
+            failed.resumeWith !== undefined ||
+            details.unreadable
+          );
         };
 
         const runTurnRecovery = Effect.fn("AcpAdapterV2.runTurnRecovery")(function* (
@@ -15611,6 +15649,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           const performExclusiveColdRestart = Effect.fnUntraced(function* (
             triggerFailure: AcpPromptOutcomeFailure,
             plannedDelayMillis: number,
+            maxAttempts: number = recoveryPolicy.maxTotalAttempts,
           ): Effect.fn.Return<
             | { readonly _tag: "committed" }
             | { readonly _tag: "aborted" }
@@ -15655,7 +15694,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     sessionId: context.nativeThreadId,
                     failure: triggerFailure.failure,
                     retryDelayMs: plannedDelayMillis,
-                    maxAttempts: recoveryPolicy.maxTotalAttempts,
+                    maxAttempts,
                   });
                   return {
                     _tag: "teardown" as const,
@@ -16027,14 +16066,38 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             while (isClaimStillValid()) {
               if (!observeOnlyCycle) {
                 const nowMs = yield* Clock.currentTimeMillis;
-                if (isHardNonRecoverableFailure(currentFailure, nowMs)) {
+                if (
+                  isHardNonRecoverableFailure(currentFailure, nowMs) ||
+                  !hasActionableRecoveryPath(context, currentFailure, runtimeDead)
+                ) {
                   yield* finalizeRecoveredTerminal(currentFailure, false);
+                  return;
+                }
+                const invalidArgumentLimit = Math.min(
+                  recoveryPolicy.maxTotalAttempts,
+                  ACP_INVALID_ARGUMENT_MAX_ATTEMPTS,
+                );
+                const transientInvalidArg = isTransientInvalidArgumentFailure(currentFailure);
+                if (
+                  transientInvalidArg &&
+                  context.recovery.noProgressInvalidArgumentFailures >= invalidArgumentLimit
+                ) {
+                  yield* finalizeRecoveredTerminal(currentFailure, true);
                   return;
                 }
                 if (context.recovery.totalRecoveryAttempts >= recoveryPolicy.maxTotalAttempts) {
                   yield* finalizeRecoveredTerminal(currentFailure, true);
                   return;
                 }
+                const nextNoProgressInvalidArg = transientInvalidArg
+                  ? context.recovery.noProgressInvalidArgumentFailures + 1
+                  : context.recovery.noProgressInvalidArgumentFailures;
+                const plannedMaxAttempts =
+                  transientInvalidArg &&
+                  context.recovery.totalRecoveryAttempts + 1 === nextNoProgressInvalidArg &&
+                  context.providerRetry?.retry.maxAttempts !== recoveryPolicy.maxTotalAttempts
+                    ? invalidArgumentLimit
+                    : recoveryPolicy.maxTotalAttempts;
                 const needTierB =
                   runtimeDead ||
                   !steersWithPrompt ||
@@ -16049,13 +16112,18 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     return;
                   }
                   context.recovery.consecutiveRestartRecoveries += 1;
+                  context.recovery.noProgressInvalidArgumentFailures = nextNoProgressInvalidArg;
                   context.recovery.totalRecoveryAttempts += 1;
                   const serverDelay = readOutcomeDetails(currentFailure).retryAfterMillis;
                   const delayMs = yield* computeRecoveryBackoffMillis(
                     context.recovery.consecutiveRestartRecoveries,
                     serverDelay,
                   );
-                  const restartResult = yield* performExclusiveColdRestart(currentFailure, delayMs);
+                  const restartResult = yield* performExclusiveColdRestart(
+                    currentFailure,
+                    delayMs,
+                    plannedMaxAttempts,
+                  );
                   if (restartResult._tag === "aborted") return;
                   if (restartResult._tag === "terminal") {
                     yield* finalizeRecoveredTerminal(
@@ -16072,6 +16140,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   runtimeDead = false;
                 } else {
                   context.recovery.consecutiveInProcessFailures += 1;
+                  context.recovery.noProgressInvalidArgumentFailures = nextNoProgressInvalidArg;
                   context.recovery.totalRecoveryAttempts += 1;
                   const serverDelay = readOutcomeDetails(currentFailure).retryAfterMillis;
                   const delayMs = yield* computeRecoveryBackoffMillis(
@@ -16085,7 +16154,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       sessionId: context.nativeThreadId,
                       failure: currentFailure.failure,
                       retryDelayMs: delayMs,
-                      maxAttempts: recoveryPolicy.maxTotalAttempts,
+                      maxAttempts: plannedMaxAttempts,
                     }),
                   );
                   if (delayMs > 0) {
@@ -16377,7 +16446,16 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               return false;
             }
             const nowMs = yield* Clock.currentTimeMillis;
-            if (isHardNonRecoverableFailure(failed, nowMs)) {
+            const runtimeDead =
+              claimOptions?.isRuntimeTermination === true ||
+              (yield* Ref.get(runtimeRestartRequired));
+            if (
+              isHardNonRecoverableFailure(failed, nowMs) ||
+              !hasActionableRecoveryPath(context, failed, runtimeDead) ||
+              (isTransientInvalidArgumentFailure(failed) &&
+                context.recovery.noProgressInvalidArgumentFailures >=
+                  Math.min(recoveryPolicy.maxTotalAttempts, ACP_INVALID_ARGUMENT_MAX_ATTEMPTS))
+            ) {
               return false;
             }
             const canAutoRecover =

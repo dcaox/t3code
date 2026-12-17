@@ -35,6 +35,8 @@ import {
 const STEP_METADATA = 5;
 const METADATA_TOOL_CALL = 4;
 const STEP_PLANNER_RESPONSE = 20;
+const PLANNER_RESPONSE_TEXT = 1;
+const PLANNER_THINKING_TEXT = 3;
 const PLANNER_TOOL_CALLS = 7;
 const STEP_INVOKE_SUBAGENT = 143;
 const INVOKE_SPECS = 9;
@@ -234,6 +236,17 @@ export const antigravityPlannerStepHasToolCalls = safely((payload): boolean | un
   const planner = message(payload, STEP_PLANNER_RESPONSE);
   if (planner === undefined) return undefined;
   return messages(planner, PLANNER_TOOL_CALLS).length > 0;
+});
+
+/** Whether a protobuf `PLANNER_RESPONSE` step payload already streamed model output (text, thinking, or tool calls). */
+export const antigravityPlannerStepHasModelOutput = safely((payload): boolean | undefined => {
+  const planner = message(payload, STEP_PLANNER_RESPONSE);
+  if (planner === undefined) return false;
+  return (
+    messages(planner, PLANNER_RESPONSE_TEXT).some((chunk) => chunk.length > 0) ||
+    messages(planner, PLANNER_THINKING_TEXT).some((chunk) => chunk.length > 0) ||
+    messages(planner, PLANNER_TOOL_CALLS).some((call) => call.length > 0)
+  );
 });
 
 const plannerInvokeCallIds = safely((payload): ReadonlyArray<string> => {

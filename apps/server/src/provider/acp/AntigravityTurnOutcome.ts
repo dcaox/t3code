@@ -12,7 +12,9 @@ import * as Schema from "effect/Schema";
 import type * as EffectAcpSchema from "effect-acp/compat";
 
 import {
+  antigravityPlannerStepHasModelOutput,
   antigravityPlannerStepHasToolCalls,
+  protoFields,
   readAntigravityDetachedSideEffectRisk,
 } from "./AntigravityChildWork.ts";
 import {
@@ -66,6 +68,9 @@ const API_ERROR =
   /Error (\d{3}), Message: ((?:(?!, Status: |Error \d{3}, Message: ).)+), Status: ([A-Z_]+|\d{3}[^,\n]*)/s;
 // Antigravity 1.5 with a Google account writes "STATUS (code NNN): message".
 const STATUS_ERROR = /(?<![A-Z_])([A-Z_]+) \(code (\d{3})\): (\P{Cc}+)/u;
+// Permanent INVALID_ARGUMENT errors (schema/context/signature/payload size) must not auto-retry.
+const PERMANENT_INVALID_ARGUMENT =
+  /(?:invalid_request_error|context[_ ]?length(?:_exceeded)?|token[_ ]?limit|too many tokens|maximum context|exceeds the maximum|payload (?:size|too large)|schema|function_declarations|invalid tool|unsupported|malformed|field required|thought_signature|invalid\s+`?signature`?)/i;
 // Newer Antigravity builds attach the HTTP JSON body (pretty-printed or compact) to the error step.
 const ERROR_JSON_START = /\{\s*"error"\s*:/g;
 const decodeVerificationError = Schema.decodeUnknownOption(
@@ -143,9 +148,10 @@ interface InspectedTurnSteps {
     | {
         readonly idx: number;
         readonly source: "error_step" | "failed_planner";
-        readonly payload: Uint8Array | null;
+        readonly errorText: string;
       }
     | undefined;
+  readonly failedPlannerStreamedOutput: boolean;
   readonly trailingCanceledPlanner: boolean;
   readonly trailingInProgress: boolean;
 }
@@ -284,11 +290,148 @@ const isInProgressStepStatus = (status: number | null): boolean =>
   status === RUNNING_STEP_STATUS ||
   status === WAITING_STEP_STATUS;
 
-const readStepPayloadPrefix = (
+const utf8FatalDecoder = new TextDecoder("utf-8", { fatal: true });
+const utf8LenientDecoder = new TextDecoder();
+const NON_TEXT_PROTO_CONTROL = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u;
+const LEADING_NEWLINE_PLAIN_ERROR =
+  /^\n(?:Agent execution|Error \d{3}, Message:|HTTP \d{3}\b|(?:FAILED_PRECONDITION|RESOURCE_EXHAUSTED|DEADLINE_EXCEEDED|INVALID_ARGUMENT|PERMISSION_DENIED|UNAUTHENTICATED|ALREADY_EXISTS|UNIMPLEMENTED|OUT_OF_RANGE|UNAVAILABLE|CANCELLED|DATA_LOSS|NOT_FOUND|INTERNAL|ABORTED|UNKNOWN|QUOTA_EXHAUSTED) \(code \d{3}\):)/;
+
+function decodePlainTextLeaf(bytes: Uint8Array): string | undefined {
+  let decoded: string;
+  try {
+    decoded = utf8FatalDecoder.decode(bytes);
+  } catch {
+    return undefined;
+  }
+  if (NON_TEXT_PROTO_CONTROL.test(decoded)) {
+    return undefined;
+  }
+  // A leading 0x0a ('\n') can also be protobuf field 1 wire type 2 (`0x0a <len> ...`); unwrap as
+  // protobuf unless it already starts with a plain unprefixed error/status line.
+  if (bytes[0] === 0x0a && !LEADING_NEWLINE_PLAIN_ERROR.test(decoded)) {
+    return undefined;
+  }
+  return decoded;
+}
+
+function collectProtoFieldValue(value: Uint8Array, out: Array<string>): void {
+  if (value.length === 0) return;
+  const plain = decodePlainTextLeaf(value);
+  if (plain !== undefined) {
+    if (/[\p{L}\p{N}]/u.test(plain)) {
+      out.push(plain);
+    }
+    return;
+  }
+  if (collectProtoText(value, out)) return;
+  try {
+    const decoded = utf8FatalDecoder.decode(value);
+    if (/[\p{L}\p{N}]/u.test(decoded)) {
+      out.push(decoded);
+    }
+  } catch {
+    // Skip non-UTF-8 binary fields safely.
+  }
+}
+
+function collectProtoText(bytes: Uint8Array, out: Array<string>): boolean {
+  const plain = decodePlainTextLeaf(bytes);
+  if (plain !== undefined) {
+    if (/[\p{L}\p{N}]/u.test(plain)) {
+      out.push(plain);
+    }
+    return true;
+  }
+  let fields: ReadonlyArray<readonly [number, Uint8Array]>;
+  try {
+    fields = protoFields(bytes);
+  } catch {
+    return false;
+  }
+  if (fields.length === 0) return false;
+  for (const [, value] of fields) {
+    collectProtoFieldValue(value, out);
+  }
+  return true;
+}
+
+function collectTruncatedProtoText(bytes: Uint8Array): Array<string> {
+  const plain = decodePlainTextLeaf(bytes);
+  if (plain !== undefined) {
+    return /[\p{L}\p{N}]/u.test(plain) ? [plain] : [];
+  }
+  const out: Array<string> = [];
+  let offset = 0;
+  const varint = () => {
+    let value = 0;
+    for (let shift = 0; shift < 64; shift += 7) {
+      const byte = bytes[offset++];
+      if (byte === undefined) throw new Error("Truncated varint");
+      value += (byte & 0x7f) * 2 ** shift;
+      if (byte < 0x80) return value;
+    }
+    throw new Error("Overlong varint");
+  };
+  try {
+    while (offset < bytes.length) {
+      const key = varint();
+      const wire = key % 8;
+      if (wire === 0) varint();
+      else if (wire === 1) offset += 8;
+      else if (wire === 5) offset += 4;
+      else if (wire === 2) {
+        const length = varint();
+        if (offset + length <= bytes.length) {
+          const value = bytes.subarray(offset, offset + length);
+          offset += length;
+          collectProtoFieldValue(value, out);
+          continue;
+        }
+        const tail = bytes.subarray(offset);
+        const nested = collectTruncatedProtoText(tail);
+        if (nested.length > 0) {
+          out.push(...nested);
+        } else {
+          const decodedTail = utf8LenientDecoder.decode(tail);
+          if (/[\p{L}\p{N}]/u.test(decodedTail)) out.push(decodedTail);
+        }
+        return out;
+      } else {
+        return [];
+      }
+    }
+  } catch {
+    return out;
+  }
+  return out;
+}
+
+// Decode protobuf step/error blobs at real wire field boundaries so 1-byte length prefixes (e.g.
+// 0x42 'B', 0x4f 'O', 0x5f '_') never stick to gRPC status names, while preserving plain text
+// status lines and falling back to lenient UTF-8 for pre-trimmed payloads.
+function decodeStepBlobText(bytes: Uint8Array): string {
+  const plain = decodePlainTextLeaf(bytes);
+  if (plain !== undefined) {
+    return plain;
+  }
+  const strictOut: Array<string> = [];
+  if (collectProtoText(bytes, strictOut) && strictOut.length > 0) {
+    return strictOut.join("\n");
+  }
+  if (bytes.length === MAX_ERROR_PAYLOAD_BYTES) {
+    const truncatedOut = collectTruncatedProtoText(bytes);
+    if (truncatedOut.length > 0) {
+      return truncatedOut.join("\n");
+    }
+  }
+  return utf8LenientDecoder.decode(bytes);
+}
+
+const readStepBlobColumns = (
   database: NodeSqlite.DatabaseSync,
   idx: number,
   hasErrorDetails: boolean,
-): Uint8Array | null => {
+): { readonly payload: Uint8Array | null; readonly errorDetails: Uint8Array | null } => {
   const row = database
     .prepare(
       `SELECT substr(step_payload, 1, ?) AS payload,
@@ -300,8 +443,36 @@ const readStepPayloadPrefix = (
         ? [MAX_ERROR_PAYLOAD_BYTES, MAX_ERROR_PAYLOAD_BYTES, idx]
         : [MAX_ERROR_PAYLOAD_BYTES, idx]),
     );
-  const payload = row?.payload instanceof Uint8Array ? row.payload : null;
-  const errorDetails = row?.errorDetails instanceof Uint8Array ? row.errorDetails : null;
+  return {
+    payload: row?.payload instanceof Uint8Array ? row.payload : null,
+    errorDetails: row?.errorDetails instanceof Uint8Array ? row.errorDetails : null,
+  };
+};
+
+const readStepErrorText = (
+  database: NodeSqlite.DatabaseSync,
+  idx: number,
+  hasErrorDetails: boolean,
+): string => {
+  const { payload, errorDetails } = readStepBlobColumns(database, idx, hasErrorDetails);
+  const parts: Array<string> = [];
+  if (payload !== null && payload.length > 0) {
+    parts.push(decodeStepBlobText(payload));
+  }
+  if (errorDetails !== null && errorDetails.length > 0) {
+    parts.push(decodeStepBlobText(errorDetails));
+  }
+  // Preserve `""` for confirmed empty/NULL error steps so classifyErrorText still emits
+  // generic provider_error instead of treating the error step as absent.
+  return parts.join("\n");
+};
+
+const readStepPayloadPrefix = (
+  database: NodeSqlite.DatabaseSync,
+  idx: number,
+  hasErrorDetails: boolean,
+): Uint8Array | null => {
+  const { payload, errorDetails } = readStepBlobColumns(database, idx, hasErrorDetails);
   if (payload !== null && errorDetails !== null && errorDetails.length > 0) {
     const merged = new Uint8Array(payload.length + 1 + errorDetails.length);
     merged.set(payload, 0);
@@ -368,6 +539,7 @@ const inspectStepsAfter =
         unconfirmedSideEffect: false,
         lastSystemMessagePayload: null,
         tailError: undefined,
+        failedPlannerStreamedOutput: false,
         trailingCanceledPlanner: false,
         trailingInProgress: false,
       };
@@ -398,6 +570,7 @@ const inspectStepsAfter =
         unconfirmedSideEffect: false,
         lastSystemMessagePayload: null,
         tailError: undefined,
+        failedPlannerStreamedOutput: false,
         trailingCanceledPlanner: false,
         trailingInProgress: false,
       };
@@ -470,10 +643,31 @@ const inspectStepsAfter =
         }
       }
     }
+    const plannerStepStreamedOutput = (row: StepMetaRow): boolean => {
+      if (row.type !== PLANNER_RESPONSE_STEP_TYPE || row.status !== ERROR_STEP_STATUS) {
+        return false;
+      }
+      if (hasFormat && row.format !== 0) {
+        return false;
+      }
+      const full = database
+        .prepare(
+          "SELECT step_payload AS payload FROM steps WHERE idx = ? AND length(step_payload) <= ?",
+        )
+        .get(row.idx, MAX_PLANNER_PAYLOAD_BYTES);
+      if (!(full?.payload instanceof Uint8Array)) {
+        return false;
+      }
+      return antigravityPlannerStepHasModelOutput(full.payload) === true;
+    };
+
     let tailError: InspectedTurnSteps["tailError"];
+    let failedPlannerStreamedOutput = false;
     // Walk backwards from the latest effective step until a successful completed planner response
     // or a user prompt boundary (including a trailing USER_INPUT starting a new request), picking
-    // the chronologically newest unsuperseded error step.
+    // the chronologically newest unsuperseded error step and only associating an immediately
+    // preceding failed planner step from that same attempt (never across intervening errors,
+    // canceled planners, or tool steps).
     for (let i = effectiveRows.length - 1; i >= 0; i -= 1) {
       const row = effectiveRows[i]!;
       if (
@@ -486,19 +680,28 @@ const inspectStepsAfter =
         break;
       }
       if (row.type === ERROR_STEP_TYPE) {
+        if (tailError !== undefined) {
+          break;
+        }
         tailError = {
           idx: row.idx,
           source: "error_step",
-          payload: readStepPayloadPrefix(database, row.idx, hasErrorDetails),
+          errorText: readStepErrorText(database, row.idx, hasErrorDetails),
         };
-        break;
+        continue;
       }
       if (row.type === PLANNER_RESPONSE_STEP_TYPE && row.status === ERROR_STEP_STATUS) {
-        tailError = {
-          idx: row.idx,
-          source: "failed_planner",
-          payload: readStepPayloadPrefix(database, row.idx, hasErrorDetails),
-        };
+        if (tailError === undefined) {
+          tailError = {
+            idx: row.idx,
+            source: "failed_planner",
+            errorText: readStepErrorText(database, row.idx, hasErrorDetails),
+          };
+        }
+        failedPlannerStreamedOutput = plannerStepStreamedOutput(row);
+        break;
+      }
+      if (tailError !== undefined) {
         break;
       }
     }
@@ -513,6 +716,7 @@ const inspectStepsAfter =
       unconfirmedSideEffect,
       lastSystemMessagePayload,
       tailError,
+      failedPlannerStreamedOutput,
       trailingCanceledPlanner,
       trailingInProgress,
     };
@@ -618,6 +822,7 @@ function classifyErrorText(
   errorText: string | undefined,
   reachedModel: boolean,
   now: DateTime.Utc | undefined,
+  failedPlannerStreamedOutput = false,
 ): AntigravityPromptOutcomeFailure | undefined {
   // The agent maps only the SDK's QUOTA_EXHAUSTED stop reason to `refusal`.
   if (errorText === undefined && stopReason !== "refusal") return undefined;
@@ -710,6 +915,13 @@ function classifyErrorText(
   const rateLimited = httpStatus === "429" || status === "RESOURCE_EXHAUSTED";
   // A 404 before the model answered is an unknown or unentitled model; after, a transient edge error.
   const transientNotFound = httpStatus === "404" && reachedModel;
+  // A mid-stream HTTP 400 INVALID_ARGUMENT after the failing planner step already streamed output
+  // is a transient upstream stream abort, unlike pre-flight 400/schema/context-length rejections.
+  const transientInvalidArgument =
+    httpStatus === "400" &&
+    status === "INVALID_ARGUMENT" &&
+    failedPlannerStreamedOutput &&
+    !PERMANENT_INVALID_ARGUMENT.test(text);
   const transientServerError =
     httpStatus === "500" ||
     httpStatus === "502" ||
@@ -729,16 +941,17 @@ function classifyErrorText(
     class: rateLimited ? "usage_limit" : "provider_error",
     message: message!.trim(),
     code: status ?? null,
-    retryable: rateLimited || transientNotFound || transientServerError,
+    retryable: rateLimited || transientNotFound || transientInvalidArgument || transientServerError,
     resetAt: resetAtFrom(text, now) ?? null,
   });
   const baseFailure: AntigravityPromptOutcomeFailure =
-    transientNotFound || transientServerError
+    transientNotFound || transientInvalidArgument || transientServerError
       ? { failure, threadDisposition: "reusable", resumeWith: "continue" }
       : reusable(failure);
   return withMeta(baseFailure, {
     ...(serverRemainingMillis === undefined ? {} : { retryAfterMillis: serverRemainingMillis }),
-    resumeWithContinue: transientNotFound || transientServerError || shortRateLimit,
+    resumeWithContinue:
+      transientNotFound || transientInvalidArgument || transientServerError || shortRateLimit,
   });
 }
 
@@ -861,15 +1074,13 @@ function evaluateInspectedSteps(
 
   // Classify the chronologically newest unsuperseded error in the tail segment.
   const errorSource = inspected.tailError;
-  const errorText =
-    errorSource === undefined
-      ? undefined
-      : new TextDecoder().decode(errorSource.payload ?? new Uint8Array());
+  const errorText = errorSource?.errorText;
   const classifiedFailure = classifyErrorText(
     result.stopReason,
     errorText,
     inspected.reachedModel,
     now,
+    inspected.failedPlannerStreamedOutput,
   );
   const retryAfterMillis =
     errorText === undefined ? undefined : parseRetryAfterMillis(errorText, now);

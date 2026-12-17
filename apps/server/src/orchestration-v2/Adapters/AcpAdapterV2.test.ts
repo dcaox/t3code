@@ -13217,5 +13217,500 @@ describe("AcpAdapterV2", () => {
           assert.strictEqual(b3bSpawns, 2);
         }).pipe(Effect.scoped, Effect.provide(layerTest)),
     );
+
+    it.live(
+      "does not enter fake 1/24 retry for non-retryable 400 or unresumable null-retryable failures, and caps transient INVALID_ARGUMENT recovery at 2 attempts",
+      () =>
+        Effect.gen(function* () {
+          const rp = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            cwd: process.cwd(),
+          });
+
+          // 1. Pre-flight retryable: false 400 -> 0 recovery attempts, no `retry` field, 1 prompt total
+          let preFlightPrompts = 0;
+          const preId = ProviderInstanceId.make("acp-non-retryable-400");
+          const preThreadId = ThreadId.make("thread-non-retryable-400");
+          const preAdapter = yield* makeAcpAdapterV2({
+            instanceId: preId,
+            selfInvocation: yield* resolveSelfInvocation(),
+            flavor: {
+              driver: ACP_TEST_DRIVER,
+              capabilities: AcpProviderCapabilitiesV2,
+              steersWithPrompt: () => true,
+              automaticRecovery: {
+                enabled: true,
+                baseBackoffMillis: 25,
+                maxBackoffMillis: 50,
+              },
+              hasPendingReplyStatus: () => Effect.succeed("no" as const),
+              inspectSideEffectRisk: () => Effect.succeed("none" as const),
+              watchPromptOutcome: () =>
+                Effect.sync(
+                  () => () =>
+                    Effect.succeed({
+                      failure: {
+                        class: "provider_error" as const,
+                        message: "Request contains an invalid argument.",
+                        code: "INVALID_ARGUMENT",
+                        retryable: false,
+                      },
+                      threadDisposition: "reusable" as const,
+                    }),
+                ),
+              makeRuntime: makeMockRuntime({
+                childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
+                mockAgentPath: yield* bundledMockAgentPath,
+                wrapRuntime: (runtime) => ({
+                  ...runtime,
+                  prompt: () =>
+                    Effect.sync(() => {
+                      preFlightPrompts += 1;
+                      return { stopReason: "end_turn" as const };
+                    }),
+                }),
+              }),
+            },
+          });
+          const preRt = yield* preAdapter.openSession({
+            threadId: preThreadId,
+            providerSessionId: ProviderSessionId.make("ps-non-retryable-400"),
+            modelSelection: { instanceId: preId, model: "default" },
+            runtimePolicy: rp,
+          });
+          const prePt = yield* preRt.ensureThread({
+            threadId: preThreadId,
+            modelSelection: { instanceId: preId, model: "default" },
+            runtimePolicy: rp,
+          });
+          const preEvents = yield* subscribeTurnEvents(preRt);
+          yield* preRt.startTurn(
+            makeTurnInput({
+              threadId: preThreadId,
+              providerThread: prePt,
+              instanceId: preId,
+              runtimePolicy: rp,
+              now: yield* DateTime.now,
+              ordinal: 1,
+              messageText: "Pre-flight 400",
+            }),
+          );
+          const preSeen = yield* preEvents.takeUntilTerminal();
+          const preTerminal = preSeen.at(-1);
+          if (preTerminal?.type !== "turn.terminal" || preTerminal.status !== "failed") {
+            return assert.fail("expected failed terminal for non-retryable 400");
+          }
+          assert.strictEqual(preFlightPrompts, 1);
+          assert.strictEqual(preTerminal.failure.code, "INVALID_ARGUMENT");
+          assert.strictEqual(preTerminal.failure.retryable, false);
+          assert.isUndefined(preTerminal.retry);
+          assert.isFalse(
+            preSeen.some((e) => e.type === "turn_item.updated" && e.turnItem.type === "error"),
+          );
+
+          // 2. Unresumable generic failure (retryable: null, no resumeWith) -> also no fake 1/24 retry
+          let nullPrompts = 0;
+          const nullId = ProviderInstanceId.make("acp-unresumable-null");
+          const nullThreadId = ThreadId.make("thread-unresumable-null");
+          const nullAdapter = yield* makeAcpAdapterV2({
+            instanceId: nullId,
+            selfInvocation: yield* resolveSelfInvocation(),
+            flavor: {
+              driver: ACP_TEST_DRIVER,
+              capabilities: AcpProviderCapabilitiesV2,
+              steersWithPrompt: () => true,
+              automaticRecovery: { enabled: true, baseBackoffMillis: 25, maxBackoffMillis: 50 },
+              hasPendingReplyStatus: () => Effect.succeed("no" as const),
+              inspectSideEffectRisk: () => Effect.succeed("none" as const),
+              watchPromptOutcome: () =>
+                Effect.sync(
+                  () => () =>
+                    Effect.succeed({
+                      failure: {
+                        class: "provider_error" as const,
+                        message: "Antigravity stopped this turn because of an error.",
+                        code: null,
+                        retryable: null,
+                      },
+                      threadDisposition: "reusable" as const,
+                    }),
+                ),
+              makeRuntime: makeMockRuntime({
+                childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
+                mockAgentPath: yield* bundledMockAgentPath,
+                wrapRuntime: (runtime) => ({
+                  ...runtime,
+                  prompt: () =>
+                    Effect.sync(() => {
+                      nullPrompts += 1;
+                      return { stopReason: "end_turn" as const };
+                    }),
+                }),
+              }),
+            },
+          });
+          const nullRt = yield* nullAdapter.openSession({
+            threadId: nullThreadId,
+            providerSessionId: ProviderSessionId.make("ps-unresumable-null"),
+            modelSelection: { instanceId: nullId, model: "default" },
+            runtimePolicy: rp,
+          });
+          const nullPt = yield* nullRt.ensureThread({
+            threadId: nullThreadId,
+            modelSelection: { instanceId: nullId, model: "default" },
+            runtimePolicy: rp,
+          });
+          const nullEvents = yield* subscribeTurnEvents(nullRt);
+          yield* nullRt.startTurn(
+            makeTurnInput({
+              threadId: nullThreadId,
+              providerThread: nullPt,
+              instanceId: nullId,
+              runtimePolicy: rp,
+              now: yield* DateTime.now,
+              ordinal: 1,
+              messageText: "Unknown unresumable failure",
+            }),
+          );
+          const nullTerminal = (yield* nullEvents.takeUntilTerminal()).at(-1);
+          if (nullTerminal?.type !== "turn.terminal" || nullTerminal.status !== "failed") {
+            return assert.fail("expected failed terminal for unresumable failure");
+          }
+          assert.strictEqual(nullPrompts, 1);
+          assert.isUndefined(nullTerminal.retry);
+
+          // 3. Transient mid-stream INVALID_ARGUMENT: recovers on 1st continue (1/2), or caps at 2/2
+          const transientInvalidArg = {
+            failure: {
+              class: "provider_error" as const,
+              message: "Request contains an invalid argument.",
+              code: "INVALID_ARGUMENT",
+              retryable: true,
+            },
+            threadDisposition: "reusable" as const,
+            resumeWith: "continue",
+          };
+
+          // 3a. Recovers on 1/2 without runtime restart
+          let recPrompts: Array<string> = [];
+          let recSpawns = 0;
+          const recId = ProviderInstanceId.make("acp-transient-400-recover");
+          const recThreadId = ThreadId.make("thread-transient-400-recover");
+          const recAdapter = yield* makeAcpAdapterV2({
+            instanceId: recId,
+            selfInvocation: yield* resolveSelfInvocation(),
+            flavor: {
+              driver: ACP_TEST_DRIVER,
+              capabilities: AcpProviderCapabilitiesV2,
+              steersWithPrompt: () => true,
+              automaticRecovery: { enabled: true, baseBackoffMillis: 5, maxBackoffMillis: 10 },
+              hasPendingReplyStatus: () => Effect.succeed("no" as const),
+              inspectSideEffectRisk: () => Effect.succeed("none" as const),
+              watchPromptOutcome: () =>
+                Effect.sync(
+                  () => () =>
+                    Effect.succeed(recPrompts.length <= 1 ? transientInvalidArg : undefined),
+                ),
+              makeRuntime: makeMockRuntime({
+                childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
+                mockAgentPath: yield* bundledMockAgentPath,
+                wrapRuntime: (runtime, ordinal) => {
+                  recSpawns = ordinal;
+                  return {
+                    ...runtime,
+                    prompt: (payload) =>
+                      Effect.sync(() => {
+                        recPrompts.push(
+                          payload.prompt
+                            .flatMap((b) => (b.type === "text" ? [b.text] : []))
+                            .join("\n"),
+                        );
+                        return { stopReason: "end_turn" as const };
+                      }),
+                  };
+                },
+              }),
+            },
+          });
+          const recRt = yield* recAdapter.openSession({
+            threadId: recThreadId,
+            providerSessionId: ProviderSessionId.make("ps-transient-400-rec"),
+            modelSelection: { instanceId: recId, model: "default" },
+            runtimePolicy: rp,
+          });
+          const recPt = yield* recRt.ensureThread({
+            threadId: recThreadId,
+            modelSelection: { instanceId: recId, model: "default" },
+            runtimePolicy: rp,
+          });
+          const recEvents = yield* subscribeTurnEvents(recRt);
+          yield* recRt.startTurn(
+            makeTurnInput({
+              threadId: recThreadId,
+              providerThread: recPt,
+              instanceId: recId,
+              runtimePolicy: rp,
+              now: yield* DateTime.now,
+              ordinal: 1,
+              messageText: "Transient mid-stream 400",
+            }),
+          );
+          const recSeen = yield* recEvents.takeUntilTerminal();
+          assert.strictEqual(recSpawns, 1);
+          assert.strictEqual(recPrompts.length, 2);
+          assert.strictEqual(recPrompts[1], "continue");
+          const recTerminal = recSeen.at(-1);
+          assert.strictEqual(
+            recTerminal?.type === "turn.terminal" ? recTerminal.status : undefined,
+            "completed",
+          );
+          const recRetries = recSeen.flatMap((e) =>
+            e.type === "turn_item.updated" && e.turnItem.type === "error" ? [e.turnItem] : [],
+          );
+          assert.isNotEmpty(recRetries);
+          assert.strictEqual(recRetries[0]?.retry?.attempt, 1);
+          assert.strictEqual(recRetries[0]?.retry?.maxAttempts, 2);
+
+          // 3b. Persistent INVALID_ARGUMENT stops after 2/2 attempts (never 24)
+          let capPrompts = 0;
+          let capSpawns = 0;
+          const capId = ProviderInstanceId.make("acp-transient-400-cap");
+          const capThreadId = ThreadId.make("thread-transient-400-cap");
+          const capAdapter = yield* makeAcpAdapterV2({
+            instanceId: capId,
+            selfInvocation: yield* resolveSelfInvocation(),
+            flavor: {
+              driver: ACP_TEST_DRIVER,
+              capabilities: AcpProviderCapabilitiesV2,
+              steersWithPrompt: () => true,
+              automaticRecovery: {
+                enabled: true,
+                maxInProcessNoProgressAttempts: 4,
+                maxRestartRecoveries: 3,
+                maxTotalAttempts: 24,
+                baseBackoffMillis: 5,
+                maxBackoffMillis: 10,
+              },
+              hasPendingReplyStatus: () => Effect.succeed("no" as const),
+              inspectSideEffectRisk: () => Effect.succeed("none" as const),
+              watchPromptOutcome: () =>
+                Effect.sync(() => () => Effect.succeed(transientInvalidArg)),
+              makeRuntime: makeMockRuntime({
+                childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
+                mockAgentPath: yield* bundledMockAgentPath,
+                wrapRuntime: (runtime, ordinal) => {
+                  capSpawns = ordinal;
+                  return {
+                    ...runtime,
+                    prompt: () =>
+                      Effect.sync(() => {
+                        capPrompts += 1;
+                        return { stopReason: "end_turn" as const };
+                      }),
+                  };
+                },
+              }),
+            },
+          });
+          const capRt = yield* capAdapter.openSession({
+            threadId: capThreadId,
+            providerSessionId: ProviderSessionId.make("ps-transient-400-cap"),
+            modelSelection: { instanceId: capId, model: "default" },
+            runtimePolicy: rp,
+          });
+          const capPt = yield* capRt.ensureThread({
+            threadId: capThreadId,
+            modelSelection: { instanceId: capId, model: "default" },
+            runtimePolicy: rp,
+          });
+          const capEvents = yield* subscribeTurnEvents(capRt);
+          yield* capRt.startTurn(
+            makeTurnInput({
+              threadId: capThreadId,
+              providerThread: capPt,
+              instanceId: capId,
+              runtimePolicy: rp,
+              now: yield* DateTime.now,
+              ordinal: 1,
+              messageText: "Persistent 400 cap",
+            }),
+          );
+          const capTerminal = (yield* capEvents.takeUntilTerminal()).at(-1);
+          if (capTerminal?.type !== "turn.terminal" || capTerminal.status !== "failed") {
+            return assert.fail("expected failed terminal at bounded INVALID_ARGUMENT cap");
+          }
+          assert.strictEqual(capSpawns, 1);
+          assert.strictEqual(capPrompts, 3);
+          assert.strictEqual(capTerminal.retry?.attempt, 2);
+          assert.strictEqual(capTerminal.retry?.maxAttempts, 2);
+
+          // 3c. Alternating failures (400 -> 503 -> 400 -> 400) must NOT reset the 2-attempt 400 budget
+          const transient503 = {
+            failure: {
+              class: "provider_error" as const,
+              message: "503 Unavailable",
+              code: "UNAVAILABLE",
+              retryable: true,
+            },
+            threadDisposition: "reusable" as const,
+            resumeWith: "continue",
+          };
+          let altPrompts = 0;
+          const altId = ProviderInstanceId.make("acp-alternating-400-503");
+          const altThreadId = ThreadId.make("thread-alternating-400-503");
+          const altAdapter = yield* makeAcpAdapterV2({
+            instanceId: altId,
+            selfInvocation: yield* resolveSelfInvocation(),
+            flavor: {
+              driver: ACP_TEST_DRIVER,
+              capabilities: AcpProviderCapabilitiesV2,
+              steersWithPrompt: () => true,
+              automaticRecovery: {
+                enabled: true,
+                maxInProcessNoProgressAttempts: 10,
+                maxRestartRecoveries: 3,
+                maxTotalAttempts: 24,
+                baseBackoffMillis: 5,
+                maxBackoffMillis: 10,
+              },
+              hasPendingReplyStatus: () => Effect.succeed("no" as const),
+              inspectSideEffectRisk: () => Effect.succeed("none" as const),
+              watchPromptOutcome: () =>
+                Effect.sync(
+                  () => () => Effect.succeed(altPrompts === 2 ? transient503 : transientInvalidArg),
+                ),
+              makeRuntime: makeMockRuntime({
+                childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
+                mockAgentPath: yield* bundledMockAgentPath,
+                wrapRuntime: (runtime) => ({
+                  ...runtime,
+                  prompt: () =>
+                    Effect.sync(() => {
+                      altPrompts += 1;
+                      return { stopReason: "end_turn" as const };
+                    }),
+                }),
+              }),
+            },
+          });
+          const altRt = yield* altAdapter.openSession({
+            threadId: altThreadId,
+            providerSessionId: ProviderSessionId.make("ps-alt-400-503"),
+            modelSelection: { instanceId: altId, model: "default" },
+            runtimePolicy: rp,
+          });
+          const altPt = yield* altRt.ensureThread({
+            threadId: altThreadId,
+            modelSelection: { instanceId: altId, model: "default" },
+            runtimePolicy: rp,
+          });
+          const altEvents = yield* subscribeTurnEvents(altRt);
+          yield* altRt.startTurn(
+            makeTurnInput({
+              threadId: altThreadId,
+              providerThread: altPt,
+              instanceId: altId,
+              runtimePolicy: rp,
+              now: yield* DateTime.now,
+              ordinal: 1,
+              messageText: "Alternating 400 and 503",
+            }),
+          );
+          const altSeen = yield* altEvents.takeUntilTerminal();
+          const altTerminal = altSeen.at(-1);
+          if (altTerminal?.type !== "turn.terminal" || altTerminal.status !== "failed") {
+            return assert.fail("expected failed terminal after alternating 400->503->400");
+          }
+          // Initial prompt (400 #1) -> continue #1 (503) -> continue #2 (400 #2) -> continue #3 (400 #3 stops!)
+          assert.strictEqual(altPrompts, 4);
+          assert.strictEqual(altTerminal.retry?.attempt, 3);
+          assert.strictEqual(altTerminal.retry?.maxAttempts, 24);
+          const altRetrySnapshots = altSeen.flatMap((e) =>
+            e.type === "turn_item.updated" && e.turnItem.type === "error" && e.turnItem.retry
+              ? [`${e.turnItem.retry.attempt}/${e.turnItem.retry.maxAttempts}`]
+              : [],
+          );
+          assert.deepEqual(altRetrySnapshots, ["1/2", "2/24", "3/24"]);
+
+          // 4. Empty continuation (`isContinuationNoPrompt`, `definitely_not_sent`) with unresumable
+          // failure does not enter fake 1/24 retry
+          const contId = ProviderInstanceId.make("acp-empty-continuation-no-fake-retry");
+          const contThreadId = ThreadId.make("thread-empty-continuation-no-fake-retry");
+          const contAdapter = yield* makeAcpAdapterV2({
+            instanceId: contId,
+            selfInvocation: yield* resolveSelfInvocation(),
+            flavor: {
+              driver: ACP_TEST_DRIVER,
+              capabilities: AcpProviderCapabilitiesV2,
+              deferFinalizeForBackgroundWork: true,
+              enablePostSettleContinuation: true,
+              steersWithPrompt: () => true,
+              automaticRecovery: { enabled: true, baseBackoffMillis: 25, maxBackoffMillis: 50 },
+              hasPendingReplyStatus: () => Effect.succeed("no" as const),
+              inspectSideEffectRisk: () => Effect.succeed("none" as const),
+              watchContinuationOutcome: () =>
+                Effect.sync(
+                  () => () =>
+                    Effect.succeed({
+                      failure: {
+                        class: "provider_error" as const,
+                        message: "Antigravity stopped this turn because of an error.",
+                        code: null,
+                        retryable: null,
+                      },
+                      threadDisposition: "reusable" as const,
+                    }),
+                ),
+              makeRuntime: makeMockRuntime({
+                childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
+                mockAgentPath: yield* bundledMockAgentPath,
+              }),
+            },
+            continuationRequests: { offer: () => Effect.void },
+          });
+          const contRt = yield* contAdapter.openSession({
+            threadId: contThreadId,
+            providerSessionId: ProviderSessionId.make("ps-empty-cont"),
+            modelSelection: { instanceId: contId, model: "default" },
+            runtimePolicy: rp,
+          });
+          const contPt = yield* contRt.ensureThread({
+            threadId: contThreadId,
+            modelSelection: { instanceId: contId, model: "default" },
+            runtimePolicy: rp,
+          });
+          const contEvents = yield* subscribeTurnEvents(contRt);
+          const contTurn = makeTurnInput({
+            threadId: contThreadId,
+            providerThread: contPt,
+            instanceId: contId,
+            runtimePolicy: rp,
+            now: yield* DateTime.now,
+            ordinal: 1,
+            messageText: "continuation",
+          });
+          yield* contRt.startTurn({
+            ...contTurn,
+            message: {
+              ...contTurn.message,
+              createdBy: "agent",
+              creationSource: "provider",
+            },
+          });
+          const contSeen = yield* contEvents.takeUntilTerminal();
+          const contRetryEvents = contSeen.flatMap((e) =>
+            e.type === "turn_item.updated" && e.turnItem.type === "error" && e.turnItem.retry
+              ? [e.turnItem.retry]
+              : [],
+          );
+          assert.deepEqual(contRetryEvents, []);
+          const contTerminal = contSeen.at(-1);
+          if (contTerminal?.type !== "turn.terminal" || contTerminal.status !== "failed") {
+            return assert.fail("expected failed terminal for unresumable empty continuation");
+          }
+          assert.isUndefined(contTerminal.retry);
+        }).pipe(Effect.scoped, Effect.provide(layerTest)),
+    );
   });
 });
