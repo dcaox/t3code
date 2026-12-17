@@ -8123,6 +8123,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (
         run?.id !== command.usageLimitContinuationOfRunId ||
         failure?.class !== "usage_limit" ||
+        failure.autoResumeEligible === false ||
         threadShellFromProjection(projection).lastErrorClass !== "usage_limit" ||
         !recovery?.autoResume ||
         recovery.requestId !== command.usageLimitRecoveryRequestId ||
@@ -17922,7 +17923,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             turnItemStatuses: ["failed"],
             turnItemRunId: latest.id,
           });
-          if (latestRootProviderFailure(latest, turnItems)?.class === "usage_limit") {
+          const latestFailure = latestRootProviderFailure(latest, turnItems);
+          if (
+            latestFailure?.class === "usage_limit" &&
+            latestFailure.autoResumeEligible !== false
+          ) {
             // Arming and settlement share this lock, including commits at the snapshot's timestamp.
             const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
             const now = yield* DateTime.now;

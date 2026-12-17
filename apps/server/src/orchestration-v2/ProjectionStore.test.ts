@@ -9087,6 +9087,40 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           autoResume: true,
         })).find((row) => row.id === threadId),
       );
+      // Explicit autoResumeEligible=false excludes exhausted rate-limit failures from Tier C SQLite selection
+      // while historical records omitting autoResumeEligible still remain eligible.
+      const limitItemId = `item:${original.id}:limit`;
+      const [originalLimitItemRow] = yield* sql<{
+        payload_json: string;
+      }>`SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE thread_id = ${threadId} AND json_extract(payload_json, '$.failure.class') = 'usage_limit' LIMIT 1`;
+      yield* sql`UPDATE orchestration_v2_projection_threads
+        SET payload_json = json_remove(${originalRow!.payload_json}, '$.limitRecovery', '$.snoozedUntil')
+        WHERE thread_id = ${threadId}`;
+      yield* sql`UPDATE orchestration_v2_projection_turn_items
+        SET payload_json = json_set(payload_json, '$.failure.autoResumeEligible', json('false'))
+        WHERE thread_id = ${threadId} AND json_extract(payload_json, '$.failure.class') = 'usage_limit'`;
+      assert.isUndefined(
+        (yield* store.getLimitRecoveryCandidates({
+          now: reset,
+          autoResume: true,
+          snooze: false,
+        })).find((row) => row.id === threadId),
+      );
+      yield* sql`UPDATE orchestration_v2_projection_turn_items
+        SET payload_json = json_remove(payload_json, '$.failure.autoResumeEligible')
+        WHERE thread_id = ${threadId} AND json_extract(payload_json, '$.failure.class') = 'usage_limit'`;
+      assert.isDefined(
+        (yield* store.getLimitRecoveryCandidates({
+          now: reset,
+          autoResume: true,
+          snooze: false,
+        })).find((row) => row.id === threadId),
+      );
+      if (originalLimitItemRow !== undefined) {
+        yield* sql`UPDATE orchestration_v2_projection_turn_items
+          SET payload_json = ${originalLimitItemRow.payload_json}
+          WHERE thread_id = ${threadId} AND json_extract(payload_json, '$.failure.class') = 'usage_limit' AND ${limitItemId} IS NOT NULL`;
+      }
       yield* sql`UPDATE orchestration_v2_projection_threads SET payload_json = ${originalRow!.payload_json} WHERE thread_id = ${threadId}`;
       const session = {
         id: ProviderSessionId.make("session:limit-shell:shared"),

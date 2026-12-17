@@ -712,8 +712,22 @@ describe("Antigravity execution lifecycle integration", () => {
     "reports explicit failure to parent (never stale Run 1 progress) when native 503 retries exhaust",
     () =>
       Effect.gen(function* () {
+        let extraErrorIdx = 4;
         const { runWithHarness } = yield* setupDelegatedBackgroundChild({
           scenario: "agy-503-exhausted",
+          onChildExtraPrompt: (_handle, _payload, _promptIndex, dbPath) =>
+            Effect.sync(() => {
+              extraErrorIdx += 1;
+              writeSteps(dbPath, [
+                {
+                  idx: extraErrorIdx,
+                  type: STEP_ERROR_MESSAGE,
+                  status: STATUS_DONE,
+                  payload: HTTP_503_TERMINATED,
+                },
+              ]);
+              return { stopReason: "end_turn" as const };
+            }),
         });
         yield* runWithHarness(
           ({
@@ -781,7 +795,15 @@ describe("Antigravity execution lifecycle integration", () => {
                 "running",
               );
 
-              // Native exhausts retries and writes terminal execution error.
+              assert.equal(
+                childHandle.prompts.length,
+                1,
+                "native 503 retrying must not trigger competing continue prompts",
+              );
+
+              // Native exhausts its own retries and writes terminal 503 error.
+              // Bounded Tier A/B recovery retries with backoff; if 503 continues exhausting all
+              // budgets, it still fails explicitly to parent without stale Run 1 progress.
               const parentFailed = yield* watch(
                 (event) =>
                   event.type === "subagent.updated" &&
@@ -802,7 +824,11 @@ describe("Antigravity execution lifecycle integration", () => {
               ]);
               yield* Deferred.succeed(releaseChildTurn1WirePrompt, undefined);
               yield* Effect.yieldNow;
-              yield* TestClock.adjust("2 seconds");
+              for (let step = 0; step < 50; step += 1) {
+                if (parentFailed.pollUnsafe() !== undefined) break;
+                yield* TestClock.adjust("2 seconds");
+                yield* Effect.promise(() => new Promise<void>((resolve) => setTimeout(resolve, 2)));
+              }
               yield* Fiber.join(parentFailed);
               yield* Fiber.join(childDetached);
               yield* worker.drain();
@@ -814,10 +840,10 @@ describe("Antigravity execution lifecycle integration", () => {
                 "service is currently unavailable",
               );
               assert.notInclude(parentFinal.subagents[0]!.result ?? "", "OLD PROGRESS");
-              assert.equal(
+              assert.isAbove(
                 childHandle.prompts.length,
                 1,
-                "exhausted native 503 retries must not trigger competing continue prompts",
+                "terminal 503 triggers bounded automatic recovery attempts before failing closed",
               );
               const childFinal = yield* orchestrator.getThreadProjection(childThreadId);
               assert.isTrue(
@@ -916,9 +942,14 @@ describe("Antigravity execution lifecycle integration", () => {
               yield* Queue.take(deferredFinalizeSchedules);
               yield* Deferred.succeed(releaseChildTurn1WirePrompt, undefined);
               yield* TestClock.adjust("3 seconds");
-              // EOF_RETRY_ATTEMPT_1 specifies `retrying in 2s` -> bound is 30s + 2s = 32s (16 polls).
-              for (let step = 0; step < 16; step += 1) {
-                yield* Queue.take(deferredFinalizeSchedules);
+              // EOF_RETRY_ATTEMPT_1 specifies `retrying in 2s` -> bound is 60s + 2s = 62s (31 polls).
+              for (let step = 0; step < 32; step += 1) {
+                if (parentFailed.pollUnsafe() !== undefined) break;
+                const next = yield* Effect.race(
+                  Queue.take(deferredFinalizeSchedules).pipe(Effect.as("more" as const)),
+                  Fiber.await(parentFailed).pipe(Effect.as("done" as const)),
+                );
+                if (next === "done") break;
                 yield* TestClock.adjust("2 seconds");
               }
               yield* Fiber.join(parentFailed);
@@ -1254,12 +1285,16 @@ describe("Antigravity execution lifecycle integration", () => {
                   "running",
                   "unreadable DB must wait within its bound rather than pretending completed",
                 );
-                // Past the 10s indeterminate wait bound (2s * 3 more ticks = 10s): fails explicitly.
+                // Past the 30s indeterminate wait bound: fails explicitly.
                 yield* Deferred.succeed(releaseChildTurn1WirePrompt, undefined);
-                for (let step = 0; step < 3; step += 1) {
+                for (let step = 0; step < 15; step += 1) {
+                  if (parentFailed.pollUnsafe() !== undefined) break;
                   yield* TestClock.adjust("2 seconds");
-                  if (step < 2) {
-                    yield* Queue.take(deferredFinalizeSchedules);
+                  if (step < 14 && parentFailed.pollUnsafe() === undefined) {
+                    yield* Effect.race(
+                      Queue.take(deferredFinalizeSchedules),
+                      Fiber.await(parentFailed),
+                    );
                   }
                 }
                 yield* Fiber.join(parentFailed);
@@ -1683,9 +1718,14 @@ describe("Antigravity execution lifecycle integration", () => {
               yield* Queue.take(deferredFinalizeSchedules);
               yield* Deferred.succeed(releaseChildTurn1WirePrompt, undefined);
               yield* TestClock.adjust("3 seconds");
-              // Polls at 3s, 5s, 7s, 9s, 11s re-schedule; at 13s (10s elapsed) fails explicitly.
-              for (let step = 0; step < 5; step += 1) {
-                yield* Queue.take(deferredFinalizeSchedules);
+              // Polls every 2s until the 30s indeterminate bound expires and fails explicitly.
+              for (let step = 0; step < 16; step += 1) {
+                if (parentFailed.pollUnsafe() !== undefined) break;
+                const next = yield* Effect.race(
+                  Queue.take(deferredFinalizeSchedules).pipe(Effect.as("more" as const)),
+                  Fiber.await(parentFailed).pipe(Effect.as("done" as const)),
+                );
+                if (next === "done") break;
                 yield* TestClock.adjust("2 seconds");
               }
               yield* Fiber.join(parentFailed);
@@ -2836,13 +2876,12 @@ describe("Antigravity execution lifecycle integration", () => {
             path.join(messagesDir, "wake-2.json"),
             JSON.stringify({ id: "wake-2", priority: "MESSAGE_PRIORITY_HIGH" }),
           );
-          yield* Queue.clear(deferredFinalizeSchedules);
           yield* handle.sendUpdate({
             sessionUpdate: "agent_message_chunk",
             content: { type: "text", text: "Partial recovery chunk." },
           });
-          assert.equal(yield* Queue.take(deferredFinalizeSchedules), "2000 millis");
-          yield* Queue.clear(deferredFinalizeSchedules);
+          // During native retrying, assistant chunks keep the already-armed 2s timer intact
+          // instead of deferring the retry poll.
           writeSteps(dbPath, [
             {
               idx: 2,
@@ -3348,7 +3387,7 @@ describe("Antigravity execution lifecycle integration", () => {
           let locked = false;
           try {
             let polls = 0;
-            while (polls < 20) {
+            while (polls < 36) {
               polls += 1;
               if (polls % 2 === 1) {
                 locker.exec("BEGIN EXCLUSIVE");
@@ -3366,7 +3405,7 @@ describe("Antigravity execution lifecycle integration", () => {
             }
             assert.isBelow(
               polls,
-              20,
+              36,
               "alternating retrying/unreadable must terminate deterministically within bound",
             );
           } finally {
@@ -3569,7 +3608,7 @@ describe("Antigravity execution lifecycle integration", () => {
           );
           yield* TestClock.adjust("3 seconds");
           assert.equal(yield* Queue.take(deferredFinalizeSchedules), "2000 millis");
-          for (let tick = 0; tick < 20; tick += 1) {
+          for (let tick = 0; tick < 36; tick += 1) {
             yield* TestClock.adjust("2 seconds");
             const pollOutcome = yield* Effect.race(
               Queue.take(deferredFinalizeSchedules).pipe(Effect.as("continued" as const)),
@@ -4599,6 +4638,8 @@ describe("Antigravity execution lifecycle integration", () => {
               path,
               host,
             });
+            const { hasPendingReplyStatus: _omittedStatus, ...baseFlavorNoPendingStatus } =
+              baseFlavor;
             const adapter = yield* AcpAdapterV2.makeAcpAdapterV2({
               instanceId,
               selfInvocation,
@@ -4610,7 +4651,7 @@ describe("Antigravity execution lifecycle integration", () => {
                   Queue.offer(deferredFinalizeSchedules, delay).pipe(Effect.asVoid),
               },
               flavor: {
-                ...baseFlavor,
+                ...baseFlavorNoPendingStatus,
                 hasPendingReply: (sid, opts) =>
                   Effect.suspend(() => {
                     hasPendingReplyCalls += 1;
@@ -5111,6 +5152,8 @@ describe("Antigravity execution lifecycle integration", () => {
               path,
               host,
             });
+            const { hasPendingReplyStatus: _omittedStatus, ...baseFlavorNoPendingStatus } =
+              baseFlavor;
             const adapter = yield* AcpAdapterV2.makeAcpAdapterV2({
               instanceId,
               selfInvocation,
@@ -5122,7 +5165,7 @@ describe("Antigravity execution lifecycle integration", () => {
                   Queue.offer(deferredFinalizeSchedules, delay).pipe(Effect.asVoid),
               },
               flavor: {
-                ...baseFlavor,
+                ...baseFlavorNoPendingStatus,
                 hasPendingReply: (sid, opts) =>
                   Effect.gen(function* () {
                     hasPendingCalls += 1;

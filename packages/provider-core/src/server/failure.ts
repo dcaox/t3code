@@ -349,6 +349,7 @@ export function makeProviderFailure(input: {
   readonly retryable?: boolean | null;
   readonly resetAt?: string | null;
   readonly verificationUrl?: unknown;
+  readonly autoResumeEligible?: boolean;
 }): OrchestrationV2ProviderFailure {
   const curated = curatedCauseMessages(input.cause);
   const requestTooLarge =
@@ -374,6 +375,9 @@ export function makeProviderFailure(input: {
       ? { resetAt: DateTime.formatIso(DateTime.makeUnsafe(input.resetAt)) }
       : {}),
     ...(verificationUrl === undefined ? {} : { verificationUrl }),
+    ...(input.autoResumeEligible === undefined
+      ? {}
+      : { autoResumeEligible: input.autoResumeEligible }),
   };
 }
 

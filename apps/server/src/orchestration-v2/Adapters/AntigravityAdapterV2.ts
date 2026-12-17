@@ -42,12 +42,15 @@ import {
   readAntigravityDetachedChildrenAtWork,
   readAntigravityExecutedModel,
   readAntigravityPendingReply,
+  readAntigravityPendingReplyStatus,
   readAntigravityPromptBackgroundActivity,
   readAntigravitySubagentTranscript,
   snapshotAntigravityPendingReply,
 } from "../../provider/acp/AntigravityChildWork.ts";
 import { readAntigravityClientTextFile } from "../../provider/acp/AntigravityClientFiles.ts";
 import {
+  getAntigravityOutcomeDetails,
+  inspectAntigravitySideEffectRisk,
   readAntigravityContextVersion,
   watchAntigravityContinuationOutcome,
   watchAntigravityPromptOutcome,
@@ -560,6 +563,22 @@ export function makeAntigravityAcpAdapterFlavor(
                 ? {}
                 : { ignoreRetired: options.ignoreRetired }),
             }),
+          hasPendingReplyStatus: (sessionId: string, options) =>
+            readAntigravityPendingReplyStatus({
+              profileDirectory,
+              sessionId,
+              ...(options?.ignoreRetired === undefined
+                ? {}
+                : { ignoreRetired: options.ignoreRetired }),
+            }),
+          inspectSideEffectRisk: (arg) =>
+            inspectAntigravitySideEffectRisk({
+              profileDirectory,
+              sessionId: arg.sessionId,
+              ...(arg.outcome === undefined ? {} : { outcome: arg.outcome }),
+              ...(arg.check === undefined ? {} : { check: arg.check }),
+            }),
+          getOutcomeDetails: getAntigravityOutcomeDetails,
           snapshotPendingReply: (sessionId: string) =>
             snapshotAntigravityPendingReply({
               profileDirectory,

@@ -11,6 +11,8 @@ import type { OrchestrationV2ProviderFailure } from "@t3tools/contracts";
 import {
   type AntigravityPromptOutcome,
   type AntigravityPromptOutcomeFailure,
+  getAntigravityOutcomeDetails,
+  inspectAntigravitySideEffectRisk,
   readAntigravityContextVersion,
   watchAntigravityContinuationOutcome,
   watchAntigravityPromptOutcome,
@@ -1352,4 +1354,205 @@ describe("readAntigravityContextVersion", () => {
         assert.isUndefined(yield* readAntigravityContextVersion(profileDirectory, symlinkId));
       }).pipe(Effect.provide(NodeServices.layer)),
   );
+
+  describe("Slice C resilience contracts", () => {
+    it.effect(
+      "inspectAntigravitySideEffectRisk detects step 132, 127, oversized payloads, and unknown step formats",
+      () =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const profileDirectory = yield* fs.makeTempDirectoryScoped();
+          const conversations = path.join(profileDirectory, "antigravity-acp", "conversations");
+          yield* fs.makeDirectory(conversations, { recursive: true });
+          const writeDb = (
+            sessionId: string,
+            rows: ReadonlyArray<{
+              idx: number;
+              type: number;
+              status?: number;
+              payload: Uint8Array;
+              format?: number;
+            }>,
+          ) => {
+            const database = new NodeSqlite.DatabaseSync(
+              path.join(conversations, `${sessionId}.db`),
+            );
+            try {
+              database.exec(
+                "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_payload BLOB, step_format INTEGER)",
+              );
+              const insert = database.prepare("INSERT INTO steps VALUES (?, ?, ?, ?, ?)");
+              for (const row of rows) {
+                insert.run(
+                  row.idx,
+                  row.type,
+                  row.status ?? STATUS_DONE,
+                  row.payload,
+                  row.format ?? 0,
+                );
+              }
+            } finally {
+              database.close();
+            }
+          };
+
+          const safeId = "11111111-1111-4111-8111-111111111111";
+          writeDb(safeId, [
+            { idx: 0, type: USER_INPUT, payload: Buffer.from("hello") },
+            {
+              idx: 1,
+              type: PLANNER_RESPONSE,
+              payload: Buffer.from([0xa2, 0x01, 0x02, 0x08, 0x01]),
+            },
+          ]);
+          assert.strictEqual(
+            yield* inspectAntigravitySideEffectRisk({ profileDirectory, sessionId: safeId }),
+            "none",
+          );
+
+          const step132Id = "22222222-2222-4222-8222-222222222222";
+          writeDb(step132Id, [
+            { idx: 0, type: USER_INPUT, payload: Buffer.from("run") },
+            { idx: 1, type: 132, payload: Buffer.from("side effect step") },
+          ]);
+          assert.strictEqual(
+            yield* inspectAntigravitySideEffectRisk({ profileDirectory, sessionId: step132Id }),
+            "unconfirmed_or_present",
+          );
+
+          const subagentStepId = "33333333-3333-4333-8333-333333333333";
+          writeDb(subagentStepId, [
+            { idx: 0, type: USER_INPUT, payload: Buffer.from("spawn") },
+            { idx: 1, type: 127, payload: Buffer.from("invoke subagent") },
+          ]);
+          assert.strictEqual(
+            yield* inspectAntigravitySideEffectRisk({
+              profileDirectory,
+              sessionId: subagentStepId,
+            }),
+            "unconfirmed_or_present",
+          );
+
+          const unknownFormatId = "44444444-4444-4444-8444-444444444444";
+          writeDb(unknownFormatId, [
+            { idx: 0, type: PLANNER_RESPONSE, payload: Buffer.from("compressed"), format: 99 },
+          ]);
+          assert.strictEqual(
+            yield* inspectAntigravitySideEffectRisk({
+              profileDirectory,
+              sessionId: unknownFormatId,
+            }),
+            "unconfirmed_or_present",
+          );
+
+          const oversizedId = "55555555-5555-4555-8555-555555555555";
+          writeDb(oversizedId, [
+            { idx: 0, type: PLANNER_RESPONSE, payload: Buffer.alloc(1024 * 1024 + 16, 0x61) },
+          ]);
+          assert.strictEqual(
+            yield* inspectAntigravitySideEffectRisk({
+              profileDirectory,
+              sessionId: oversizedId,
+            }),
+            "unconfirmed_or_present",
+          );
+        }).pipe(Effect.provide(NodeServices.layer)),
+    );
+
+    it.effect(
+      "classifies short RetryInfo <=5m as automatic short_backoff, >5m as non-automatic usage_limit, and shares errorAnchors",
+      () =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const profileDirectory = yield* fs.makeTempDirectoryScoped();
+          const conversations = path.join(profileDirectory, "antigravity-acp", "conversations");
+          yield* fs.makeDirectory(conversations, { recursive: true });
+          const sessionId = "66666666-6666-4666-8666-666666666666";
+          const dbPath = path.join(conversations, `${sessionId}.db`);
+          const append = (steps: ReadonlyArray<readonly [number, number, number, Uint8Array]>) => {
+            const database = new NodeSqlite.DatabaseSync(dbPath);
+            try {
+              database.exec(
+                "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_payload BLOB)",
+              );
+              const insert = database.prepare("INSERT INTO steps VALUES (?, ?, ?, ?)");
+              for (const [idx, type, status, payload] of steps)
+                insert.run(idx, type, status, payload);
+            } finally {
+              database.close();
+            }
+          };
+
+          // 1. Google RetryInfo retryDelay:42s -> details.retryAfterMillis === 42_000 & usage_limit
+          append([[0, USER_INPUT, STATUS_DONE, Buffer.from("turn 1")]]);
+          const check1 = yield* watchAntigravityPromptOutcome(profileDirectory, sessionId);
+          append([[1, ERROR_MESSAGE, STATUS_ERROR, RATE_LIMIT_ERROR]]);
+          const out1 = yield* check1({ stopReason: "end_turn" });
+          const f1 = failureOf(out1);
+          assert.strictEqual(f1?.failure.class, "usage_limit");
+          assert.isString(f1?.failure.resetAt);
+          const details1 = getAntigravityOutcomeDetails(out1);
+          assert.strictEqual(details1.retryAfterMillis, 42_000);
+          assert.strictEqual(details1.sideEffectRisk, "none");
+
+          // 2. Shared errorAnchors across second checker keeps monotonic resetAt for STATUS_QUOTA_ERROR (4m42s)
+          append([[2, USER_INPUT, STATUS_DONE, Buffer.from("turn 2")]]);
+          const check2a = yield* watchAntigravityPromptOutcome(profileDirectory, sessionId);
+          const check2b = yield* watchAntigravityPromptOutcome(
+            profileDirectory,
+            sessionId,
+            check2a,
+          );
+          append([[3, ERROR_MESSAGE, STATUS_ERROR, STATUS_QUOTA_ERROR]]);
+          const out2a = yield* check2a({ stopReason: "end_turn" });
+          const out2b = yield* check2b({ stopReason: "end_turn" });
+          const f2a = failureOf(out2a);
+          const f2b = failureOf(out2b);
+          assert.strictEqual(f2a?.failure.resetAt, f2b?.failure.resetAt);
+          const details2 = getAntigravityOutcomeDetails(out2a);
+          assert.strictEqual(details2.retryAfterMillis, (4 * 60 + 42) * 1000);
+
+          // 3. Reset delay > 5m (600s) is excluded from short-backoff auto-continue (Tier C handles it)
+          append([[4, USER_INPUT, STATUS_DONE, Buffer.from("turn 3")]]);
+          const check3 = yield* watchAntigravityPromptOutcome(profileDirectory, sessionId);
+          append([
+            [
+              5,
+              ERROR_MESSAGE,
+              STATUS_ERROR,
+              errorPayload(
+                "Error 429, Message: Rate limit exceeded., Status: RESOURCE_EXHAUSTED, Details: [map[@type:type.googleapis.com/google.rpc.RetryInfo retryDelay:600s]]",
+              ),
+            ],
+          ]);
+          const out3 = yield* check3({ stopReason: "end_turn" });
+          const details3 = getAntigravityOutcomeDetails(out3);
+          assert.strictEqual(details3.retryAfterMillis, 600_000);
+          assert.strictEqual(details3.resumeWithContinue, false);
+
+          // 4. 502 Bad Gateway & Stream idle timeout (with reachedModel PLANNER_RESPONSE) set resumeWithContinue
+          append([[6, USER_INPUT, STATUS_DONE, Buffer.from("turn 4")]]);
+          const check4 = yield* watchAntigravityPromptOutcome(profileDirectory, sessionId);
+          append([
+            [7, PLANNER_RESPONSE, STATUS_RUNNING, Buffer.from("partial")],
+            [8, ERROR_MESSAGE, STATUS_ERROR, BAD_GATEWAY_ERROR],
+          ]);
+          const out4 = yield* check4({ stopReason: "end_turn" });
+          assert.strictEqual(failureOf(out4)?.resumeWith, "continue");
+          assert.strictEqual(getAntigravityOutcomeDetails(out4).resumeWithContinue, true);
+
+          append([[9, USER_INPUT, STATUS_DONE, Buffer.from("turn 5")]]);
+          const check5 = yield* watchAntigravityPromptOutcome(profileDirectory, sessionId);
+          append([
+            [10, PLANNER_RESPONSE, STATUS_DONE, Buffer.from("partial")],
+            [11, ERROR_MESSAGE, STATUS_ERROR, STREAM_IDLE_TIMEOUT_ERROR],
+          ]);
+          const out5 = yield* check5({ stopReason: "end_turn" });
+          assert.strictEqual(failureOf(out5)?.resumeWith, "continue");
+          assert.strictEqual(getAntigravityOutcomeDetails(out5).resumeWithContinue, true);
+        }).pipe(Effect.provide(NodeServices.layer)),
+    );
+  });
 });

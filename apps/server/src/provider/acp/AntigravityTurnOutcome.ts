@@ -11,7 +11,10 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import type * as EffectAcpSchema from "effect-acp/compat";
 
-import { antigravityPlannerStepHasToolCalls } from "./AntigravityChildWork.ts";
+import {
+  antigravityPlannerStepHasToolCalls,
+  readAntigravityDetachedSideEffectRisk,
+} from "./AntigravityChildWork.ts";
 import {
   antigravityManagedPath,
   antigravityManagedPathStatus,
@@ -28,6 +31,11 @@ const ERROR_STEP_TYPE = 17;
 const CHECKPOINT_STEP_TYPE = 23;
 // CORTEX_STEP_TYPE_SYSTEM_MESSAGE: background wake or system notice.
 const SYSTEM_MESSAGE_STEP_TYPE = 101;
+// CORTEX_STEP_TYPE_INVOKE_SUBAGENT & side-effect tool step types in Antigravity trajectory.
+const INVOKE_SUBAGENT_STEP_TYPE = 127;
+const SIDE_EFFECT_TOOL_STEP_TYPE = 132;
+// Rate-limit/backoff windows within 5 minutes are eligible for Tier A/B backoff recovery rather than long Tier C wait.
+const SHORT_BACKOFF_MAX_MILLIS = 5 * 60_000;
 // CORTEX_STEP_STATUS_* values in Antigravity's native trajectory database.
 const PENDING_STEP_STATUS = 1;
 const RUNNING_STEP_STATUS = 2;
@@ -129,6 +137,7 @@ interface InspectedTurnSteps {
   readonly lastStep: StepMetaRow | undefined;
   readonly lastPlannerFinal: boolean;
   readonly lastPlannerHasToolCalls: boolean;
+  readonly unconfirmedSideEffect: boolean;
   readonly lastSystemMessagePayload: Uint8Array | null;
   readonly tailError:
     | {
@@ -139,6 +148,60 @@ interface InspectedTurnSteps {
     | undefined;
   readonly trailingCanceledPlanner: boolean;
   readonly trailingInProgress: boolean;
+}
+
+export interface AntigravityOutcomeDetails {
+  readonly retryAfterMillis?: number;
+  readonly sideEffectRisk: "none" | "unconfirmed_or_present";
+  readonly trailingCanceledPlanner: boolean;
+  readonly resumeWithContinue: boolean;
+  readonly unreadable: boolean;
+}
+
+const outcomeDetailsMap = new WeakMap<object, AntigravityOutcomeDetails>();
+
+/** Returns rich non-breaking recovery details (backoff remaining time, side-effect risk, cancel state). */
+export function getAntigravityOutcomeDetails(
+  outcome: AntigravityPromptOutcome,
+): AntigravityOutcomeDetails {
+  if (outcome === "completed") {
+    return {
+      sideEffectRisk: "none",
+      trailingCanceledPlanner: false,
+      resumeWithContinue: false,
+      unreadable: false,
+    };
+  }
+  if (outcome === undefined || typeof outcome !== "object") {
+    return {
+      sideEffectRisk: "none",
+      trailingCanceledPlanner: false,
+      resumeWithContinue: false,
+      unreadable: false,
+    };
+  }
+  const tracked = outcomeDetailsMap.get(outcome);
+  if (tracked !== undefined) {
+    return tracked;
+  }
+  return {
+    ...("retryAfterMillis" in outcome && outcome.retryAfterMillis !== undefined
+      ? { retryAfterMillis: outcome.retryAfterMillis }
+      : {}),
+    sideEffectRisk:
+      "state" in outcome && outcome.state === "indeterminate" && outcome.reason === "unreadable"
+        ? "unconfirmed_or_present"
+        : "none",
+    trailingCanceledPlanner: false,
+    resumeWithContinue: "resumeWith" in outcome && outcome.resumeWith === "continue",
+    unreadable:
+      "state" in outcome && outcome.state === "indeterminate" && outcome.reason === "unreadable",
+  };
+}
+
+function attachOutcomeDetails<T extends object>(value: T, details: AntigravityOutcomeDetails): T {
+  outcomeDetailsMap.set(value, details);
+  return value;
 }
 
 export interface AntigravityPromptOutcomeFailure {
@@ -302,6 +365,7 @@ const inspectStepsAfter =
         lastStep: undefined,
         lastPlannerFinal: false,
         lastPlannerHasToolCalls: false,
+        unconfirmedSideEffect: false,
         lastSystemMessagePayload: null,
         tailError: undefined,
         trailingCanceledPlanner: false,
@@ -331,6 +395,7 @@ const inspectStepsAfter =
         lastStep: lastRawStep,
         lastPlannerFinal: false,
         lastPlannerHasToolCalls: false,
+        unconfirmedSideEffect: false,
         lastSystemMessagePayload: null,
         tailError: undefined,
         trailingCanceledPlanner: false,
@@ -342,25 +407,33 @@ const inspectStepsAfter =
 
     const inspectPlannerCompletion = (
       row: StepMetaRow,
-    ): { readonly final: boolean; readonly hasToolCalls: boolean } => {
+    ): {
+      readonly final: boolean;
+      readonly hasToolCalls: boolean;
+      readonly unconfirmed: boolean;
+    } => {
       const done =
         row.type === PLANNER_RESPONSE_STEP_TYPE &&
         (row.status === DONE_STEP_STATUS || (!hasStatus && row.status === null));
-      if (!done) return { final: false, hasToolCalls: false };
-      if (!hasFormat) return { final: true, hasToolCalls: false };
-      if (row.format !== 0) return { final: false, hasToolCalls: false };
+      if (!done) return { final: false, hasToolCalls: false, unconfirmed: false };
+      if (!hasFormat) return { final: true, hasToolCalls: false, unconfirmed: false };
+      if (row.format !== 0) return { final: false, hasToolCalls: false, unconfirmed: true };
       const full = database
         .prepare(
           "SELECT step_payload AS payload FROM steps WHERE idx = ? AND length(step_payload) <= ?",
         )
         .get(row.idx, MAX_PLANNER_PAYLOAD_BYTES);
       if (!(full?.payload instanceof Uint8Array)) {
-        return { final: false, hasToolCalls: false };
+        return { final: false, hasToolCalls: false, unconfirmed: true };
       }
       const hasToolCalls = antigravityPlannerStepHasToolCalls(full.payload);
+      if (hasToolCalls === undefined) {
+        return { final: false, hasToolCalls: false, unconfirmed: true };
+      }
       return {
         final: hasToolCalls === false,
         hasToolCalls: hasToolCalls === true,
+        unconfirmed: false,
       };
     };
 
@@ -373,6 +446,30 @@ const inspectStepsAfter =
         ? readStepPayloadPrefix(database, lastStep.idx, hasErrorDetails)
         : null;
 
+    let lastPlannerIdxInEffective = -1;
+    for (let i = 0; i < effectiveLength; i += 1) {
+      if (effectiveRows[i]!.type === PLANNER_RESPONSE_STEP_TYPE) {
+        lastPlannerIdxInEffective = i;
+      }
+    }
+    let unconfirmedSideEffect = lastPlanner.hasToolCalls || lastPlanner.unconfirmed;
+    for (let i = 0; i < effectiveLength; i += 1) {
+      const row = effectiveRows[i]!;
+      if (row.type === PLANNER_RESPONSE_STEP_TYPE && row.status === DONE_STEP_STATUS) {
+        if (inspectPlannerCompletion(row).unconfirmed) {
+          unconfirmedSideEffect = true;
+          break;
+        }
+      }
+      if (row.type === SIDE_EFFECT_TOOL_STEP_TYPE || row.type === INVOKE_SUBAGENT_STEP_TYPE) {
+        const settledDoneOrCanceled =
+          row.status === DONE_STEP_STATUS || row.status === CANCELED_STEP_STATUS;
+        if (!settledDoneOrCanceled || i > lastPlannerIdxInEffective) {
+          unconfirmedSideEffect = true;
+          break;
+        }
+      }
+    }
     let tailError: InspectedTurnSteps["tailError"];
     // Walk backwards from the latest effective step until a successful completed planner response
     // or a user prompt boundary (including a trailing USER_INPUT starting a new request), picking
@@ -413,6 +510,7 @@ const inspectStepsAfter =
       lastStep,
       lastPlannerFinal: lastPlanner.final,
       lastPlannerHasToolCalls: lastPlanner.hasToolCalls,
+      unconfirmedSideEffect,
       lastSystemMessagePayload,
       tailError,
       trailingCanceledPlanner,
@@ -428,9 +526,25 @@ function parseGoDurationMillis(delay: string): number | undefined {
   return delayMs > 0 ? Math.ceil(delayMs) : undefined;
 }
 
-function parseRetryAfterMillis(text: string): number | undefined {
-  const delay = NATIVE_RETRY_BACKOFF.exec(text)?.[1];
-  return delay === undefined || delay.length === 0 ? undefined : parseGoDurationMillis(delay);
+function parseRetryAfterMillis(text: string, now?: DateTime.Utc): number | undefined {
+  const backoff = NATIVE_RETRY_BACKOFF.exec(text)?.[1];
+  const retryDelay = RETRY_DELAY.exec(text)?.[1];
+  const resetDelay = RESET_DELAY.exec(text)?.[1];
+  const resetsIn = RESETS_IN.exec(text)?.[1];
+  const parsedDelay =
+    (retryDelay ? parseGoDurationMillis(retryDelay) : undefined) ??
+    (backoff ? parseGoDurationMillis(backoff) : undefined) ??
+    (resetDelay ? parseGoDurationMillis(resetDelay) : undefined) ??
+    (resetsIn ? parseGoDurationMillis(resetsIn) : undefined);
+  if (parsedDelay !== undefined) return parsedDelay;
+  const timestamp = RESET_TIMESTAMP.exec(text)?.[1];
+  if (timestamp !== undefined && now !== undefined) {
+    const parsedReset = Option.getOrUndefined(DateTime.make(timestamp));
+    if (parsedReset !== undefined) {
+      return Math.max(0, DateTime.toEpochMillis(parsedReset) - DateTime.toEpochMillis(now));
+    }
+  }
+  return undefined;
 }
 
 function resetAtFrom(text: string, now: DateTime.Utc | undefined): string | undefined {
@@ -511,19 +625,35 @@ function classifyErrorText(
   const apiError = API_ERROR.exec(text) ?? statusError(text) ?? httpStatusError(text);
   const reusable = (failure: OrchestrationV2ProviderFailure) =>
     ({ failure, threadDisposition: "reusable" }) as const;
+  const withMeta = (
+    outcomeFailure: AntigravityPromptOutcomeFailure,
+    opts?: { readonly resumeWithContinue?: boolean; readonly retryAfterMillis?: number },
+  ): AntigravityPromptOutcomeFailure =>
+    attachOutcomeDetails(outcomeFailure, {
+      ...(opts?.retryAfterMillis === undefined ? {} : { retryAfterMillis: opts.retryAfterMillis }),
+      sideEffectRisk: "none",
+      trailingCanceledPlanner: false,
+      resumeWithContinue:
+        opts?.resumeWithContinue === true || outcomeFailure.resumeWith === "continue",
+      unreadable: false,
+    });
   if (stopReason === "refusal" || QUOTA_EXHAUSTED.test(text)) {
-    return reusable(
-      makeProviderFailure({
-        class: "usage_limit",
-        message: "You have reached your Antigravity quota for this period.",
-        code: apiError?.[3] ?? "QUOTA_EXHAUSTED",
-        retryable: true,
-        resetAt: resetAtFrom(text, now) ?? null,
-      }),
+    const retryAfter = parseRetryAfterMillis(text, now);
+    return withMeta(
+      reusable(
+        makeProviderFailure({
+          class: "usage_limit",
+          message: "You have reached your Antigravity quota for this period.",
+          code: apiError?.[3] ?? "QUOTA_EXHAUSTED",
+          retryable: true,
+          resetAt: resetAtFrom(text, now) ?? null,
+        }),
+      ),
+      { ...(retryAfter === undefined ? {} : { retryAfterMillis: retryAfter }) },
     );
   }
   if (INVALID_THINKING_SIGNATURE.test(text)) {
-    return {
+    return withMeta({
       failure: makeProviderFailure({
         class: "provider_error",
         message:
@@ -532,18 +662,20 @@ function classifyErrorText(
         retryable: true,
       }),
       threadDisposition: "broken",
-    };
+    });
   }
   const verification = verificationErrorInfo(text);
   if (verification !== undefined) {
-    return reusable(
-      makeProviderFailure({
-        class: "permission_error",
-        message: "Verify your Google account, then retry this turn.",
-        code: "VALIDATION_REQUIRED",
-        retryable: false,
-        verificationUrl: verification.metadata?.validation_url,
-      }),
+    return withMeta(
+      reusable(
+        makeProviderFailure({
+          class: "permission_error",
+          message: "Verify your Google account, then retry this turn.",
+          code: "VALIDATION_REQUIRED",
+          retryable: false,
+          verificationUrl: verification.metadata?.validation_url,
+        }),
+      ),
     );
   }
   if (apiError === null) {
@@ -557,31 +689,57 @@ function classifyErrorText(
         code: streamIdleTimeout ? "STREAM_IDLE_TIMEOUT" : "NETWORK_ERROR",
         retryable: true,
       });
-      return reachedModel
-        ? { failure, threadDisposition: "reusable", resumeWith: "continue" }
-        : reusable(failure);
+      const retryAfter = parseRetryAfterMillis(text, now);
+      return withMeta(
+        reachedModel
+          ? { failure, threadDisposition: "reusable", resumeWith: "continue" }
+          : reusable(failure),
+        { ...(retryAfter === undefined ? {} : { retryAfterMillis: retryAfter }) },
+      );
     }
-    return reusable(
-      makeProviderFailure({
-        class: "provider_error",
-        message: "Antigravity stopped this turn because of an error.",
-      }),
+    return withMeta(
+      reusable(
+        makeProviderFailure({
+          class: "provider_error",
+          message: "Antigravity stopped this turn because of an error.",
+        }),
+      ),
     );
   }
   const [, httpStatus, message, status] = apiError;
   const rateLimited = httpStatus === "429" || status === "RESOURCE_EXHAUSTED";
   // A 404 before the model answered is an unknown or unentitled model; after, a transient edge error.
   const transientNotFound = httpStatus === "404" && reachedModel;
+  const transientServerError =
+    httpStatus === "500" ||
+    httpStatus === "502" ||
+    httpStatus === "503" ||
+    httpStatus === "504" ||
+    httpStatus === "529" ||
+    (httpStatus !== undefined && Number(httpStatus) >= 500) ||
+    status === "UNAVAILABLE" ||
+    status === "INTERNAL" ||
+    status === "DEADLINE_EXCEEDED";
+  const serverRemainingMillis = parseRetryAfterMillis(text, now);
+  const shortRateLimit =
+    rateLimited &&
+    serverRemainingMillis !== undefined &&
+    serverRemainingMillis <= SHORT_BACKOFF_MAX_MILLIS;
   const failure = makeProviderFailure({
     class: rateLimited ? "usage_limit" : "provider_error",
     message: message!.trim(),
     code: status ?? null,
-    retryable: rateLimited || transientNotFound || Number(httpStatus) >= 500,
+    retryable: rateLimited || transientNotFound || transientServerError,
     resetAt: resetAtFrom(text, now) ?? null,
   });
-  return transientNotFound
-    ? { failure, threadDisposition: "reusable", resumeWith: "continue" }
-    : reusable(failure);
+  const baseFailure: AntigravityPromptOutcomeFailure =
+    transientNotFound || transientServerError
+      ? { failure, threadDisposition: "reusable", resumeWith: "continue" }
+      : reusable(failure);
+  return withMeta(baseFailure, {
+    ...(serverRemainingMillis === undefined ? {} : { retryAfterMillis: serverRemainingMillis }),
+    resumeWithContinue: transientNotFound || transientServerError || shortRateLimit,
+  });
 }
 
 const conversationSegments = ["antigravity-acp", "conversations"];
@@ -642,6 +800,7 @@ interface PromptBaseline {
   conversationsDirObserved: boolean;
   readonly startIndex: number;
   consumedStepIndex: number | undefined;
+  readonly errorAnchors: Map<string, DateTime.Utc>;
 }
 
 // Where each check's prompt started (and its last consumed step), so prompt-steers and
@@ -657,14 +816,24 @@ function evaluateInspectedSteps(
   readonly outcome: AntigravityPromptOutcome;
   readonly consumedStepIndex?: number;
 } {
+  const decorateOutcome = <T extends AntigravityPromptOutcome>(outcome: T): T => {
+    if (outcome !== null && typeof outcome === "object" && inspected.unconfirmedSideEffect) {
+      const existing = getAntigravityOutcomeDetails(outcome);
+      attachOutcomeDetails(outcome, {
+        ...existing,
+        sideEffectRisk: "unconfirmed_or_present",
+      });
+    }
+    return outcome;
+  };
   const withoutOpenPrompt = options?.retired === true || options?.continuation === true;
   const lastStep = inspected.lastStep;
   if (lastStep === undefined) {
     const typed = classifyErrorText(result.stopReason, undefined, inspected.reachedModel, now);
-    if (typed !== undefined) return { outcome: typed };
+    if (typed !== undefined) return { outcome: decorateOutcome(typed) };
     return {
       outcome: withoutOpenPrompt
-        ? ({ state: "indeterminate", reason: "no_steps" } as const)
+        ? decorateOutcome({ state: "indeterminate", reason: "no_steps" } as const)
         : undefined,
     };
   }
@@ -674,14 +843,16 @@ function evaluateInspectedSteps(
   // 0. Window contains solely low-priority SYSTEM_MESSAGE notices (no pending planner/wake/error).
   if (inspected.onlyLowPrioritySystemMessages) {
     const typed = classifyErrorText(result.stopReason, undefined, inspected.reachedModel, now);
-    if (typed !== undefined) return { outcome: typed, consumedStepIndex: consumedIndex };
+    if (typed !== undefined)
+      return { outcome: decorateOutcome(typed), consumedStepIndex: consumedIndex };
     return { outcome: undefined, consumedStepIndex: consumedIndex };
   }
 
   // 1. A final completed PLANNER_RESPONSE without tool calls supersedes any earlier transient error.
   if (inspected.lastPlannerFinal) {
     const typed = classifyErrorText(result.stopReason, undefined, inspected.reachedModel, now);
-    if (typed !== undefined) return { outcome: typed, consumedStepIndex: consumedIndex };
+    if (typed !== undefined)
+      return { outcome: decorateOutcome(typed), consumedStepIndex: consumedIndex };
     return {
       outcome: withoutOpenPrompt ? ("completed" as const) : undefined,
       consumedStepIndex: consumedIndex,
@@ -700,7 +871,8 @@ function evaluateInspectedSteps(
     inspected.reachedModel,
     now,
   );
-  const retryAfterMillis = errorText === undefined ? undefined : parseRetryAfterMillis(errorText);
+  const retryAfterMillis =
+    errorText === undefined ? undefined : parseRetryAfterMillis(errorText, now);
 
   // 2. An actively running/pending/waiting step means native execution (or native retry) is in flight.
   if (inspected.trailingInProgress) {
@@ -712,13 +884,13 @@ function evaluateInspectedSteps(
       withoutOpenPrompt
     ) {
       return {
-        outcome: {
+        outcome: decorateOutcome({
           state: "in_progress",
           reason: classifiedFailure !== undefined ? "retrying" : "running",
           lastStepIndex: lastStep.idx,
           ...(classifiedFailure === undefined ? {} : { retryFailure: classifiedFailure }),
           ...(retryAfterMillis === undefined ? {} : { retryAfterMillis }),
-        },
+        }),
       };
     }
   }
@@ -726,11 +898,11 @@ function evaluateInspectedSteps(
   // 3. A DONE planner response with tool calls still awaits tool execution.
   if (inspected.lastPlannerHasToolCalls && withoutOpenPrompt) {
     return {
-      outcome: {
+      outcome: decorateOutcome({
         state: "in_progress",
         reason: "running",
         lastStepIndex: lastStep.idx,
-      },
+      }),
     };
   }
 
@@ -755,33 +927,40 @@ function evaluateInspectedSteps(
             errorSource?.source === "failed_planner")));
     if (retryableNativeBackoff) {
       return {
-        outcome: {
+        outcome: decorateOutcome({
           state: "in_progress",
           reason: "retrying",
           lastStepIndex: lastStep.idx,
           retryFailure: classifiedFailure,
           ...(retryAfterMillis === undefined ? {} : { retryAfterMillis }),
-        },
+        }),
       };
     }
     return {
-      outcome: classifiedFailure,
+      outcome: decorateOutcome(classifiedFailure),
       consumedStepIndex: consumedIndex,
     };
   }
 
   // 5. A CANCELED planner step with no error step and no user interrupt did not complete cleanly.
   if (inspected.trailingCanceledPlanner) {
+    const canceledFailure: AntigravityPromptOutcomeFailure = {
+      failure: makeProviderFailure({
+        class: "provider_error",
+        code: "NATIVE_TURN_CANCELED",
+        message: "Antigravity cancelled this turn before completing a response.",
+        retryable: true,
+      }),
+      threadDisposition: "reusable",
+    };
+    attachOutcomeDetails(canceledFailure, {
+      sideEffectRisk: inspected.unconfirmedSideEffect ? "unconfirmed_or_present" : "none",
+      trailingCanceledPlanner: true,
+      resumeWithContinue: !inspected.unconfirmedSideEffect,
+      unreadable: false,
+    });
     return {
-      outcome: {
-        failure: makeProviderFailure({
-          class: "provider_error",
-          code: "NATIVE_TURN_CANCELED",
-          message: "Antigravity cancelled this turn before completing a response.",
-          retryable: true,
-        }),
-        threadDisposition: "reusable",
-      },
+      outcome: canceledFailure,
       consumedStepIndex: consumedIndex,
     };
   }
@@ -797,30 +976,30 @@ function evaluateInspectedSteps(
         !HIGH_PRIORITY_SYSTEM_MESSAGE.test(systemText);
       if (!lowPriorityOnly) {
         return {
-          outcome: {
+          outcome: decorateOutcome({
             state: "in_progress",
             reason: "pending_reply",
             lastStepIndex: lastStep.idx,
-          },
+          }),
         };
       }
       return { outcome: undefined, consumedStepIndex: consumedIndex };
     }
     if (lastStep.type === USER_INPUT_STEP_TYPE || lastStep.type === CHECKPOINT_STEP_TYPE) {
       return {
-        outcome: {
+        outcome: decorateOutcome({
           state: "in_progress",
           reason: "pending_reply",
           lastStepIndex: lastStep.idx,
-        },
+        }),
       };
     }
     return {
-      outcome: {
+      outcome: decorateOutcome({
         state: "in_progress",
         reason: "running",
         lastStepIndex: lastStep.idx,
-      },
+      }),
     };
   }
 
@@ -847,6 +1026,7 @@ function makeBoundOutcomeCheck(input: {
   readonly conversationsDirObserved: boolean;
   readonly startIndex: number;
   readonly turnStartIndex: number;
+  readonly errorAnchors?: Map<string, DateTime.Utc> | undefined;
 }): PromptOutcomeCheck {
   const baseline: PromptBaseline = {
     root: input.root,
@@ -855,6 +1035,7 @@ function makeBoundOutcomeCheck(input: {
     conversationsDirObserved: input.conversationsDirObserved,
     startIndex: input.startIndex,
     consumedStepIndex: input.startIndex >= 0 ? input.startIndex : undefined,
+    errorAnchors: input.errorAnchors ?? new Map(),
   };
   const check: PromptOutcomeCheck = Effect.fn("AntigravityTurnOutcome.check")(function* (
     result: EffectAcpSchema.PromptResponse,
@@ -927,7 +1108,22 @@ function makeBoundOutcomeCheck(input: {
       const typed = classifyErrorText(result.stopReason, undefined, false, now);
       return typed ?? ({ state: "indeterminate", reason: "unreadable" } as const);
     }
-    const evaluated = evaluateInspectedSteps(result, readResult.value, now, options);
+    const tailErrorIdx = readResult.value.tailError?.idx;
+    let anchoredNow = now;
+    if (anchoredNow !== undefined && tailErrorIdx !== undefined) {
+      const idKey =
+        baseline.identity === undefined
+          ? "no_db"
+          : `${baseline.identity.dev}:${baseline.identity.ino}`;
+      const anchorKey = `${idKey}:${tailErrorIdx}`;
+      const existingAnchor = baseline.errorAnchors.get(anchorKey);
+      if (existingAnchor !== undefined) {
+        anchoredNow = existingAnchor;
+      } else {
+        baseline.errorAnchors.set(anchorKey, anchoredNow);
+      }
+    }
+    const evaluated = evaluateInspectedSteps(result, readResult.value, anchoredNow, options);
     if (evaluated.consumedStepIndex !== undefined) {
       baseline.consumedStepIndex = Math.max(
         baseline.consumedStepIndex ?? -1,
@@ -1045,6 +1241,7 @@ export const watchAntigravityPromptOutcome = Effect.fn("AntigravityTurnOutcome.w
         conversationsDirObserved: true,
         startIndex: anchoredStart,
         turnStartIndex: matchesBaseline(turnBaseline) ? turnBaseline.startIndex : anchoredStart,
+        errorAnchors: fallback.errorAnchors,
       });
     }
     yield* Effect.logWarning("Could not read the Antigravity session log before the prompt.");
@@ -1063,6 +1260,11 @@ export const watchAntigravityPromptOutcome = Effect.fn("AntigravityTurnOutcome.w
     conversationsDirObserved: before.conversationsDirObserved,
     startIndex,
     turnStartIndex,
+    errorAnchors: matchesBaseline(turnBaseline)
+      ? turnBaseline.errorAnchors
+      : matchesBaseline(previousBaseline)
+        ? previousBaseline.errorAnchors
+        : undefined,
   });
 });
 
@@ -1137,7 +1339,82 @@ export const watchAntigravityContinuationOutcome = Effect.fn(
       conversationsDirObserved: true,
       startIndex,
       turnStartIndex: startIndex,
+      errorAnchors: prev.errorAnchors,
     });
   }
   return yield* watchAntigravityPromptOutcome(profileDirectory, sessionId);
+});
+
+/**
+ * Inspects native DB tail steps AND detached child/swarm records for unconfirmed or present
+ * external side effects before Tier B cold restart or full prompt resend.
+ */
+export const inspectAntigravitySideEffectRisk = Effect.fn(
+  "AntigravityTurnOutcome.inspectSideEffectRisk",
+)(function* (input: {
+  readonly profileDirectory: string;
+  readonly sessionId: string;
+  readonly check?: PromptOutcomeCheck;
+  readonly outcome?: AntigravityPromptOutcome;
+}): Effect.fn.Return<"none" | "unconfirmed_or_present"> {
+  if (
+    input.outcome !== undefined &&
+    getAntigravityOutcomeDetails(input.outcome).sideEffectRisk === "unconfirmed_or_present"
+  ) {
+    return "unconfirmed_or_present";
+  }
+  const detachedRisk = yield* readAntigravityDetachedSideEffectRisk({
+    profileDirectory: input.profileDirectory,
+    rootSessionId: input.sessionId,
+  });
+  if (detachedRisk === "unconfirmed_or_present") {
+    return "unconfirmed_or_present";
+  }
+  if (!NATIVE_SESSION_ID.test(input.sessionId)) {
+    return "none";
+  }
+  const baseline = input.check === undefined ? undefined : promptBaselines.get(input.check);
+  const segments = [...conversationSegments, `${input.sessionId}.db`];
+  const inspected = yield* Effect.tryPromise({
+    try: async () => {
+      const root = await antigravityProfileRoot(input.profileDirectory);
+      if (root === undefined) {
+        try {
+          await NodeFSP.lstat(input.profileDirectory);
+          return { _tag: "untrusted" } as const;
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException | undefined)?.code;
+          return code === "ENOENT" || code === "ENOTDIR"
+            ? ({ _tag: "missing" } as const)
+            : ({ _tag: "untrusted" } as const);
+        }
+      }
+      const dirStatus = await antigravityManagedPathStatus(root, conversationSegments, "directory");
+      if (dirStatus._tag === "untrusted") return { _tag: "untrusted" } as const;
+      if (dirStatus._tag === "missing") {
+        return baseline?.identity !== undefined
+          ? ({ _tag: "untrusted" } as const)
+          : ({ _tag: "missing" } as const);
+      }
+      const dbStatus = await antigravityManagedPathStatus(root, segments, "file");
+      if (dbStatus._tag === "untrusted") return { _tag: "untrusted" } as const;
+      if (dbStatus._tag === "missing") {
+        return baseline?.identity !== undefined
+          ? ({ _tag: "untrusted" } as const)
+          : ({ _tag: "missing" } as const);
+      }
+      return { _tag: "file", path: dbStatus.path } as const;
+    },
+    catch: sessionLogError,
+  }).pipe(Effect.orElseSucceed(() => ({ _tag: "untrusted" }) as const));
+  if (inspected._tag === "untrusted") return "unconfirmed_or_present";
+  if (inspected._tag === "missing") return "none";
+  const dbSteps = yield* readSteps(
+    inspected.path,
+    inspectStepsAfter(baseline?.startIndex ?? -1, baseline?.startIndex ?? -1),
+  ).pipe(Effect.orElseSucceed(() => undefined));
+  if (dbSteps === undefined || dbSteps.unconfirmedSideEffect) {
+    return "unconfirmed_or_present";
+  }
+  return "none";
 });

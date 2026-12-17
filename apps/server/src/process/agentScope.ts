@@ -15,6 +15,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as Result from "effect/Result";
 import * as Semaphore from "effect/Semaphore";
 
 import * as ServerConfig from "../config.ts";
@@ -56,6 +57,25 @@ export interface ScopeState {
   readonly oomPolicy: string;
   readonly oomKills: number | undefined;
   readonly populated: boolean | undefined;
+  readonly cgroupStatus: "empty" | "populated" | "unreadable" | "none";
+}
+
+/** Confirms a unit's cgroup is empty or the transient unit was cleanly unloaded; unreadable states stay unconfirmed. */
+export function isScopeStateConfirmedEmpty(state: ScopeState | undefined): boolean {
+  if (state === undefined) return false;
+  if (
+    state.activeState === "deactivating" ||
+    state.activeState === "activating" ||
+    state.activeState === "reloading"
+  ) {
+    return false;
+  }
+  if (state.cgroupStatus === "empty") return true;
+  return (
+    state.loadState === "not-found" &&
+    state.activeState === "inactive" &&
+    state.cgroupStatus === "none"
+  );
 }
 
 /** Pipes can close before systemd records oom-kill; stopping, empty or OOM-counted scopes remain pending. */
@@ -123,6 +143,7 @@ function makeWindows(): AgentScopeShape {
         endJobByUnit.delete(unit);
         endJob?.();
       }),
+    isUnitEmpty: (unit) => Effect.sync(() => !endJobByUnit.has(unit)),
   };
 }
 
@@ -161,10 +182,13 @@ export const make = Effect.gen(function* () {
   const run = (command: string, args: ReadonlyArray<string>) =>
     runner.run({ command, args, timeout: "5 seconds" }).pipe(Effect.option);
 
+  const readCgroupFileResult = (controlGroup: string, file: string) =>
+    fileSystem.readFileString(path.join("/sys/fs/cgroup", controlGroup, file)).pipe(Effect.result);
+
   const readCgroupFile = (controlGroup: string, file: string) =>
-    fileSystem
-      .readFileString(path.join("/sys/fs/cgroup", controlGroup, file))
-      .pipe(Effect.orElseSucceed(() => ""));
+    readCgroupFileResult(controlGroup, file).pipe(
+      Effect.map((outcome) => (Result.isSuccess(outcome) ? outcome.success : "")),
+    );
 
   // Old agents keep their scopes when the server is killed, and the restarted
   // server resumes their sessions. Stop them first, so two copies of one
@@ -315,15 +339,30 @@ export const make = Effect.gen(function* () {
     const values = parseKeyValues(shown.value.stdout);
     const controlGroup = values.get("ControlGroup") ?? "";
     const memoryEvents = controlGroup ? yield* readCgroupFile(controlGroup, "memory.events") : "";
-    const cgroupEvents = controlGroup ? yield* readCgroupFile(controlGroup, "cgroup.events") : "";
-    const populated = parseCgroupCounter(cgroupEvents, "populated");
+    let populated: boolean | undefined;
+    let cgroupStatus: ScopeState["cgroupStatus"] = "none";
+    if (controlGroup.length > 0) {
+      const cgroupEventsResult = yield* readCgroupFileResult(controlGroup, "cgroup.events");
+      if (Result.isFailure(cgroupEventsResult)) {
+        cgroupStatus = "unreadable";
+      } else {
+        const count = parseCgroupCounter(cgroupEventsResult.success, "populated");
+        if (count === undefined) {
+          cgroupStatus = "unreadable";
+        } else {
+          populated = count === 1;
+          cgroupStatus = count === 0 ? "empty" : "populated";
+        }
+      }
+    }
     return {
       loadState: values.get("LoadState") ?? "",
       activeState: values.get("ActiveState") ?? "",
       result: values.get("Result") ?? "",
       oomPolicy: values.get("OOMPolicy") ?? "",
       oomKills: parseCgroupCounter(memoryEvents, "oom_kill"),
-      populated: populated === undefined ? undefined : populated === 1,
+      populated,
+      cgroupStatus,
     } satisfies ScopeState;
   });
 
@@ -559,6 +598,13 @@ export const make = Effect.gen(function* () {
     hold: () => Effect.void,
     kill,
     controlGroups,
+    isUnitEmpty: Effect.fn("agentScope.isUnitEmpty")(function* (unit) {
+      if (!unit.startsWith("t3code-") || !unit.endsWith(".scope")) return false;
+      const scope = yield* systemd;
+      if (scope === undefined) return false;
+      const state = yield* readScope(scope.systemctl, unit);
+      return isScopeStateConfirmedEmpty(state);
+    }),
     clear,
   } satisfies AgentScopeShape;
 });

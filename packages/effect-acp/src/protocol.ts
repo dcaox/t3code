@@ -124,6 +124,10 @@ export interface AcpPatchedProtocolOptions {
   };
 }
 
+export const AcpBeforeOutgoingQueue = Context.Reference<
+  (() => Effect.Effect<void, AcpError.AcpError>) | undefined
+>("effect-acp/protocol/AcpBeforeOutgoingQueue", { defaultValue: () => undefined });
+
 /**
  * Provided to a request call, settles once that request is queued for writing. Messages queued
  * later are written after it; the call itself returns only with the reply.
@@ -432,6 +436,10 @@ export const makeAcpPatchedProtocol = Effect.fn("makeAcpPatchedProtocol")(functi
       });
       if (admissionError !== undefined) {
         return yield* admissionError;
+      }
+      const beforeQueue = yield* AcpBeforeOutgoingQueue;
+      if (beforeQueue !== undefined) {
+        yield* beforeQueue();
       }
       if (options.testHooks?.onOutgoingWriteAdmitted !== undefined) {
         yield* options.testHooks.onOutgoingWriteAdmitted();

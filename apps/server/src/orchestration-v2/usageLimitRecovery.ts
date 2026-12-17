@@ -13,6 +13,7 @@ export function limitRecoveryCommand(
   if (
     thread.status !== "failed" ||
     thread.lastErrorClass !== "usage_limit" ||
+    thread.autoResumeEligible === false ||
     !thread.latestRunId ||
     !thread.usageLimitResetAt ||
     thread.archivedAt !== null ||

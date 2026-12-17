@@ -12,7 +12,9 @@ import {
   readAntigravityChildrenAtWork,
   readAntigravityChildWork,
   readAntigravityDetachedChildrenAtWork,
+  readAntigravityDetachedSideEffectRisk,
   readAntigravityPendingReply,
+  readAntigravityPendingReplyStatus,
   readAntigravityPromptBackgroundActivity,
   readAntigravitySubagentTranscript,
   snapshotAntigravityPendingReply,
@@ -1773,5 +1775,112 @@ it.layer(NodeServices.layer)("readAntigravityChildWork", (it) => {
           }),
         ).toBe(true);
       }),
+  );
+
+  it.effect(
+    "readAntigravityPendingReplyStatus returns unknown on unreadable wake state and readAntigravityDetachedSideEffectRisk flags live subagents",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const profileDirectory = yield* fs.makeTempDirectoryScoped();
+        const sessionId = ROOT;
+
+        // Non-existent session profile is trusted empty -> "no" / "none".
+        expect(yield* readAntigravityPendingReplyStatus({ profileDirectory, sessionId })).toBe(
+          "no",
+        );
+        expect(
+          yield* readAntigravityDetachedSideEffectRisk({
+            profileDirectory,
+            rootSessionId: sessionId,
+          }),
+        ).toBe("none");
+
+        // Malformed read.json alongside a wake file makes inbox completeness false -> "unknown" (never false "no").
+        const messagesDir = path.join(
+          profileDirectory,
+          "antigravity-acp",
+          "brain",
+          sessionId,
+          ".system_generated",
+          "messages",
+        );
+        yield* fs.makeDirectory(messagesDir, { recursive: true });
+        yield* fs.writeFileString(
+          path.join(messagesDir, "wake-unread.json"),
+          JSON.stringify({ id: "wake-unread", priority: "MESSAGE_PRIORITY_LOW" }),
+        );
+        yield* fs.writeFileString(path.join(messagesDir, "read.json"), "{corrupt-json");
+        expect(yield* readAntigravityPendingReplyStatus({ profileDirectory, sessionId })).toBe(
+          "unknown",
+        );
+
+        // Path-unsafe sessionId fails closed to "unknown" for pending reply.
+        expect(
+          yield* readAntigravityPendingReplyStatus({
+            profileDirectory,
+            sessionId: "../not-a-session",
+          }),
+        ).toBe("unknown");
+
+        // Active detached subagent recorded under brain/.system_generated/subagents -> unconfirmed_or_present.
+        const subagentsDir = path.join(
+          profileDirectory,
+          "antigravity-acp",
+          "brain",
+          sessionId,
+          ".system_generated",
+          "subagents",
+        );
+        yield* fs.makeDirectory(subagentsDir, { recursive: true });
+        yield* fs.writeFileString(
+          path.join(subagentsDir, `${CHILD}.json`),
+          JSON.stringify({
+            id: CHILD,
+            state: "SUBAGENT_STATE_RUNNING",
+            prompt: "Run detached write",
+          }),
+        );
+        const childInboxDir = path.join(
+          profileDirectory,
+          "antigravity-acp",
+          "brain",
+          CHILD,
+          ".system_generated",
+          "messages",
+        );
+        yield* fs.makeDirectory(childInboxDir, { recursive: true });
+        yield* fs.writeFileString(
+          path.join(childInboxDir, "wake-child.json"),
+          JSON.stringify({
+            id: "wake-child",
+            from: sessionId,
+            priority: "MESSAGE_PRIORITY_HIGH",
+          }),
+        );
+        expect(
+          yield* readAntigravityDetachedSideEffectRisk({
+            profileDirectory,
+            rootSessionId: sessionId,
+          }),
+        ).toBe("unconfirmed_or_present");
+
+        // Once killed, detached subagent poses no side-effect risk.
+        yield* fs.writeFileString(
+          path.join(subagentsDir, `${CHILD}.json`),
+          JSON.stringify({
+            id: CHILD,
+            state: "SUBAGENT_STATE_KILLED",
+            prompt: "Run detached write",
+          }),
+        );
+        expect(
+          yield* readAntigravityDetachedSideEffectRisk({
+            profileDirectory,
+            rootSessionId: sessionId,
+          }),
+        ).toBe("none");
+      }).pipe(Effect.provide(NodeServices.layer)),
   );
 });

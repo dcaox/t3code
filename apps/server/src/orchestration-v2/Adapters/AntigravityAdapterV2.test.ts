@@ -2376,19 +2376,28 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
           path,
           host: yield* ProviderHost.ProviderHost,
         });
-  const adapter =
+  const baseFlavorWithoutPendingStatus =
     baseFlavor === undefined
+      ? undefined
+      : (() => {
+          const { hasPendingReplyStatus: _omitted, ...rest } = baseFlavor;
+          return rest;
+        })();
+  const adapter =
+    baseFlavorWithoutPendingStatus === undefined
       ? yield* makeAntigravityAdapterV2(adapterOptions)
       : yield* makeAcpAdapterV2({
           instanceId,
           flavor: {
-            ...baseFlavor,
+            ...baseFlavorWithoutPendingStatus,
             ...(options?.watchPromptOutcome === undefined
               ? {}
               : { watchPromptOutcome: options.watchPromptOutcome }),
             ...(options?.hasPendingReply === undefined
               ? {}
-              : { hasPendingReply: () => options.hasPendingReply!() }),
+              : {
+                  hasPendingReply: () => options.hasPendingReply!(),
+                }),
             ...(finalizeGate === undefined
               ? {}
               : {
@@ -2401,7 +2410,7 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
             ...(trailingTranscriptGate === undefined
               ? {}
               : {
-                  ...(baseFlavor.readSubagentTranscript === undefined
+                  ...(baseFlavorWithoutPendingStatus.readSubagentTranscript === undefined
                     ? {}
                     : {
                         readSubagentTranscript: (readInput) =>
@@ -2414,14 +2423,16 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
                               yield* Deferred.succeed(trailingTranscriptGate.reached, undefined);
                               yield* Deferred.await(trailingTranscriptGate.release);
                             }
-                            return yield* baseFlavor.readSubagentTranscript!(readInput);
+                            return yield* baseFlavorWithoutPendingStatus.readSubagentTranscript!(
+                              readInput,
+                            );
                           }),
                       }),
-                  ...(baseFlavor.subagentsOutlivingPrompt === undefined
+                  ...(baseFlavorWithoutPendingStatus.subagentsOutlivingPrompt === undefined
                     ? {}
                     : {
                         subagentsOutlivingPrompt: (queryInput) =>
-                          baseFlavor.subagentsOutlivingPrompt!(queryInput).pipe(
+                          baseFlavorWithoutPendingStatus.subagentsOutlivingPrompt!(queryInput).pipe(
                             Effect.tap((working) =>
                               Effect.gen(function* () {
                                 if (
@@ -5615,6 +5626,8 @@ describe("AntigravityAdapterV2 human turn cue", () => {
         },
       );
       yield* opened.startTurn(1, false);
+      yield* Effect.yieldNow;
+      yield* TestClock.adjust("2 seconds");
       const prompt = yield* Deferred.await(recoveredPrompt);
       assert.deepEqual(prompt, [{ type: "text", text: "continue" }]);
       assert.equal(cueCount(prompt), 0);
@@ -5948,10 +5961,11 @@ describe("AntigravityAdapterV2 mid-turn restart recovery", () => {
             );
           },
         });
+        const { hasPendingReplyStatus: _omittedStatus, ...baseFlavorNoPendingStatus } = baseFlavor;
         const adapter = yield* makeAcpAdapterV2({
           instanceId,
           flavor: {
-            ...baseFlavor,
+            ...baseFlavorNoPendingStatus,
             hasPendingReply: () =>
               Effect.sync(() => pendingReply).pipe(
                 Effect.tap((pending) =>

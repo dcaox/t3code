@@ -18,7 +18,12 @@ import * as ServerConfig from "../config.ts";
 import { makeCodexAppServerSpawnCommand } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ProviderProcesses from "./providerProcesses.ts";
-import { make, ownedAgentSlice } from "./agentScope.ts";
+import {
+  isScopeStateConfirmedEmpty,
+  make,
+  ownedAgentSlice,
+  type ScopeState,
+} from "./agentScope.ts";
 
 const GiB = 1024 ** 3;
 const memory = vi.hoisted(() => ({ total: 16 * 1024 ** 3, swapKb: 2 * 1024 ** 2 }));
@@ -396,5 +401,87 @@ describe("AgentScope service", () => {
         expect(yield* scope.oomKilled("a")).toBe(false);
       }),
     ),
+  );
+
+  it("isScopeStateConfirmedEmpty rejects populated, deactivating, and unreadable scope states", () => {
+    const baseState: ScopeState = {
+      loadState: "loaded",
+      activeState: "inactive",
+      result: "success",
+      oomPolicy: "stop",
+      oomKills: undefined,
+      populated: false,
+      cgroupStatus: "empty",
+    };
+    expect(isScopeStateConfirmedEmpty(undefined)).toBe(false);
+    expect(isScopeStateConfirmedEmpty(baseState)).toBe(true);
+    expect(
+      isScopeStateConfirmedEmpty({ ...baseState, populated: true, cgroupStatus: "populated" }),
+    ).toBe(false);
+    expect(isScopeStateConfirmedEmpty({ ...baseState, activeState: "deactivating" })).toBe(false);
+    expect(isScopeStateConfirmedEmpty({ ...baseState, activeState: "activating" })).toBe(false);
+    expect(isScopeStateConfirmedEmpty({ ...baseState, activeState: "reloading" })).toBe(false);
+    expect(
+      isScopeStateConfirmedEmpty({
+        ...baseState,
+        populated: undefined,
+        cgroupStatus: "unreadable",
+      }),
+    ).toBe(false);
+    expect(
+      isScopeStateConfirmedEmpty({ ...baseState, populated: undefined, cgroupStatus: "none" }),
+    ).toBe(false);
+    expect(
+      isScopeStateConfirmedEmpty({
+        ...baseState,
+        loadState: "not-found",
+        activeState: "inactive",
+        populated: undefined,
+        cgroupStatus: "none",
+      }),
+    ).toBe(true);
+  });
+
+  it.effect(
+    "scope.isUnitEmpty distinguishes populated, unreadable, empty, and unloaded units",
+    () =>
+      withFakeSystemd(({ scope, units, cgroupRoot }) =>
+        Effect.gen(function* () {
+          const unit = "t3code-test-empty-check.scope";
+          expect(yield* scope.isUnitEmpty!("not-a-t3code-scope")).toBe(false);
+
+          exitedAgent(units, cgroupRoot, unit, { populated: true, oomKills: 0 });
+          expect(yield* scope.isUnitEmpty!(unit)).toBe(false);
+
+          // Loaded + inactive with unreadable cgroup (missing cgroup.events) must stay unconfirmed.
+          units.set(unit, {
+            activeState: "inactive",
+            result: "success",
+            controlGroup: `/${unit}-missing`,
+          });
+          expect(yield* scope.isUnitEmpty!(unit)).toBe(false);
+
+          // Deactivating even with populated 0 stays unconfirmed.
+          exitedAgent(units, cgroupRoot, unit, { populated: false, oomKills: 0 });
+          units.set(unit, {
+            activeState: "deactivating",
+            result: "success",
+            controlGroup: `/${unit}`,
+          });
+          expect(yield* scope.isUnitEmpty!(unit)).toBe(false);
+
+          // Loaded + inactive with populated 0 is confirmed empty.
+          units.set(unit, {
+            activeState: "inactive",
+            result: "success",
+            controlGroup: `/${unit}`,
+          });
+          expect(yield* scope.isUnitEmpty!(unit)).toBe(true);
+
+          // Cleanly unloaded unit (not-found + inactive + none) is also confirmed empty.
+          units.delete(unit);
+          expect(yield* scope.isUnitEmpty!(unit)).toBe(true);
+        }),
+      ),
   );
 });
