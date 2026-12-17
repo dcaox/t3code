@@ -3786,7 +3786,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           options.testHooks?.onNativeResponseLifecycle ?? (() => Effect.void);
         const nextElicitationOrdinal = yield* Ref.make(0);
         const snapshot = yield* Ref.make(emptySnapshotState());
-        const pendingCleanupBarriers = yield* Ref.make<Array<() => Effect.Effect<boolean>>>([]);
+        const pendingCleanupBarriers = yield* Ref.make<
+          Array<(timeout: Duration.Input) => Effect.Effect<boolean>>
+        >([]);
         const recoveryHandoverLockedRef = yield* Ref.make(false);
 
         const recoveryPolicy = {
@@ -3809,23 +3811,63 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             ACP_RECOVERY_EXECUTOR_EXIT_TIMEOUT_MILLIS,
         } as const;
 
-        const addPendingCleanupBarrier = (wait: () => Effect.Effect<boolean>) =>
+        const addPendingCleanupBarrier = (
+          wait: (timeout: Duration.Input) => Effect.Effect<boolean>,
+        ) =>
           Ref.update(pendingCleanupBarriers, (current) => [...current, wait]).pipe(Effect.as(wait));
-        const removePendingCleanupBarrier = (wait: () => Effect.Effect<boolean>) =>
+        const removePendingCleanupBarrier = (
+          wait: (timeout: Duration.Input) => Effect.Effect<boolean>,
+        ) =>
           Ref.update(pendingCleanupBarriers, (current) => current.filter((item) => item !== wait));
 
-        const awaitRuntimeTeardown = Effect.fnUntraced(function* () {
-          const barriers = yield* Ref.get(pendingCleanupBarriers);
-          for (const barrier of barriers) {
-            const confirmedClean = yield* barrier();
-            if (!confirmedClean) {
-              return yield* new ProviderAdapter.ProviderAdapterProtocolError({
-                driver,
-                detail:
-                  "Previous executor process tree has not been confirmed exited; refusing to start a new runtime.",
-              });
+        const verifyScopeAndRuntimeExited = (
+          closeFiber: Fiber.Fiber<void, never> | undefined,
+          targetRuntime: AcpSessionRuntime.AcpSessionRuntime["Service"] | undefined,
+          timeout: Duration.Input,
+        ): Effect.Effect<boolean> =>
+          Effect.gen(function* () {
+            const timeoutMs = Math.max(0, Duration.toMillis(timeout));
+            const deadlineAt = (yield* Clock.currentTimeMillis) + timeoutMs;
+            if (targetRuntime?.awaitExecutorExit !== undefined) {
+              const remaining = Math.max(0, deadlineAt - (yield* Clock.currentTimeMillis));
+              const exited = yield* targetRuntime
+                .awaitExecutorExit(Duration.millis(remaining))
+                .pipe(Effect.catchCause(() => Effect.succeed(false)));
+              if (!exited) return false;
             }
-            yield* removePendingCleanupBarrier(barrier);
+            if (closeFiber !== undefined) {
+              const remaining = Math.max(0, deadlineAt - (yield* Clock.currentTimeMillis));
+              const closed = yield* Fiber.await(closeFiber).pipe(
+                Effect.timeoutOption(Duration.millis(remaining)),
+                Effect.map(Option.isSome),
+                Effect.catchCause(() => Effect.succeed(false)),
+              );
+              if (!closed) return false;
+            }
+            return true;
+          }).pipe(Effect.catchCause(() => Effect.succeed(false)));
+
+        const verifyAllPendingCleanupBarriers = (timeout: Duration.Input): Effect.Effect<boolean> =>
+          Effect.gen(function* () {
+            const barriers = yield* Ref.get(pendingCleanupBarriers);
+            for (const barrier of barriers) {
+              const confirmedClean = yield* barrier(timeout);
+              if (!confirmedClean) {
+                return false;
+              }
+              yield* removePendingCleanupBarrier(barrier);
+            }
+            return true;
+          });
+
+        const awaitRuntimeTeardown = Effect.fnUntraced(function* () {
+          const confirmedClean = yield* verifyAllPendingCleanupBarriers("60 seconds");
+          if (!confirmedClean) {
+            return yield* new ProviderAdapter.ProviderAdapterProtocolError({
+              driver,
+              detail:
+                "Previous executor process tree has not been confirmed exited; refusing to start a new runtime.",
+            });
           }
           const state = yield* Ref.get(runtimeTeardownState);
           if (state._tag === "InProgress") {
@@ -15626,43 +15668,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             if (stage1._tag !== "teardown") return stage1;
 
             // Outside permits: non-blocking teardown fiber + absolute wall-clock deadline + cgroup/child verification.
-            const teardownDeadlineAt =
-              (yield* Clock.currentTimeMillis) + recoveryPolicy.executorExitTimeoutMillis;
-            const teardownFiber =
-              stage1.oldScope !== undefined
-                ? yield* Scope.close(stage1.oldScope, Exit.void).pipe(
-                    Effect.ignore,
-                    Effect.forkDetach,
-                  )
-                : undefined;
-            const teardownBarrier: () => Effect.Effect<boolean> = () =>
-              Effect.gen(function* () {
-                if (teardownFiber !== undefined) {
-                  yield* Fiber.await(teardownFiber);
-                }
-                if (stage1.oldRuntime.awaitExecutorExit === undefined) {
-                  return true;
-                }
-                return yield* stage1.oldRuntime
-                  .awaitExecutorExit("60 seconds")
-                  .pipe(Effect.catchCause(() => Effect.succeed(false)));
-              }).pipe(Effect.catchCause(() => Effect.succeed(false)));
-            yield* addPendingCleanupBarrier(teardownBarrier);
-            const remainingTeardownMs = Math.max(
-              0,
-              teardownDeadlineAt - (yield* Clock.currentTimeMillis),
-            );
-            const exitedCleanly =
-              stage1.oldRuntime.awaitExecutorExit !== undefined
-                ? yield* stage1.oldRuntime.awaitExecutorExit(Duration.millis(remainingTeardownMs))
-                : teardownFiber !== undefined
-                  ? yield* Fiber.await(teardownFiber).pipe(
-                      Effect.timeoutOption(Duration.millis(remainingTeardownMs)),
-                      Effect.map(Option.isSome),
-                    )
-                  : true;
-            if (!exitedCleanly) {
-              return {
+            const teardownTimeoutTerminal = () =>
+              ({
                 _tag: "terminal" as const,
                 failure: {
                   failure: makeProviderFailure({
@@ -15676,7 +15683,22 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   threadDisposition: "reusable" as const,
                 },
                 autoResumeIneligible: true,
-              };
+              }) as const;
+            const teardownFiber =
+              stage1.oldScope !== undefined
+                ? yield* Scope.close(stage1.oldScope, Exit.void).pipe(
+                    Effect.ignore,
+                    Effect.forkDetach,
+                  )
+                : undefined;
+            const teardownBarrier = (timeout: Duration.Input) =>
+              verifyScopeAndRuntimeExited(teardownFiber, stage1.oldRuntime, timeout);
+            yield* addPendingCleanupBarrier(teardownBarrier);
+            const exitedCleanly = yield* teardownBarrier(
+              Duration.millis(recoveryPolicy.executorExitTimeoutMillis),
+            );
+            if (!exitedCleanly) {
+              return teardownTimeoutTerminal();
             }
             yield* removePendingCleanupBarrier(teardownBarrier);
 
@@ -15686,6 +15708,15 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             }
             if (!isClaimStillValid()) return { _tag: "aborted" as const };
 
+            // Refuse to spawn a new candidate while any prior teardown barrier remains unconfirmed.
+            if (
+              !(yield* verifyAllPendingCleanupBarriers(
+                Duration.millis(recoveryPolicy.executorExitTimeoutMillis),
+              ))
+            ) {
+              return teardownTimeoutTerminal();
+            }
+
             // Stage 2: lock-free candidate startup & pure configuration on candidate runtime.
             context.recovery.phase = "starting_candidate";
             const candidateGeneration = yield* allocateRuntimeCallbackGeneration;
@@ -15694,22 +15725,26 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             const candidateAgentRequests = new Set<string>();
             let candidateRuntimeRef: AcpSessionRuntime.AcpSessionRuntime["Service"] | undefined;
             let candidateScopeCloseFiber: Fiber.Fiber<void, never> | undefined;
-            const candidateTeardownBarrier: () => Effect.Effect<boolean> = () =>
-              Effect.gen(function* () {
-                if (candidateScopeCloseFiber === undefined) {
-                  candidateScopeCloseFiber = yield* Scope.close(candidateScope, Exit.void).pipe(
-                    Effect.ignore,
-                    Effect.forkDetach,
-                  );
-                }
-                yield* Fiber.await(candidateScopeCloseFiber);
-                if (candidateRuntimeRef?.awaitExecutorExit !== undefined) {
-                  return yield* candidateRuntimeRef
-                    .awaitExecutorExit("60 seconds")
-                    .pipe(Effect.catchCause(() => Effect.succeed(false)));
-                }
-                return true;
-              }).pipe(Effect.catchCause(() => Effect.succeed(false)));
+            const ensureCandidateScopeClosing = Effect.suspend(() => {
+              if (candidateScopeCloseFiber !== undefined) {
+                return Effect.succeed(candidateScopeCloseFiber);
+              }
+              return Scope.close(candidateScope, Exit.void).pipe(
+                Effect.ignore,
+                Effect.forkDetach,
+                Effect.tap((fiber) =>
+                  Effect.sync(() => {
+                    candidateScopeCloseFiber ??= fiber;
+                  }),
+                ),
+              );
+            });
+            const candidateTeardownBarrier = (timeout: Duration.Input) =>
+              ensureCandidateScopeClosing.pipe(
+                Effect.flatMap((closeFiber) =>
+                  verifyScopeAndRuntimeExited(closeFiber, candidateRuntimeRef, timeout),
+                ),
+              );
             yield* addPendingCleanupBarrier(candidateTeardownBarrier);
             type RecoveryCandidateLifecycle =
               | { readonly _tag: "Starting" }
@@ -15801,9 +15836,13 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 quarantineNativeTransportAtGeneration(candidateGeneration),
               );
               yield* Ref.set(loadingSessionId, null);
-              if (yield* candidateTeardownBarrier()) {
-                yield* removePendingCleanupBarrier(candidateTeardownBarrier);
+              const candidateExitedCleanly = yield* candidateTeardownBarrier(
+                Duration.millis(recoveryPolicy.executorExitTimeoutMillis),
+              );
+              if (!candidateExitedCleanly) {
+                return teardownTimeoutTerminal();
               }
+              yield* removePendingCleanupBarrier(candidateTeardownBarrier);
               const err = Cause.squash(candidateExit.cause);
               const hardStartupFail =
                 isAcpModelSelectionError(err) ||
@@ -15967,8 +16006,13 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 quarantineNativeTransportAtGeneration(candidateGeneration),
               );
               yield* Ref.set(loadingSessionId, null);
-              if (yield* candidateTeardownBarrier()) {
+              const candidateExitedCleanly = yield* candidateTeardownBarrier(
+                Duration.millis(recoveryPolicy.executorExitTimeoutMillis),
+              );
+              if (candidateExitedCleanly) {
                 yield* removePendingCleanupBarrier(candidateTeardownBarrier);
+              } else if (committed._tag === "retry_candidate") {
+                return teardownTimeoutTerminal();
               }
             }
             return committed;

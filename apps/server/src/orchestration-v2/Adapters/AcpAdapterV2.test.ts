@@ -11983,6 +11983,11 @@ describe("AcpAdapterV2", () => {
               },
               hasPendingReplyStatus: () => Effect.succeed("no" as const),
               inspectSideEffectRisk: () => Effect.succeed("none" as const),
+              watchPromptOutcome: () =>
+                Effect.sync(
+                  () => () =>
+                    Effect.succeed({ state: "indeterminate", reason: "no_steps" } as const),
+                ),
               makeRuntime: makeMockRuntime({
                 childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
                 mockAgentPath: yield* bundledMockAgentPath,
@@ -12041,6 +12046,9 @@ describe("AcpAdapterV2", () => {
             terminal?.type === "turn.terminal" ? terminal.status : undefined,
             "failed",
           );
+          if (terminal?.type === "turn.terminal" && terminal.status === "failed") {
+            assert.strictEqual(terminal.failure.code, "NATIVE_TURN_OUTCOME_UNCONFIRMED");
+          }
           assert.strictEqual(sentPrompts.length, 1);
         }).pipe(Effect.scoped, Effect.provide(layerTest)),
     );
@@ -13033,6 +13041,180 @@ describe("AcpAdapterV2", () => {
           yield* Deferred.succeed(releaseCandidate, undefined);
           yield* Effect.sleep("20 millis");
           assert.strictEqual(b5Prompts, 1);
+        }).pipe(Effect.scoped, Effect.provide(layerTest)),
+    );
+
+    it.live(
+      "B3a & B3b: unconfirmed candidate exit or blocked candidate finalizer fails closed with PROVIDER_TEARDOWN_TIMEOUT without spawning extra candidates",
+      () =>
+        Effect.gen(function* () {
+          const rp = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            cwd: process.cwd(),
+          });
+
+          // B3a: Candidate #1 runs session/resume then fails, with awaitExecutorExit === false -> 0 extra candidates!
+          let b3aSpawns = 0;
+          let b3aResumes = 0;
+          const b3aId = ProviderInstanceId.make("acp-b3a-candidate-exit-false");
+          const b3aThreadId = ThreadId.make("thread-b3a-candidate-exit-false");
+          const b3aAdapter = yield* makeAcpAdapterV2({
+            instanceId: b3aId,
+            selfInvocation: yield* resolveSelfInvocation(),
+            flavor: {
+              driver: ACP_TEST_DRIVER,
+              capabilities: AcpProviderCapabilitiesV2,
+              automaticRecovery: {
+                enabled: true,
+                maxInProcessNoProgressAttempts: 0,
+                maxRestartRecoveries: 3,
+                maxTotalAttempts: 3,
+                baseBackoffMillis: 5,
+                maxBackoffMillis: 10,
+                executorExitTimeoutMillis: 60,
+              },
+              hasPendingReplyStatus: () => Effect.succeed("no" as const),
+              inspectSideEffectRisk: () => Effect.succeed("none" as const),
+              makeRuntime: makeMockRuntime({
+                childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
+                mockAgentPath: yield* bundledMockAgentPath,
+                wrapRuntime: (runtime, ordinal) => {
+                  b3aSpawns = ordinal;
+                  return {
+                    ...runtime,
+                    awaitExecutorExit: () => Effect.succeed(ordinal === 1),
+                    start: () =>
+                      ordinal >= 2
+                        ? Effect.sync(() => {
+                            b3aResumes += 1;
+                          }).pipe(
+                            Effect.andThen(
+                              Effect.fail(new EffectAcpErrors.AcpInputStreamEndedError({})),
+                            ),
+                          )
+                        : runtime.start(),
+                    prompt: () => Effect.fail(new EffectAcpErrors.AcpInputStreamEndedError({})),
+                  };
+                },
+              }),
+            },
+          });
+          const b3aRt = yield* b3aAdapter.openSession({
+            threadId: b3aThreadId,
+            providerSessionId: ProviderSessionId.make("ps-b3a"),
+            modelSelection: { instanceId: b3aId, model: "default" },
+            runtimePolicy: rp,
+          });
+          const b3aPt = yield* b3aRt.ensureThread({
+            threadId: b3aThreadId,
+            modelSelection: { instanceId: b3aId, model: "default" },
+            runtimePolicy: rp,
+          });
+          const b3aEvents = yield* subscribeTurnEvents(b3aRt);
+          yield* b3aRt.startTurn(
+            makeTurnInput({
+              threadId: b3aThreadId,
+              providerThread: b3aPt,
+              instanceId: b3aId,
+              runtimePolicy: rp,
+              now: yield* DateTime.now,
+              ordinal: 1,
+              messageText: "b3a candidate exit unconfirmed",
+            }),
+          );
+          const b3aLast = (yield* b3aEvents.takeUntilTerminal()).at(-1);
+          if (b3aLast?.type !== "turn.terminal" || b3aLast.status !== "failed") {
+            return assert.fail("expected PROVIDER_TEARDOWN_TIMEOUT on B3a");
+          }
+          assert.strictEqual(b3aLast.failure.code, "PROVIDER_TEARDOWN_TIMEOUT");
+          assert.strictEqual(b3aSpawns, 2);
+          assert.strictEqual(b3aResumes, 1);
+
+          // B3b: Blocked candidate finalizer terminates within bounded executorExitTimeoutMillis
+          let b3bSpawns = 0;
+          const stuckFinalizer = yield* Deferred.make<void>();
+          const b3bId = ProviderInstanceId.make("acp-b3b-candidate-finalizer");
+          const b3bThreadId = ThreadId.make("thread-b3b-candidate-finalizer");
+          const b3bBaseMakeRuntime = makeMockRuntime({
+            childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
+            mockAgentPath: yield* bundledMockAgentPath,
+            wrapRuntime: (runtime, ordinal) => {
+              b3bSpawns = ordinal;
+              return {
+                ...runtime,
+                awaitExecutorExit: () => Effect.succeed(true),
+                start: () =>
+                  ordinal >= 2
+                    ? Effect.fail(new EffectAcpErrors.AcpInputStreamEndedError({}))
+                    : runtime.start(),
+                prompt: () => Effect.fail(new EffectAcpErrors.AcpInputStreamEndedError({})),
+              };
+            },
+          });
+          const b3bAdapter = yield* makeAcpAdapterV2({
+            instanceId: b3bId,
+            selfInvocation: yield* resolveSelfInvocation(),
+            flavor: {
+              driver: ACP_TEST_DRIVER,
+              capabilities: AcpProviderCapabilitiesV2,
+              automaticRecovery: {
+                enabled: true,
+                maxInProcessNoProgressAttempts: 0,
+                maxRestartRecoveries: 3,
+                maxTotalAttempts: 3,
+                baseBackoffMillis: 5,
+                maxBackoffMillis: 10,
+                executorExitTimeoutMillis: 80,
+              },
+              hasPendingReplyStatus: () => Effect.succeed("no" as const),
+              inspectSideEffectRisk: () => Effect.succeed("none" as const),
+              makeRuntime: (rtInput) =>
+                Effect.gen(function* () {
+                  const candidateScope = yield* Scope.Scope;
+                  if (b3bSpawns >= 1) {
+                    yield* Scope.addFinalizer(candidateScope, Deferred.await(stuckFinalizer));
+                  }
+                  return yield* b3bBaseMakeRuntime(rtInput);
+                }),
+            },
+          });
+          const b3bRt = yield* b3bAdapter.openSession({
+            threadId: b3bThreadId,
+            providerSessionId: ProviderSessionId.make("ps-b3b"),
+            modelSelection: { instanceId: b3bId, model: "default" },
+            runtimePolicy: rp,
+          });
+          const b3bPt = yield* b3bRt.ensureThread({
+            threadId: b3bThreadId,
+            modelSelection: { instanceId: b3bId, model: "default" },
+            runtimePolicy: rp,
+          });
+          const b3bEvents = yield* subscribeTurnEvents(b3bRt);
+          yield* b3bRt.startTurn(
+            makeTurnInput({
+              threadId: b3bThreadId,
+              providerThread: b3bPt,
+              instanceId: b3bId,
+              runtimePolicy: rp,
+              now: yield* DateTime.now,
+              ordinal: 1,
+              messageText: "b3b blocked candidate finalizer",
+            }),
+          );
+          const b3bTerminal = yield* b3bEvents
+            .takeUntilTerminal()
+            .pipe(Effect.timeoutOption("1500 millis"));
+          yield* Deferred.succeed(stuckFinalizer, undefined);
+          if (Option.isNone(b3bTerminal)) {
+            return assert.fail("expected bounded teardown timeout when candidate finalizer stalls");
+          }
+          const b3bLast = b3bTerminal.value.at(-1);
+          if (b3bLast?.type !== "turn.terminal" || b3bLast.status !== "failed") {
+            return assert.fail("expected PROVIDER_TEARDOWN_TIMEOUT on B3b");
+          }
+          assert.strictEqual(b3bLast.failure.code, "PROVIDER_TEARDOWN_TIMEOUT");
+          assert.strictEqual(b3bSpawns, 2);
         }).pipe(Effect.scoped, Effect.provide(layerTest)),
     );
   });
