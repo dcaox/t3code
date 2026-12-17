@@ -683,6 +683,7 @@ describe("Antigravity execution lifecycle integration", () => {
               });
               yield* childHandle.sendUpdate(usage);
               yield* Deferred.succeed(releaseChildTurn1WirePrompt, undefined);
+              yield* TestClock.adjust("15 seconds");
               yield* TestClock.adjust("3 seconds");
               yield* Fiber.join(parentDelivered);
               yield* worker.drain();
@@ -699,6 +700,138 @@ describe("Antigravity execution lifecycle integration", () => {
                 "child session releases cleanly only after true terminal delivery",
               );
               assert.isAtLeast(childHandle.closedCount(), 1);
+              assert.equal(childHandle.prompts.length, 1);
+            }),
+        );
+      }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)), Effect.scoped),
+  );
+
+  // B1 regression: 503 native retry recovers into sustained advancing assistant generation
+  // (every 6s > 12 rounds) and completes cleanly without false UNAVAILABLE kill.
+  it.effect(
+    "keeps long-running generation alive after 503 native retry recovers and streams advancing assistant chunks past 2m",
+    () =>
+      Effect.gen(function* () {
+        const { runWithHarness } = yield* setupDelegatedBackgroundChild({
+          scenario: "agy-503-retry-sustained-generation",
+        });
+        yield* runWithHarness(
+          ({
+            orchestrator,
+            worker,
+            parentThreadId,
+            childThreadId,
+            childDbPath,
+            childHandle,
+            releaseChildTurn1WirePrompt,
+            watch,
+          }) =>
+            Effect.gen(function* () {
+              const childRun2Created = yield* watch(
+                (event) =>
+                  event.type === "run.created" &&
+                  event.threadId === childThreadId &&
+                  event.payload.ordinal === 2,
+              );
+              const childRun2Running = yield* watch(
+                (event) =>
+                  event.type === "run.updated" &&
+                  event.threadId === childThreadId &&
+                  event.payload.ordinal === 2 &&
+                  event.payload.status === "running",
+              );
+              yield* childHandle.sendUpdate({
+                sessionUpdate: "tool_call_update",
+                ...bgCommand,
+                status: "completed",
+                rawOutput: { output: "eval finished: score=99.4", exit_code: 0 },
+              });
+              yield* Fiber.join(childRun2Created);
+              yield* worker.drain();
+              yield* Fiber.join(childRun2Running);
+
+              writeSteps(childDbPath, [
+                {
+                  idx: 1,
+                  type: STEP_SYSTEM_MESSAGE,
+                  status: STATUS_DONE,
+                  payload: Buffer.from("priority=MESSAGE_PRIORITY_HIGH command finished"),
+                },
+                {
+                  idx: 2,
+                  type: STEP_PLANNER_RESPONSE,
+                  status: STATUS_ERROR,
+                  payload: Buffer.from("HTTP 503): The service is currently unavailable."),
+                },
+                {
+                  idx: 3,
+                  type: STEP_ERROR_MESSAGE,
+                  status: STATUS_DONE,
+                  payload: HTTP_503_ATTEMPT_1,
+                },
+              ]);
+              yield* childHandle.sendUpdate(usage);
+
+              yield* TestClock.adjust("3 seconds");
+              writeSteps(childDbPath, [
+                {
+                  idx: 4,
+                  type: STEP_PLANNER_RESPONSE,
+                  status: STATUS_RUNNING,
+                  payload: plannerPayload("Streaming sustained answer..."),
+                },
+              ]);
+
+              // Stream advancing non-empty assistant chunks every 6s for 20 rounds (120s total, well past round 12).
+              let streamed = "";
+              for (let round = 1; round <= 20; round += 1) {
+                yield* TestClock.adjust("6 seconds");
+                const piece = `Chunk-${round} verified output. `;
+                streamed += piece;
+                yield* childHandle.sendUpdate({
+                  sessionUpdate: "agent_message_chunk",
+                  content: { type: "text", text: piece },
+                });
+                yield* Effect.yieldNow;
+              }
+              const childMid = yield* orchestrator.getThreadProjection(childThreadId);
+              const run2Mid = childMid.runs.find((run) => run.ordinal === 2);
+              const parentMid = yield* orchestrator.getThreadProjection(parentThreadId);
+              assert.equal(
+                run2Mid?.status,
+                "running",
+                `healthy sustained generation after 503 recovery must stay running past round 12 (run=${JSON.stringify(run2Mid)}, subagent=${JSON.stringify(parentMid.subagents[0])})`,
+              );
+
+              const finalLine = "FINAL SCORE: 99.4 (sustained post-503 recovery)";
+              writeSteps(childDbPath, [
+                {
+                  idx: 4,
+                  type: STEP_PLANNER_RESPONSE,
+                  status: STATUS_DONE,
+                  payload: plannerPayload(`${streamed}${finalLine}`),
+                },
+              ]);
+              const parentDelivered = yield* watch(
+                (event) =>
+                  event.type === "subagent.updated" &&
+                  event.threadId === parentThreadId &&
+                  event.payload.status === "completed",
+              );
+              yield* childHandle.sendUpdate({
+                sessionUpdate: "agent_message_chunk",
+                content: { type: "text", text: finalLine },
+              });
+              yield* childHandle.sendUpdate(usage);
+              yield* Deferred.succeed(releaseChildTurn1WirePrompt, undefined);
+              yield* TestClock.adjust("15 seconds");
+              yield* TestClock.adjust("3 seconds");
+              yield* Fiber.join(parentDelivered);
+              yield* worker.drain();
+
+              const parentFinal = yield* orchestrator.getThreadProjection(parentThreadId);
+              assert.equal(parentFinal.subagents[0]!.status, "completed");
+              assert.include(parentFinal.subagents[0]!.result ?? "", finalLine);
               assert.equal(childHandle.prompts.length, 1);
             }),
         );
@@ -1629,6 +1762,7 @@ describe("Antigravity execution lifecycle integration", () => {
               ]);
               yield* childHandle.sendUpdate(usage);
               yield* Deferred.succeed(releaseChildTurn1WirePrompt, undefined);
+              yield* TestClock.adjust("15 seconds");
               yield* TestClock.adjust("3 seconds");
               yield* Fiber.join(parentDelivered);
               yield* worker.drain();

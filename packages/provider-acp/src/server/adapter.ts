@@ -599,6 +599,7 @@ export interface AcpPromptOutcomeInProgress {
   readonly state: "in_progress";
   readonly reason: "running" | "retrying" | "pending_reply";
   readonly lastStepIndex?: number;
+  readonly errorStepIndex?: number;
   readonly retryFailure?: AcpPromptOutcomeFailure;
   readonly retryAfterMillis?: number;
 }
@@ -666,6 +667,7 @@ export interface AcpTurnRecoveryState {
   consecutiveRestartRecoveries: number;
   totalRecoveryAttempts: number;
   inFlight: boolean;
+  oldRuntimeClosed: boolean;
   fiber: Fiber.Fiber<void> | undefined;
   activeAttempt: AcpTurnRecoveryAttempt | undefined;
   priorDispatchEvidence: AcpPromptDispatchEvidence | undefined;
@@ -2553,6 +2555,10 @@ interface ActiveAcpTurn {
   turnOutcomeCheck: AcpPromptOutcomeCheck | undefined;
   /** Whether this turn started as a post-settle continuation (no open session/prompt RPC). */
   isContinuation: boolean;
+  /** Clock millis of the latest confirmed non-empty assistant output update. */
+  lastConfirmedOutputAt: number | undefined;
+  /** First clock millis a `readPendingReplyStatus` returned `"unknown"` without succeeding. */
+  pendingReplyUnknownSince: number | undefined;
   /** True while held open awaiting native retry/recovery or bounded native log verification. */
   nativeRecoveryInProgress: boolean;
   /**
@@ -2566,6 +2572,8 @@ interface ActiveAcpTurn {
               readonly reason: "retrying" | "running" | "pending_reply";
               readonly startedAt: number;
               readonly retryEpisodeStartedAt?: number | undefined;
+              readonly errorObservedAt?: number | undefined;
+              readonly lastErrorStepIndex?: number | undefined;
               readonly lastStepIndex: number | undefined;
               readonly retryFailure: AcpPromptOutcomeFailure | undefined;
               readonly retryAfterMillis: number | undefined;
@@ -3778,7 +3786,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           options.testHooks?.onNativeResponseLifecycle ?? (() => Effect.void);
         const nextElicitationOrdinal = yield* Ref.make(0);
         const snapshot = yield* Ref.make(emptySnapshotState());
-        const pendingCleanupBarriers = yield* Ref.make<Array<Effect.Effect<void>>>([]);
+        const pendingCleanupBarriers = yield* Ref.make<Array<() => Effect.Effect<boolean>>>([]);
         const recoveryHandoverLockedRef = yield* Ref.make(false);
 
         const recoveryPolicy = {
@@ -3801,15 +3809,23 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             ACP_RECOVERY_EXECUTOR_EXIT_TIMEOUT_MILLIS,
         } as const;
 
-        const addPendingCleanupBarrier = (wait: Effect.Effect<void>) =>
+        const addPendingCleanupBarrier = (wait: () => Effect.Effect<boolean>) =>
           Ref.update(pendingCleanupBarriers, (current) => [...current, wait]).pipe(Effect.as(wait));
-        const removePendingCleanupBarrier = (wait: Effect.Effect<void>) =>
+        const removePendingCleanupBarrier = (wait: () => Effect.Effect<boolean>) =>
           Ref.update(pendingCleanupBarriers, (current) => current.filter((item) => item !== wait));
 
         const awaitRuntimeTeardown = Effect.fnUntraced(function* () {
-          const barriers = yield* Ref.getAndSet(pendingCleanupBarriers, []);
+          const barriers = yield* Ref.get(pendingCleanupBarriers);
           for (const barrier of barriers) {
-            yield* barrier.pipe(Effect.ignore);
+            const confirmedClean = yield* barrier();
+            if (!confirmedClean) {
+              return yield* new ProviderAdapter.ProviderAdapterProtocolError({
+                driver,
+                detail:
+                  "Previous executor process tree has not been confirmed exited; refusing to start a new runtime.",
+              });
+            }
+            yield* removePendingCleanupBarrier(barrier);
           }
           const state = yield* Ref.get(runtimeTeardownState);
           if (state._tag === "InProgress") {
@@ -4378,15 +4394,15 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 ) {
                   context.dispatchEvidence.dispatchState = "native_accepted";
                 }
-                if (
-                  liveness.resetsRecoveryBudget &&
-                  context.nativeOutcomeWait?.inProgress?.reason !== "retrying"
-                ) {
+                if (liveness.resetsRecoveryBudget) {
+                  context.lastConfirmedOutputAt = now;
                   context.confirmedReplyRevision += 1;
-                  context.recovery.consecutiveInProcessFailures = 0;
-                  context.recovery.consecutiveRestartRecoveries = 0;
-                  if (context.providerRetry !== undefined) {
-                    yield* completeProviderRetryIfActive(context);
+                  if (context.nativeOutcomeWait?.inProgress?.reason !== "retrying") {
+                    context.recovery.consecutiveInProcessFailures = 0;
+                    context.recovery.consecutiveRestartRecoveries = 0;
+                    if (context.providerRetry !== undefined) {
+                      yield* completeProviderRetryIfActive(context);
+                    }
                   }
                 }
               }
@@ -12095,6 +12111,37 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           };
         };
 
+        const resetPendingReplyUnknown = (context: ActiveAcpTurn) => {
+          context.pendingReplyUnknownSince = undefined;
+        };
+
+        const checkPendingReplyUnknownTimeout = (
+          context: ActiveAcpTurn,
+          now: number,
+        ):
+          | { readonly _tag: "continue" }
+          | {
+              readonly _tag: "fail";
+              readonly failure: AcpPromptOutcomeFailure;
+              readonly retiredNativeOutcome: RetiredNativeOutcome;
+            } => {
+          context.pendingReplyUnknownSince ??= now;
+          if (now - context.pendingReplyUnknownSince < ACP_NATIVE_INDETERMINATE_WAIT_LIMIT_MILLIS) {
+            return { _tag: "continue" };
+          }
+          return {
+            _tag: "fail",
+            failure: nativeIndeterminateFailure("unreadable"),
+            retiredNativeOutcome: {
+              retiredStepIndex: undefined,
+              retiredUnindexedInProgress: false,
+              retiredUnreadable: true,
+              retiredPendingReply: undefined,
+              retiredPendingReplyFallback: false,
+            },
+          };
+        };
+
         const nativePendingReplyTimeoutFailure = (): AcpPromptOutcomeFailure => ({
           failure: makeProviderFailure({
             class: "provider_error",
@@ -12142,33 +12189,64 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             } => {
           if (isPromptOutcomeInProgress(recorded)) {
             const prev = previousWait?.inProgress;
+            const newErrorAnchor =
+              recorded.reason === "retrying" &&
+              (prev === undefined ||
+                prev.errorObservedAt === undefined ||
+                (recorded.errorStepIndex !== undefined &&
+                  (prev.lastErrorStepIndex === undefined ||
+                    recorded.errorStepIndex > prev.lastErrorStepIndex)));
+            const errorObservedAt =
+              recorded.reason === "retrying"
+                ? newErrorAnchor
+                  ? now
+                  : (prev?.errorObservedAt ?? prev?.retryEpisodeStartedAt ?? now)
+                : undefined;
+            const lastErrorStepIndex =
+              recorded.reason === "retrying"
+                ? (recorded.errorStepIndex ?? prev?.lastErrorStepIndex)
+                : undefined;
+            const resumedHealthyGeneration =
+              recorded.reason === "retrying" &&
+              context !== undefined &&
+              !newErrorAnchor &&
+              errorObservedAt !== undefined &&
+              context.lastConfirmedOutputAt !== undefined &&
+              context.lastConfirmedOutputAt > errorObservedAt;
+            const effectiveReason = resumedHealthyGeneration
+              ? ("running" as const)
+              : recorded.reason;
+            if (resumedHealthyGeneration && context !== undefined) {
+              context.recovery.consecutiveInProcessFailures = 0;
+              context.recovery.consecutiveRestartRecoveries = 0;
+            }
             const stepAdvanced =
               recorded.lastStepIndex !== undefined &&
               (prev?.lastStepIndex === undefined || recorded.lastStepIndex > prev.lastStepIndex);
-            const phaseAdvanced = prev?.reason === "running" && recorded.reason === "retrying";
-            const exitedRetrying = prev?.reason === "retrying" && recorded.reason === "running";
+            const phaseAdvanced = prev?.reason === "running" && effectiveReason === "retrying";
+            const exitedRetrying = prev?.reason === "retrying" && effectiveReason === "running";
             const progressed =
               prev === undefined || stepAdvanced || phaseAdvanced || exitedRetrying;
             const startedAt = progressed ? now : prev.startedAt;
             const lastStepIndex = recorded.lastStepIndex ?? prev?.lastStepIndex;
             const retryFailure =
-              recorded.reason === "retrying"
+              effectiveReason === "retrying"
                 ? (recorded.retryFailure ?? prev?.retryFailure)
                 : undefined;
             const retryEpisodeStartedAt =
-              recorded.reason === "retrying"
+              effectiveReason === "retrying"
                 ? (prev?.retryEpisodeStartedAt ??
                   (prev?.reason === "retrying" ? prev.startedAt : now))
                 : undefined;
             const retryAfterMillis =
-              recorded.reason === "retrying"
+              effectiveReason === "retrying"
                 ? boundNativeRetryBackoffMillis(
                     recorded.retryAfterMillis ?? (progressed ? undefined : prev?.retryAfterMillis),
                   )
                 : undefined;
             if (
               context !== undefined &&
-              recorded.reason !== "retrying" &&
+              effectiveReason !== "retrying" &&
               recorded.lastStepIndex !== undefined &&
               (context.maxConfirmedStepIndex === undefined ||
                 recorded.lastStepIndex > context.maxConfirmedStepIndex)
@@ -12177,18 +12255,17 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               context.recovery.consecutiveInProcessFailures = 0;
               context.recovery.consecutiveRestartRecoveries = 0;
             }
-            const limitMillis = nativeInProgressLimitMillis(recorded.reason, retryAfterMillis);
+            const limitMillis = nativeInProgressLimitMillis(effectiveReason, retryAfterMillis);
             const episodeExceeded =
               retryEpisodeStartedAt !== undefined &&
               now - retryEpisodeStartedAt >= ACP_NATIVE_RETRY_EPISODE_MAX_MILLIS;
             const effectiveStartedAt =
-              recorded.reason === "running" && context !== undefined
+              (effectiveReason === "running" || effectiveReason === "pending_reply") &&
+              context !== undefined
                 ? Math.max(startedAt, context.lastMeaningfulActivityAt)
-                : recorded.reason === "pending_reply" && context !== undefined
-                  ? Math.max(startedAt, context.lastMeaningfulActivityAt)
-                  : startedAt;
+                : startedAt;
             const pausedByForegroundWork =
-              recorded.reason === "running" &&
+              effectiveReason === "running" &&
               context !== undefined &&
               hasDeferredBackgroundWork(context);
             if (
@@ -12200,9 +12277,11 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 _tag: "continue",
                 nextWait: {
                   inProgress: {
-                    reason: recorded.reason,
+                    reason: effectiveReason,
                     startedAt,
                     ...(retryEpisodeStartedAt === undefined ? {} : { retryEpisodeStartedAt }),
+                    ...(errorObservedAt === undefined ? {} : { errorObservedAt }),
+                    ...(lastErrorStepIndex === undefined ? {} : { lastErrorStepIndex }),
                     lastStepIndex,
                     retryFailure,
                     retryAfterMillis,
@@ -12218,9 +12297,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             return {
               _tag: "fail",
               failure:
-                recorded.reason === "running"
+                effectiveReason === "running"
                   ? nativeRunningInactivityFailure(limitMillis)
-                  : recorded.reason === "pending_reply"
+                  : effectiveReason === "pending_reply"
                     ? nativePendingReplyTimeoutFailure()
                     : nativeRecoveryTimeoutFailure(retryFailure),
               retiredNativeOutcome: {
@@ -12233,8 +12312,28 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             };
           }
 
-          const prevInProgress = previousWait?.inProgress;
+          const rawPrevInProgress = previousWait?.inProgress;
+          const prevResumedHealthy =
+            rawPrevInProgress !== undefined &&
+            rawPrevInProgress.reason === "retrying" &&
+            rawPrevInProgress.errorObservedAt !== undefined &&
+            context?.lastConfirmedOutputAt !== undefined &&
+            context.lastConfirmedOutputAt > rawPrevInProgress.errorObservedAt;
+          const prevInProgress = prevResumedHealthy
+            ? {
+                ...rawPrevInProgress,
+                reason: "running" as const,
+                startedAt: Math.max(rawPrevInProgress.startedAt, context.lastConfirmedOutputAt!),
+                retryEpisodeStartedAt: undefined,
+                retryFailure: undefined,
+                retryAfterMillis: undefined,
+              }
+            : rawPrevInProgress;
           if (prevInProgress !== undefined) {
+            if (prevResumedHealthy && context !== undefined) {
+              context.recovery.consecutiveInProcessFailures = 0;
+              context.recovery.consecutiveRestartRecoveries = 0;
+            }
             const episodeExceeded =
               prevInProgress.retryEpisodeStartedAt !== undefined &&
               now - prevInProgress.retryEpisodeStartedAt >= ACP_NATIVE_RETRY_EPISODE_MAX_MILLIS;
@@ -12437,9 +12536,6 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             context.deferredFinalizePending = true;
             yield* Effect.gen(function* () {
               yield* Effect.sleep(debounce);
-              if (context.backgroundFinalizeGeneration === generation) {
-                context.deferredFinalizePending = false;
-              }
               const stillCurrent = () =>
                 !context.finalized &&
                 !context.interrupted &&
@@ -12482,6 +12578,12 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     if (decision._tag === "continue") {
                       context.nativeRecoveryInProgress = true;
                       context.nativeOutcomeWait = decision.nextWait;
+                      if (
+                        decision.nextWait.inProgress?.reason === "running" &&
+                        context.providerRetry !== undefined
+                      ) {
+                        yield* completeProviderRetryIfActive(context);
+                      }
                       const nextDelay = scheduleNextOutcomeCheckDelay(context, now);
                       yield* scheduleDeferredFinalize(context, nextDelay);
                       return;
@@ -12505,19 +12607,10 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 if (!stillCurrent()) return;
                 if (pendingStatus === "unknown") {
                   const now = yield* Clock.currentTimeMillis;
-                  const decision = evaluateNativeOutcomeWait(
-                    context.nativeOutcomeWait,
-                    { state: "indeterminate", reason: "unreadable" },
-                    now,
-                    context,
-                  );
+                  const decision = checkPendingReplyUnknownTimeout(context, now);
                   if (decision._tag === "continue") {
                     context.nativeRecoveryInProgress = true;
-                    context.nativeOutcomeWait = decision.nextWait;
-                    yield* scheduleDeferredFinalize(
-                      context,
-                      scheduleNextOutcomeCheckDelay(context, now),
-                    );
+                    yield* scheduleDeferredFinalize(context, ACP_NATIVE_OUTCOME_POLL_INTERVAL);
                     return;
                   }
                   yield* finalizeOutcomeFailure(context, decision.failure, {
@@ -12526,6 +12619,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   });
                   return;
                 }
+                resetPendingReplyUnknown(context);
                 const pendingReply = pendingStatus === "yes";
                 if (pendingReply) {
                   const now = yield* Clock.currentTimeMillis;
@@ -12593,7 +12687,17 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 yield* finalizeTurn(context, status);
                 return;
               }
-            }).pipe(Effect.forkIn(sessionScope), Effect.asVoid);
+            }).pipe(
+              Effect.ensuring(
+                Effect.sync(() => {
+                  if (context.backgroundFinalizeGeneration === generation) {
+                    context.deferredFinalizePending = false;
+                  }
+                }),
+              ),
+              Effect.forkIn(sessionScope),
+              Effect.asVoid,
+            );
             yield* options.testHooks?.onDeferredFinalizeScheduled?.(debounce) ?? Effect.void;
           },
         );
@@ -12888,6 +12992,12 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       if (decision._tag === "continue") {
                         context.nativeRecoveryInProgress = true;
                         context.nativeOutcomeWait = decision.nextWait;
+                        if (
+                          decision.nextWait.inProgress?.reason === "running" &&
+                          context.providerRetry !== undefined
+                        ) {
+                          yield* completeProviderRetryIfActive(context);
+                        }
                         yield* options.testHooks?.onPostSettleHoldPoll?.() ?? Effect.void;
                         yield* Effect.sleep(ACP_NATIVE_OUTCOME_POLL_INTERVAL);
                         continue;
@@ -12901,13 +13011,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     context.nativeRecoveryInProgress = false;
                     context.nativeOutcomeWait = undefined;
                   }
-                  const pendingReply =
-                    flavor.hasPendingReply !== undefined
-                      ? yield* flavor.hasPendingReply(context.nativeThreadId).pipe(
-                          Effect.timeout(PROMPT_OUTCOME_CHECK_TIMEOUT),
-                          Effect.orElseSucceed(() => true),
-                        )
-                      : false;
+                  const pendingStatus = yield* readPendingReplyStatus(context.nativeThreadId);
                   if (!stillCurrentHold()) return;
                   if (
                     !context.tools.values().some(isRunningCommand) ||
@@ -12917,6 +13021,23 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     quietSince = yield* Clock.currentTimeMillis;
                     continue;
                   }
+                  if (pendingStatus === "unknown") {
+                    const checkNow = yield* Clock.currentTimeMillis;
+                    const decision = checkPendingReplyUnknownTimeout(context, checkNow);
+                    if (decision._tag === "continue") {
+                      context.nativeRecoveryInProgress = true;
+                      yield* options.testHooks?.onPostSettleHoldPoll?.() ?? Effect.void;
+                      yield* Effect.sleep(ACP_NATIVE_OUTCOME_POLL_INTERVAL);
+                      continue;
+                    }
+                    yield* finalizeOutcomeFailure(context, decision.failure, {
+                      allowAutomaticRecovery: false,
+                      retiredNativeOutcome: decision.retiredNativeOutcome,
+                    });
+                    return;
+                  }
+                  resetPendingReplyUnknown(context);
+                  const pendingReply = pendingStatus === "yes";
                   if (pendingReply) {
                     const checkNow = yield* Clock.currentTimeMillis;
                     const quietLimitMillis = Duration.toMillis(ACP_OPEN_REPLY_QUIET_LIMIT);
@@ -13146,6 +13267,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                         : { ignoreRetired: stalledStepBaseline },
                     )
                   : "no";
+              let pendingStatusExhausted = false;
               if (pendingStatus === "unknown") {
                 if (
                   context.finalized ||
@@ -13156,9 +13278,19 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 ) {
                   return "done" as const;
                 }
-                context.nativeRecoveryInProgress = true;
-                context.lastProgressAt = yield* Clock.currentTimeMillis;
-                return "rearm" as const;
+                const checkUnknownNow = yield* Clock.currentTimeMillis;
+                const decision = checkPendingReplyUnknownTimeout(context, checkUnknownNow);
+                if (decision._tag === "continue") {
+                  context.nativeRecoveryInProgress = true;
+                  context.lastProgressAt =
+                    checkUnknownNow -
+                    timeoutMillis +
+                    Duration.toMillis(ACP_NATIVE_OUTCOME_POLL_INTERVAL);
+                  return "rearm" as const;
+                }
+                pendingStatusExhausted = true;
+              } else {
+                resetPendingReplyUnknown(context);
               }
               const pendingReply = pendingStatus === "yes";
               if (
@@ -13171,10 +13303,15 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 return "done" as const;
               }
               const afterPendingNow = yield* Clock.currentTimeMillis;
-              if (context.lastProgressAt + timeoutMillis > afterPendingNow) {
+              if (
+                !pendingStatusExhausted &&
+                context.lastProgressAt + timeoutMillis > afterPendingNow
+              ) {
                 return "rearm" as const;
               }
-              let effectiveRecorded = recorded;
+              let effectiveRecorded = pendingStatusExhausted
+                ? ({ state: "indeterminate", reason: "unreadable" } as const)
+                : recorded;
               let effectivePendingReply = pendingReply;
               let retiredPendingBaseline: AcpRetiredPendingReply | undefined;
               if (effectivePendingReply) {
@@ -13285,22 +13422,34 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                         effectiveRecorded.lastStepIndex !== undefined
                           ? { stepIndexUpTo: effectiveRecorded.lastStepIndex }
                           : undefined;
-                      const recheckedPending =
-                        !isPromptOutcomeFailure(effectiveRecorded) &&
-                        !stopsBackgroundWork &&
-                        flavor.hasPendingReply !== undefined
-                          ? yield* flavor
-                              .hasPendingReply(
-                                context.nativeThreadId,
-                                recheckedStalledStep === undefined
-                                  ? undefined
-                                  : { ignoreRetired: recheckedStalledStep },
-                              )
-                              .pipe(
-                                Effect.timeout(PROMPT_OUTCOME_CHECK_TIMEOUT),
-                                Effect.orElseSucceed(() => true),
-                              )
-                          : false;
+                      const recheckedPendingStatus: AcpPendingReplyStatus =
+                        !isPromptOutcomeFailure(effectiveRecorded) && !stopsBackgroundWork
+                          ? yield* readPendingReplyStatus(
+                              context.nativeThreadId,
+                              recheckedStalledStep === undefined
+                                ? undefined
+                                : { ignoreRetired: recheckedStalledStep },
+                            )
+                          : "no";
+                      if (recheckedPendingStatus === "unknown") {
+                        const recheckUnknownNow = yield* Clock.currentTimeMillis;
+                        const decision = checkPendingReplyUnknownTimeout(
+                          context,
+                          recheckUnknownNow,
+                        );
+                        if (decision._tag === "continue") {
+                          context.nativeRecoveryInProgress = true;
+                          context.lastProgressAt =
+                            recheckUnknownNow -
+                            timeoutMillis +
+                            Duration.toMillis(ACP_NATIVE_OUTCOME_POLL_INTERVAL);
+                          return "rearm" as const;
+                        }
+                        effectiveRecorded = { state: "indeterminate", reason: "unreadable" };
+                      } else {
+                        resetPendingReplyUnknown(context);
+                      }
+                      const recheckedPending = recheckedPendingStatus === "yes";
                       if (
                         context.finalized ||
                         context.interrupted ||
@@ -13311,7 +13460,10 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                         return "done" as const;
                       }
                       const afterRecheckPendingNow = yield* Clock.currentTimeMillis;
-                      if (context.lastProgressAt + timeoutMillis > afterRecheckPendingNow) {
+                      if (
+                        recheckedPendingStatus !== "unknown" &&
+                        context.lastProgressAt + timeoutMillis > afterRecheckPendingNow
+                      ) {
                         return "rearm" as const;
                       }
                       if (recheckedPending) {
@@ -14113,12 +14265,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       : "no";
                   if (pendingStatus === "unknown" && !context.interrupted) {
                     const now = yield* Clock.currentTimeMillis;
-                    const decision = evaluateNativeOutcomeWait(
-                      context.nativeOutcomeWait,
-                      { state: "indeterminate", reason: "unreadable" },
-                      now,
-                      context,
-                    );
+                    const decision = checkPendingReplyUnknownTimeout(context, now);
                     if (decision._tag === "fail") {
                       yield* finalizeOutcomeFailure(context, decision.failure, {
                         allowAutomaticRecovery: false,
@@ -14130,15 +14277,12 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     context.promptSettledStatus = "completed";
                     context.replyOpen = false;
                     context.nativeRecoveryInProgress = true;
-                    context.nativeOutcomeWait = decision.nextWait;
                     yield* closeTextStreams(context);
                     yield* schedulePostSettleHoldExpiry(context);
-                    yield* scheduleDeferredFinalize(
-                      context,
-                      scheduleNextOutcomeCheckDelay(context, now),
-                    );
+                    yield* scheduleDeferredFinalize(context, ACP_NATIVE_OUTCOME_POLL_INTERVAL);
                     return;
                   }
+                  resetPendingReplyUnknown(context);
                   const pendingReply = pendingStatus === "yes";
                   const pendingSteerReply =
                     !pendingReply &&
@@ -14551,6 +14695,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 consecutiveRestartRecoveries: 0,
                 totalRecoveryAttempts: 0,
                 inFlight: false,
+                oldRuntimeClosed: false,
                 fiber: undefined,
                 activeAttempt: undefined,
                 priorDispatchEvidence: undefined,
@@ -14558,6 +14703,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 pendingTerminationFailure: undefined,
               },
               lastMeaningfulActivityAt: 0,
+              lastConfirmedOutputAt: undefined,
+              pendingReplyUnknownSince: undefined,
               maxConfirmedStepIndex: undefined,
               confirmedReplyRevision: 0,
               promptSentAt: null,
@@ -15452,6 +15599,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     };
                   }
                   context.recovery.phase = "teardown_old";
+                  context.recovery.oldRuntimeClosed = true;
                   yield* Ref.set(recoveryHandoverLockedRef, true);
                   const oldScope = runtimeScope;
                   const oldRuntime = runtime;
@@ -15487,18 +15635,19 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     Effect.forkDetach,
                   )
                 : undefined;
-            const barrierWait = Effect.all(
-              [
-                teardownFiber === undefined
-                  ? Effect.void
-                  : Fiber.await(teardownFiber).pipe(Effect.asVoid),
-                stage1.oldRuntime.awaitExecutorExit === undefined
-                  ? Effect.void
-                  : stage1.oldRuntime.awaitExecutorExit("60 seconds").pipe(Effect.asVoid),
-              ],
-              { concurrency: "unbounded", discard: true },
-            );
-            yield* addPendingCleanupBarrier(barrierWait);
+            const teardownBarrier: () => Effect.Effect<boolean> = () =>
+              Effect.gen(function* () {
+                if (teardownFiber !== undefined) {
+                  yield* Fiber.await(teardownFiber);
+                }
+                if (stage1.oldRuntime.awaitExecutorExit === undefined) {
+                  return true;
+                }
+                return yield* stage1.oldRuntime
+                  .awaitExecutorExit("60 seconds")
+                  .pipe(Effect.catchCause(() => Effect.succeed(false)));
+              }).pipe(Effect.catchCause(() => Effect.succeed(false)));
+            yield* addPendingCleanupBarrier(teardownBarrier);
             const remainingTeardownMs = Math.max(
               0,
               teardownDeadlineAt - (yield* Clock.currentTimeMillis),
@@ -15529,7 +15678,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 autoResumeIneligible: true,
               };
             }
-            yield* removePendingCleanupBarrier(barrierWait);
+            yield* removePendingCleanupBarrier(teardownBarrier);
 
             if (plannedDelayMillis > 0) {
               context.recovery.phase = "backoff";
@@ -15543,6 +15692,25 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             const candidateScope = yield* Scope.make();
             const candidateStartedAt = yield* Clock.currentTimeMillis;
             const candidateAgentRequests = new Set<string>();
+            let candidateRuntimeRef: AcpSessionRuntime.AcpSessionRuntime["Service"] | undefined;
+            let candidateScopeCloseFiber: Fiber.Fiber<void, never> | undefined;
+            const candidateTeardownBarrier: () => Effect.Effect<boolean> = () =>
+              Effect.gen(function* () {
+                if (candidateScopeCloseFiber === undefined) {
+                  candidateScopeCloseFiber = yield* Scope.close(candidateScope, Exit.void).pipe(
+                    Effect.ignore,
+                    Effect.forkDetach,
+                  );
+                }
+                yield* Fiber.await(candidateScopeCloseFiber);
+                if (candidateRuntimeRef?.awaitExecutorExit !== undefined) {
+                  return yield* candidateRuntimeRef
+                    .awaitExecutorExit("60 seconds")
+                    .pipe(Effect.catchCause(() => Effect.succeed(false)));
+                }
+                return true;
+              }).pipe(Effect.catchCause(() => Effect.succeed(false)));
+            yield* addPendingCleanupBarrier(candidateTeardownBarrier);
             type RecoveryCandidateLifecycle =
               | { readonly _tag: "Starting" }
               | { readonly _tag: "Terminated"; readonly error: EffectAcpErrors.AcpError }
@@ -15599,6 +15767,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   Effect.provideService(AgentScope, agentScope),
                   Effect.provideService(AgentScopeThreadId, context.input.threadId ?? undefined),
                 );
+              candidateRuntimeRef = candidateRuntime;
               yield* candidateRuntime.handleSessionUpdate((notification) =>
                 Effect.suspend(() => handleCandidateSessionUpdate(notification)),
               );
@@ -15617,7 +15786,13 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             const candidateExit = yield* Effect.exit(
               (flavor.withRuntimeStartup?.(startup) ?? startup).pipe(
                 Effect.onInterrupt(() =>
-                  Scope.close(candidateScope, Exit.void).pipe(Effect.ignore),
+                  Effect.gen(function* () {
+                    yield* Ref.set(loadingSessionId, null);
+                    candidateScopeCloseFiber ??= yield* Scope.close(candidateScope, Exit.void).pipe(
+                      Effect.ignore,
+                      Effect.forkDetach,
+                    );
+                  }),
                 ),
               ),
             );
@@ -15626,7 +15801,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 quarantineNativeTransportAtGeneration(candidateGeneration),
               );
               yield* Ref.set(loadingSessionId, null);
-              yield* Scope.close(candidateScope, Exit.void).pipe(Effect.ignore);
+              if (yield* candidateTeardownBarrier()) {
+                yield* removePendingCleanupBarrier(candidateTeardownBarrier);
+              }
               const err = Cause.squash(candidateExit.cause);
               const hardStartupFail =
                 isAcpModelSelectionError(err) ||
@@ -15706,6 +15883,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     openAgentRequests = candidateAgentRequests;
                     yield* Ref.set(runtimeCallbackGeneration, candidateGeneration);
                     yield* Ref.set(runtimeRestartRequired, false);
+                    context.recovery.oldRuntimeClosed = false;
                     yield* Ref.set(recoveryHandoverLockedRef, false);
                     yield* Ref.set(
                       activeSessionId,
@@ -15747,6 +15925,15 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       context.turnOutcomeCheck = nextCheck;
                       context.inactivityOutcomeCheck = nextCheck;
                     }
+                    const startedMeta = candidateExit.value.startedResult.sessionSetupResult._meta;
+                    const resumedNatively =
+                      candidateExit.value.startedResult.sessionStartupMethod === "resume" ||
+                      (typeof startedMeta === "object" &&
+                        startedMeta !== null &&
+                        startedMeta.nativeResume === true);
+                    if (resumedNatively) {
+                      yield* Ref.set(loadingSessionId, null);
+                    }
                     while (true) {
                       const buffered = stagedUpdates.splice(0, stagedUpdates.length);
                       if (buffered.length === 0) {
@@ -15769,6 +15956,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       );
                     }
                     yield* Ref.set(loadingSessionId, null);
+                    yield* removePendingCleanupBarrier(candidateTeardownBarrier);
                     return { _tag: "committed" as const };
                   }),
                 ),
@@ -15779,7 +15967,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 quarantineNativeTransportAtGeneration(candidateGeneration),
               );
               yield* Ref.set(loadingSessionId, null);
-              yield* Scope.close(candidateScope, Exit.void).pipe(Effect.ignore);
+              if (yield* candidateTeardownBarrier()) {
+                yield* removePendingCleanupBarrier(candidateTeardownBarrier);
+              }
             }
             return committed;
           });
@@ -16997,6 +17187,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     const runTransition = Effect.gen(function* () {
                       context.interrupted = true;
                       const wasRecoveryInFlight = context.recovery.inFlight;
+                      const oldExecutorClosedDuringRecovery =
+                        wasRecoveryInFlight && context.recovery.oldRuntimeClosed === true;
                       const activeRecoveryFiber = context.recovery.fiber;
                       const unresolvedAttempt = context.recovery.activeAttempt;
                       context.recovery.epoch += 1;
@@ -17022,7 +17214,11 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                           Effect.asVoid,
                         );
                       }
-                      if (hardRestart || turnInput.requestRuntimeRestart === true) {
+                      if (
+                        hardRestart ||
+                        turnInput.requestRuntimeRestart === true ||
+                        wasRecoveryInFlight
+                      ) {
                         yield* quarantineStoppedRun();
                       }
                       // A settled soft interrupt keeps background subagents, and with them their MCP calls.
@@ -17037,7 +17233,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       ) {
                         yield* finalizeTurn(context, "interrupted");
                       }
-                      if (hardRestart) {
+                      if (hardRestart && !oldExecutorClosedDuringRecovery) {
                         if (runtime.terminateProcessGroup === undefined) {
                           return yield* poisonTeardown(
                             "ACP runtime does not expose its required process-group teardown; the session is poisoned",
@@ -17055,6 +17251,12 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                         yield* requireRuntimeRestart;
                         yield* Ref.set(runtimeTeardownState, { _tag: "Idle" });
                         yield* Deferred.succeed(teardownBarrier!, undefined).pipe(Effect.ignore);
+                      } else if (oldExecutorClosedDuringRecovery) {
+                        yield* requireRuntimeRestart;
+                        if (teardownBarrier !== null) {
+                          yield* Ref.set(runtimeTeardownState, { _tag: "Idle" });
+                          yield* Deferred.succeed(teardownBarrier, undefined).pipe(Effect.ignore);
+                        }
                       } else {
                         // Settled soft interrupts have no prompt to cancel; cancel could kill background subagents.
                         if (!settledSoftInterrupt && (yield* promptStillRunsAfterHold(context))) {

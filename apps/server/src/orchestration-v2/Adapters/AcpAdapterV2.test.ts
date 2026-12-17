@@ -11939,6 +11939,22 @@ describe("AcpAdapterV2", () => {
           }
           assert.strictEqual(terminal.failure.code, "PROVIDER_TEARDOWN_TIMEOUT");
           assert.strictEqual(spawnCount, 1);
+          // B3: subsequent startTurn MUST fail and spawn 0 extra runtimes while exit is unconfirmed
+          const blockedNextTurn = yield* runtime
+            .startTurn(
+              makeTurnInput({
+                threadId,
+                providerThread,
+                instanceId,
+                runtimePolicy,
+                now: yield* DateTime.now,
+                ordinal: 2,
+                messageText: "Must refuse while old runtime not exited",
+              }),
+            )
+            .pipe(Effect.exit);
+          assert.isTrue(Exit.isFailure(blockedNextTurn));
+          assert.strictEqual(spawnCount, 1);
           yield* Deferred.succeed(releaseBarrier, undefined);
         }).pipe(Effect.scoped, Effect.provide(layerTest)),
     );
@@ -11977,7 +11993,7 @@ describe("AcpAdapterV2", () => {
                       sentPrompts.push(payload.prompt);
                       yield* opts?.onBeforeQueueOffer?.() ?? Effect.void;
                       return yield* new EffectAcpErrors.AcpRequestError({
-                        code: -32000,
+                        code: -32603,
                         errorMessage: "Agent is busy processing another prompt",
                         method: "session/prompt",
                       });
@@ -12540,6 +12556,483 @@ describe("AcpAdapterV2", () => {
           yield* Deferred.succeed(releasePermit, undefined);
           yield* Fiber.join(stopFiber);
           assert.strictEqual(cancelCalls, 0);
+        }).pipe(Effect.scoped, Effect.provide(layerTest)),
+    );
+
+    it.effect(
+      "B2: completed outcome with permanently unknown pendingReply fails bounded across deferred, open-prompt, and hold expiry without resending",
+      () =>
+        Effect.gen(function* () {
+          const rp = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            cwd: process.cwd(),
+          });
+
+          // 1. Deferred finalize path
+          let deferredPrompts = 0;
+          const defId = ProviderInstanceId.make("acp-b2-deferred");
+          const defThreadId = ThreadId.make("thread-b2-deferred");
+          const defAdapter = yield* makeAcpAdapterV2({
+            instanceId: defId,
+            selfInvocation: yield* resolveSelfInvocation(),
+            continuationRequests: { offer: () => Effect.void },
+            flavor: {
+              driver: ACP_TEST_DRIVER,
+              capabilities: AcpProviderCapabilitiesV2,
+              deferFinalizeForBackgroundWork: true,
+              automaticRecovery: { enabled: true },
+              hasPendingReplyStatus: () => Effect.succeed("unknown" as const),
+              watchPromptOutcome: () =>
+                Effect.sync(() => () => Effect.succeed("completed" as const)),
+              makeRuntime: makeMockRuntime({
+                childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
+                mockAgentPath: yield* bundledMockAgentPath,
+                wrapRuntime: (rt) => ({
+                  ...rt,
+                  prompt: () =>
+                    Effect.sync(() => {
+                      deferredPrompts += 1;
+                      return { stopReason: "end_turn" as const };
+                    }),
+                }),
+              }),
+            },
+          });
+          const defRt = yield* defAdapter.openSession({
+            threadId: defThreadId,
+            providerSessionId: ProviderSessionId.make("ps-b2-def"),
+            modelSelection: { instanceId: defId, model: "default" },
+            runtimePolicy: rp,
+          });
+          const defPt = yield* defRt.ensureThread({
+            threadId: defThreadId,
+            modelSelection: { instanceId: defId, model: "default" },
+            runtimePolicy: rp,
+          });
+          const defEvents = yield* subscribeTurnEvents(defRt);
+          yield* defRt.startTurn(
+            makeTurnInput({
+              threadId: defThreadId,
+              providerThread: defPt,
+              instanceId: defId,
+              runtimePolicy: rp,
+              now: yield* DateTime.now,
+              ordinal: 1,
+              messageText: "b2 deferred",
+            }),
+          );
+          for (let i = 0; i < 20; i += 1) {
+            yield* TestClock.adjust("2 seconds");
+            yield* Effect.yieldNow;
+          }
+          const defTerminal = (yield* defEvents.takeUntilTerminal()).at(-1);
+          if (defTerminal?.type !== "turn.terminal" || defTerminal.status !== "failed") {
+            return assert.fail("expected bounded failure on deferred unknown pendingReply");
+          }
+          assert.strictEqual(defTerminal.failure.code, "NATIVE_SESSION_LOG_UNREADABLE");
+          assert.strictEqual(deferredPrompts, 1);
+
+          // 2. Open-prompt inactivity path
+          let openPrompts = 0;
+          const openId = ProviderInstanceId.make("acp-b2-open");
+          const openThreadId = ThreadId.make("thread-b2-open");
+          const openAdapter = yield* makeAcpAdapterV2({
+            instanceId: openId,
+            selfInvocation: yield* resolveSelfInvocation(),
+            flavor: {
+              driver: ACP_TEST_DRIVER,
+              capabilities: AcpProviderCapabilitiesV2,
+              promptInactivityTimeout: "1 minute",
+              automaticRecovery: { enabled: true },
+              hasPendingReplyStatus: () => Effect.succeed("unknown" as const),
+              watchPromptOutcome: () =>
+                Effect.sync(() => () => Effect.succeed("completed" as const)),
+              makeRuntime: makeMockRuntime({
+                childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
+                mockAgentPath: yield* bundledMockAgentPath,
+                wrapRuntime: (rt) => ({
+                  ...rt,
+                  prompt: (_payload, opts) =>
+                    Effect.gen(function* () {
+                      openPrompts += 1;
+                      if (opts?.dispatched) {
+                        yield* Deferred.succeed(opts.dispatched, undefined);
+                      }
+                      return yield* Effect.never;
+                    }),
+                }),
+              }),
+            },
+          });
+          const openRt = yield* openAdapter.openSession({
+            threadId: openThreadId,
+            providerSessionId: ProviderSessionId.make("ps-b2-open"),
+            modelSelection: { instanceId: openId, model: "default" },
+            runtimePolicy: rp,
+          });
+          const openPt = yield* openRt.ensureThread({
+            threadId: openThreadId,
+            modelSelection: { instanceId: openId, model: "default" },
+            runtimePolicy: rp,
+          });
+          const openEvents = yield* subscribeTurnEvents(openRt);
+          yield* openRt.startTurn(
+            makeTurnInput({
+              threadId: openThreadId,
+              providerThread: openPt,
+              instanceId: openId,
+              runtimePolicy: rp,
+              now: yield* DateTime.now,
+              ordinal: 1,
+              messageText: "b2 open",
+            }),
+          );
+          yield* TestClock.adjust("1 minute");
+          yield* Effect.yieldNow;
+          for (let i = 0; i < 20; i += 1) {
+            yield* TestClock.adjust("2 seconds");
+            yield* Effect.yieldNow;
+          }
+          const openTerminal = (yield* openEvents.takeUntilTerminal()).at(-1);
+          if (openTerminal?.type !== "turn.terminal" || openTerminal.status !== "failed") {
+            return assert.fail("expected bounded failure on open-prompt unknown pendingReply");
+          }
+          assert.strictEqual(openTerminal.failure.code, "NATIVE_SESSION_LOG_UNREADABLE");
+          assert.strictEqual(openPrompts, 1);
+
+          // 3. Post-settle hold expiry path
+          let holdPrompts = 0;
+          const holdHandlers: Array<
+            (
+              n: EffectAcpSchema.SessionNotification,
+            ) => Effect.Effect<void, EffectAcpErrors.AcpError>
+          > = [];
+          const holdId = ProviderInstanceId.make("acp-b2-hold");
+          const holdThreadId = ThreadId.make("thread-b2-hold");
+          const holdAdapter = yield* makeAcpAdapterV2({
+            instanceId: holdId,
+            selfInvocation: yield* resolveSelfInvocation(),
+            continuationRequests: { offer: () => Effect.void },
+            flavor: {
+              driver: ACP_TEST_DRIVER,
+              capabilities: AcpProviderCapabilitiesV2,
+              deferFinalizeForBackgroundWork: true,
+              postSettleCommandHold: {
+                timeout: "1 minute",
+                isCommand: (tool) => tool.kind === "execute",
+              },
+              automaticRecovery: { enabled: true },
+              hasPendingReplyStatus: () => Effect.succeed("unknown" as const),
+              watchPromptOutcome: () =>
+                Effect.sync(() => () => Effect.succeed("completed" as const)),
+              makeRuntime: makeMockRuntime({
+                childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
+                mockAgentPath: yield* bundledMockAgentPath,
+                wrapRuntime: (rt) => ({
+                  ...rt,
+                  handleSessionUpdate: (h) => {
+                    holdHandlers.push(h);
+                    return rt.handleSessionUpdate(h);
+                  },
+                  prompt: () =>
+                    Effect.gen(function* () {
+                      holdPrompts += 1;
+                      yield* Effect.forEach(holdHandlers, (h) =>
+                        h({
+                          sessionId: "mock-session-1",
+                          update: {
+                            sessionUpdate: "tool_call",
+                            toolCallId: "cmd-hold-1",
+                            title: "long-cmd",
+                            kind: "execute",
+                            status: "in_progress",
+                          },
+                        }),
+                      );
+                      return { stopReason: "end_turn" as const };
+                    }),
+                }),
+              }),
+            },
+          });
+          const holdRt = yield* holdAdapter.openSession({
+            threadId: holdThreadId,
+            providerSessionId: ProviderSessionId.make("ps-b2-hold"),
+            modelSelection: { instanceId: holdId, model: "default" },
+            runtimePolicy: rp,
+          });
+          const holdPt = yield* holdRt.ensureThread({
+            threadId: holdThreadId,
+            modelSelection: { instanceId: holdId, model: "default" },
+            runtimePolicy: rp,
+          });
+          const holdEvents = yield* subscribeTurnEvents(holdRt);
+          yield* holdRt.startTurn(
+            makeTurnInput({
+              threadId: holdThreadId,
+              providerThread: holdPt,
+              instanceId: holdId,
+              runtimePolicy: rp,
+              now: yield* DateTime.now,
+              ordinal: 1,
+              messageText: "b2 hold",
+            }),
+          );
+          yield* TestClock.adjust("1 minute");
+          yield* Effect.yieldNow;
+          for (let i = 0; i < 20; i += 1) {
+            yield* TestClock.adjust("2 seconds");
+            yield* Effect.yieldNow;
+          }
+          const holdTerminal = (yield* holdEvents.takeUntilTerminal()).at(-1);
+          if (holdTerminal?.type !== "turn.terminal" || holdTerminal.status !== "failed") {
+            return assert.fail("expected bounded failure on hold unknown pendingReply");
+          }
+          assert.strictEqual(holdTerminal.failure.code, "NATIVE_SESSION_LOG_UNREADABLE");
+          assert.strictEqual(holdPrompts, 1);
+        }).pipe(Effect.scoped, Effect.provide(layerTest)),
+    );
+
+    it.live(
+      "B4 & B5: session/resume preserves live chunks during candidate start and Stop during Tier B startup succeeds cleanly without calling cancel on closed runtime",
+      () =>
+        Effect.gen(function* () {
+          const rp = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            cwd: process.cwd(),
+          });
+
+          // B4: session/resume emits unmarked live chunk -> must project into completed assistant reply
+          const b4Id = ProviderInstanceId.make("acp-b4-resume-live");
+          const b4ThreadId = ThreadId.make("thread-b4-resume-live");
+          let b4Completed = false;
+          const b4Adapter = yield* makeAcpAdapterV2({
+            instanceId: b4Id,
+            selfInvocation: yield* resolveSelfInvocation(),
+            flavor: {
+              driver: ACP_TEST_DRIVER,
+              capabilities: AcpProviderCapabilitiesV2,
+              steersWithPrompt: () => true,
+              automaticRecovery: {
+                enabled: true,
+                maxInProcessNoProgressAttempts: 0,
+                maxRestartRecoveries: 2,
+                maxTotalAttempts: 2,
+                baseBackoffMillis: 5,
+                maxBackoffMillis: 10,
+                executorExitTimeoutMillis: 2_000,
+              },
+              hasPendingReplyStatus: () => Effect.succeed("no" as const),
+              inspectSideEffectRisk: () => Effect.succeed("none" as const),
+              watchPromptOutcome: () =>
+                Effect.sync(
+                  () => () => Effect.succeed(b4Completed ? ("completed" as const) : undefined),
+                ),
+              watchContinuationOutcome: () =>
+                Effect.sync(
+                  () => () => Effect.succeed(b4Completed ? ("completed" as const) : undefined),
+                ),
+              makeRuntime: makeMockRuntime({
+                childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
+                mockAgentPath: yield* bundledMockAgentPath,
+                wrapRuntime: (runtime, ordinal, runtimeInput) => {
+                  const handlers: Array<
+                    (
+                      n: EffectAcpSchema.SessionNotification,
+                    ) => Effect.Effect<void, EffectAcpErrors.AcpError>
+                  > = [];
+                  return {
+                    ...runtime,
+                    handleSessionUpdate: (h) => {
+                      handlers.push(h);
+                      return runtime.handleSessionUpdate(h);
+                    },
+                    start: () =>
+                      runtime.start().pipe(
+                        Effect.map((started) => ({
+                          ...started,
+                          ...(ordinal === 2
+                            ? {
+                                sessionStartupMethod: "resume" as const,
+                                sessionSetupResult: {
+                                  ...started.sessionSetupResult,
+                                  _meta: { nativeResume: true },
+                                },
+                              }
+                            : {}),
+                        })),
+                        Effect.tap((started) =>
+                          ordinal === 2
+                            ? Effect.sync(() => {
+                                b4Completed = true;
+                              }).pipe(
+                                Effect.andThen(
+                                  Effect.forEach(handlers, (h) =>
+                                    h({
+                                      sessionId: started.sessionId,
+                                      update: {
+                                        sessionUpdate: "agent_message_chunk",
+                                        messageId: "resume-live-msg",
+                                        content: { type: "text", text: "NATIVE_RESUME_LIVE_REPLY" },
+                                      },
+                                    }),
+                                  ),
+                                ),
+                              )
+                            : Effect.void,
+                        ),
+                      ),
+                    prompt: (_payload, opts) =>
+                      Effect.gen(function* () {
+                        yield* opts?.onBeforeQueueOffer?.() ?? Effect.void;
+                        if (opts?.dispatched) yield* Deferred.succeed(opts.dispatched, undefined);
+                        yield* runtimeInput.onTermination(
+                          new EffectAcpErrors.AcpInputStreamEndedError({}),
+                        );
+                        return yield* Effect.fail(new EffectAcpErrors.AcpInputStreamEndedError({}));
+                      }),
+                  };
+                },
+              }),
+            },
+          });
+          const b4Rt = yield* b4Adapter.openSession({
+            threadId: b4ThreadId,
+            providerSessionId: ProviderSessionId.make("ps-b4"),
+            modelSelection: { instanceId: b4Id, model: "default" },
+            runtimePolicy: rp,
+          });
+          const b4Pt = yield* b4Rt.ensureThread({
+            threadId: b4ThreadId,
+            modelSelection: { instanceId: b4Id, model: "default" },
+            runtimePolicy: rp,
+          });
+          const b4Events = yield* subscribeTurnEvents(b4Rt);
+          yield* b4Rt.startTurn(
+            makeTurnInput({
+              threadId: b4ThreadId,
+              providerThread: b4Pt,
+              instanceId: b4Id,
+              runtimePolicy: rp,
+              now: yield* DateTime.now,
+              ordinal: 1,
+              messageText: "resume live reply check",
+            }),
+          );
+          const b4Seen = yield* b4Events.takeUntilTerminal();
+          const b4Last = b4Seen.at(-1);
+          assert.strictEqual(
+            b4Last?.type === "turn.terminal" ? b4Last.status : undefined,
+            "completed",
+          );
+          const b4Text = b4Seen
+            .flatMap((e) => (e.type === "message.updated" ? [e.message.text] : []))
+            .join("");
+          assert.include(b4Text, "NATIVE_RESUME_LIVE_REPLY");
+
+          // B5: Stop during Tier B candidate startup (old runtime already exited) succeeds cleanly
+          const b5Id = ProviderInstanceId.make("acp-b5-stop-candidate");
+          const b5ThreadId = ThreadId.make("thread-b5-stop-candidate");
+          const candidateEntered = yield* Deferred.make<void>();
+          const releaseCandidate = yield* Deferred.make<void>();
+          let b5CancelCalls = 0;
+          let b5Prompts = 0;
+          const b5Adapter = yield* makeAcpAdapterV2({
+            instanceId: b5Id,
+            selfInvocation: yield* resolveSelfInvocation(),
+            flavor: {
+              driver: ACP_TEST_DRIVER,
+              capabilities: AcpProviderCapabilitiesV2,
+              restartRuntimeOnEveryInterrupt: true,
+              automaticRecovery: {
+                enabled: true,
+                maxInProcessNoProgressAttempts: 0,
+                maxRestartRecoveries: 2,
+                maxTotalAttempts: 2,
+                baseBackoffMillis: 5,
+                maxBackoffMillis: 10,
+                executorExitTimeoutMillis: 2_000,
+              },
+              hasPendingReplyStatus: () => Effect.succeed("no" as const),
+              inspectSideEffectRisk: () => Effect.succeed("none" as const),
+              makeRuntime: makeMockRuntime({
+                childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
+                mockAgentPath: yield* bundledMockAgentPath,
+                wrapCancel: (cancel) =>
+                  Effect.sync(() => {
+                    b5CancelCalls += 1;
+                  }).pipe(Effect.andThen(cancel)),
+                wrapRuntime: (runtime, ordinal, runtimeInput) => ({
+                  ...runtime,
+                  awaitExecutorExit: () => Effect.succeed(true),
+                  start: () =>
+                    ordinal === 2
+                      ? Deferred.succeed(candidateEntered, undefined).pipe(
+                          Effect.andThen(Deferred.await(releaseCandidate)),
+                          Effect.andThen(runtime.start()),
+                        )
+                      : runtime.start(),
+                  prompt: () =>
+                    Effect.gen(function* () {
+                      b5Prompts += 1;
+                      yield* runtimeInput.onTermination(
+                        new EffectAcpErrors.AcpInputStreamEndedError({}),
+                      );
+                      return yield* Effect.fail(new EffectAcpErrors.AcpInputStreamEndedError({}));
+                    }),
+                }),
+              }),
+            },
+          });
+          const b5Rt = yield* b5Adapter.openSession({
+            threadId: b5ThreadId,
+            providerSessionId: ProviderSessionId.make("ps-b5"),
+            modelSelection: { instanceId: b5Id, model: "default" },
+            runtimePolicy: rp,
+          });
+          const b5Pt = yield* b5Rt.ensureThread({
+            threadId: b5ThreadId,
+            modelSelection: { instanceId: b5Id, model: "default" },
+            runtimePolicy: rp,
+          });
+          const b5Events = yield* subscribeTurnEvents(b5Rt);
+          yield* b5Rt.startTurn(
+            makeTurnInput({
+              threadId: b5ThreadId,
+              providerThread: b5Pt,
+              instanceId: b5Id,
+              runtimePolicy: rp,
+              now: yield* DateTime.now,
+              ordinal: 1,
+              messageText: "b5 stop during candidate startup",
+            }),
+          );
+          yield* Deferred.await(candidateEntered);
+          const idAlloc = yield* IdAllocator.IdAllocatorV2;
+          const stopExit = yield* b5Rt
+            .interruptTurn({
+              providerThread: b5Pt,
+              providerTurnId: idAlloc.derive.providerTurn({
+                driver: ACP_TEST_DRIVER,
+                nativeTurnId: acpScopedNativeId(b5Id, "mock-session-1:turn:1"),
+              }),
+              requestRuntimeRestart: true,
+            })
+            .pipe(Effect.exit);
+          assert.isTrue(Exit.isSuccess(stopExit));
+          const b5Seen = yield* b5Events.takeUntilTerminal();
+          assert.strictEqual(b5Seen.filter((e) => e.type === "turn.terminal").length, 1);
+          const b5Last = b5Seen.at(-1);
+          assert.strictEqual(
+            b5Last?.type === "turn.terminal" ? b5Last.status : undefined,
+            "interrupted",
+          );
+          assert.strictEqual(b5CancelCalls, 0);
+          yield* Deferred.succeed(releaseCandidate, undefined);
+          yield* Effect.sleep("20 millis");
+          assert.strictEqual(b5Prompts, 1);
         }).pipe(Effect.scoped, Effect.provide(layerTest)),
     );
   });

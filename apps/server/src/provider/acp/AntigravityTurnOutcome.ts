@@ -888,6 +888,9 @@ function evaluateInspectedSteps(
           state: "in_progress",
           reason: classifiedFailure !== undefined ? "retrying" : "running",
           lastStepIndex: lastStep.idx,
+          ...(classifiedFailure !== undefined && errorSource !== undefined
+            ? { errorStepIndex: errorSource.idx }
+            : {}),
           ...(classifiedFailure === undefined ? {} : { retryFailure: classifiedFailure }),
           ...(retryAfterMillis === undefined ? {} : { retryAfterMillis }),
         }),
@@ -931,6 +934,7 @@ function evaluateInspectedSteps(
           state: "in_progress",
           reason: "retrying",
           lastStepIndex: lastStep.idx,
+          ...(errorSource === undefined ? {} : { errorStepIndex: errorSource.idx }),
           retryFailure: classifiedFailure,
           ...(retryAfterMillis === undefined ? {} : { retryAfterMillis }),
         }),

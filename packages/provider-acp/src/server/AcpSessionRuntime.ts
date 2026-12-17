@@ -1148,6 +1148,7 @@ export interface AcpSessionRuntimeStartResult {
     | EffectAcpSchema.LoadSessionResponse
     | EffectAcpSchema.NewSessionResponse
     | EffectAcpSchema.ResumeSessionResponse;
+  readonly sessionStartupMethod?: "new" | "load" | "resume";
   readonly modelConfigId: string | undefined;
   readonly acceptsHttpMcpServers?: boolean;
 }
@@ -2664,6 +2665,7 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
 
     const setupSession = Effect.gen(function* () {
       let sessionId: string;
+      let sessionStartupMethod: "new" | "load" | "resume" = "new";
       let sessionSetupResult:
         | EffectAcpSchema.LoadSessionResponse
         | EffectAcpSchema.NewSessionResponse
@@ -2675,6 +2677,7 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
           initializeResult.agentCapabilities?.loadSession === true &&
           options.resumeMethod !== "resume"
         ) {
+          sessionStartupMethod = "load";
           const loadPayload = {
             sessionId,
             cwd: options.cwd,
@@ -2683,6 +2686,7 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
           } satisfies EffectAcpSchema.LoadSessionRequest;
           sessionSetupResult = yield* runLoadSessionWithReplayIdle(loadPayload, initializeResult);
         } else if (initializeResult.agentCapabilities?.sessionCapabilities?.resume != null) {
+          sessionStartupMethod = "resume";
           const resumePayload = {
             sessionId,
             cwd: options.cwd,
@@ -2700,6 +2704,7 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
                 error.code === -32601 &&
                 initializeResult.agentCapabilities?.loadSession === true,
               () => {
+                sessionStartupMethod = "load";
                 const loadPayload = {
                   sessionId,
                   cwd: options.cwd,
@@ -2711,6 +2716,7 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
             ),
           );
         } else if (initializeResult.agentCapabilities?.loadSession === true) {
+          sessionStartupMethod = "load";
           const loadPayload = {
             sessionId,
             cwd: options.cwd,
@@ -2725,6 +2731,7 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
           });
         }
       } else {
+        sessionStartupMethod = "new";
         const createPayload = {
           cwd: options.cwd,
           mcpServers: sessionMcpServers(initializeResult),
@@ -2739,7 +2746,7 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
         sessionSetupResult = created;
       }
 
-      return { sessionId, sessionSetupResult };
+      return { sessionId, sessionSetupResult, sessionStartupMethod };
     });
 
     if (options.authenticateEagerly === true) {
@@ -2754,7 +2761,7 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
         acp.agent.authenticate(authenticatePayload),
       );
     }
-    const { sessionId, sessionSetupResult } = yield* setupSession.pipe(
+    const { sessionId, sessionSetupResult, sessionStartupMethod } = yield* setupSession.pipe(
       Effect.catchIf(
         (error) =>
           !(!isAcpAuthenticationRequired(error) || options.authenticateOnAuthRequired === false),
@@ -2769,6 +2776,7 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
       sessionId,
       initializeResult,
       sessionSetupResult,
+      sessionStartupMethod,
       modelConfigId: extractModelConfigId(sessionSetupResult),
       acceptsHttpMcpServers: acceptsHttpMcpServers(
         initializeResult,
