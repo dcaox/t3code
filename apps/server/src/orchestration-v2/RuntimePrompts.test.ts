@@ -141,21 +141,6 @@ describe("RuntimePrompts", () => {
       expect(res.warning, tc.label).toContain(tc.match);
     }
 
-    // Group-writable file rejected.
-    await NodeFSP.writeFile(promptsPath, "## human_turn\nvalid\n", { mode: 0o644 });
-    await NodeFSP.chmod(promptsPath, 0o664);
-    const groupWritable = await loadRuntimePrompts(env);
-    expect(groupWritable.source).toBe("fallback");
-    expect(groupWritable.warning).toContain("group- or world-writable");
-    await NodeFSP.chmod(promptsPath, 0o644);
-
-    // Symlink rejected (O_NOFOLLOW).
-    const linkPath = NodePath.join(dir, "runtime-prompts-link.md");
-    await NodeFSP.symlink(promptsPath, linkPath);
-    const symlinkRes = await loadRuntimePrompts({ T3CODE_RUNTIME_PROMPTS_PATH: linkPath });
-    expect(symlinkRes.source).toBe("fallback");
-    expect(symlinkRes.warning).toContain("symlink");
-
     // Relative override path rejected.
     const relativeRes = await loadRuntimePrompts({
       T3CODE_RUNTIME_PROMPTS_PATH: "./relative/runtime-prompts.md",

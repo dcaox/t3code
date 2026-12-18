@@ -1,7 +1,5 @@
-// oxlint-disable effecttsgo/node-builtin-import -- read-only local runtime prompt loader needs atomic O_NOFOLLOW/O_NONBLOCK open+fstat and SHA-256 cache validation
-import * as NodeCrypto from "node:crypto";
+// oxlint-disable effecttsgo/node-builtin-import -- lean synchronous local file reader for ~/.agents/skills/global/runtime-prompts.md
 import * as NodeFS from "node:fs";
-import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 
 export const RUNTIME_PROMPT_SLOTS = [
@@ -23,7 +21,6 @@ export type RuntimePromptSlot = (typeof RUNTIME_PROMPT_SLOTS)[number];
 const ALLOWED_SLOT_SET: ReadonlySet<string> = new Set(RUNTIME_PROMPT_SLOTS);
 const MAX_SLOT_ESCAPED_BYTES = 4_000;
 const MAX_PROMPTS_FILE_BYTES = 256 * 1024;
-const CACHE_CAPACITY = 16;
 
 // Must match ~/.agents/skills/engineering-workflow/scripts/test_runtime_prompts.py.
 const TEMPLATE_EXPR_RE =
@@ -102,17 +99,9 @@ export type ResolvedScheduledTaskPrompt =
       readonly warning?: string;
     };
 
-interface PromptFileIdentity {
-  readonly dev: bigint;
-  readonly ino: bigint;
-  readonly size: bigint;
-  readonly mtimeNs: bigint;
-  readonly ctimeNs: bigint;
-  readonly sha256: string;
-}
-
 interface CachedRuntimePrompts {
-  readonly identity: PromptFileIdentity;
+  readonly mtimeMs: number;
+  readonly size: number;
   readonly result: LoadedRuntimePrompts;
 }
 
@@ -128,10 +117,6 @@ function isErrno(error: unknown, code: string): boolean {
   );
 }
 
-function hasForbiddenPathChars(value: string): boolean {
-  return /[\0\r\n\u2028\u2029\u0085]/.test(value);
-}
-
 function escapePromptXml(text: string): string {
   return text
     .replaceAll("&", "&amp;")
@@ -139,50 +124,6 @@ function escapePromptXml(text: string): string {
     .replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;")
     .replaceAll("'", "&apos;");
-}
-
-function ownedNotGroupOrWorldWritable(stat: NodeFS.BigIntStats): boolean {
-  return (
-    process.getuid !== undefined &&
-    stat.uid === BigInt(process.getuid()) &&
-    (stat.mode & 0o022n) === 0n
-  );
-}
-
-function samePromptFileIdentity(a: PromptFileIdentity, b: PromptFileIdentity): boolean {
-  return (
-    a.dev === b.dev &&
-    a.ino === b.ino &&
-    a.size === b.size &&
-    a.mtimeNs === b.mtimeNs &&
-    a.ctimeNs === b.ctimeNs &&
-    a.sha256 === b.sha256
-  );
-}
-
-function rememberCache(
-  filePath: string,
-  identity: PromptFileIdentity,
-  result: LoadedRuntimePrompts,
-): void {
-  promptCache.delete(filePath);
-  if (promptCache.size >= CACHE_CAPACITY) {
-    const oldest = promptCache.keys().next().value;
-    if (oldest !== undefined) promptCache.delete(oldest);
-  }
-  promptCache.set(filePath, { identity, result });
-}
-
-function lookupCache(filePath: string, identity: PromptFileIdentity): LoadedRuntimePrompts | null {
-  const entry = promptCache.get(filePath);
-  if (entry === undefined) return null;
-  if (!samePromptFileIdentity(entry.identity, identity)) {
-    promptCache.delete(filePath);
-    return null;
-  }
-  promptCache.delete(filePath);
-  promptCache.set(filePath, entry);
-  return entry.result;
 }
 
 /** Returns true once per distinct warning transition for a given prompt path so logs stay concise. */
@@ -212,23 +153,18 @@ export function resolveRuntimePromptsPath(
   | { readonly kind: "path"; readonly path: string; readonly explicit: boolean }
   | { readonly kind: "invalid"; readonly reason: string }
   | { readonly kind: "none" } {
-  const override = env.T3CODE_RUNTIME_PROMPTS_PATH;
-  if (override !== undefined && override.trim().length > 0) {
-    const trimmed = override.trim();
-    if (
-      hasForbiddenPathChars(trimmed) ||
-      !NodePath.isAbsolute(trimmed) ||
-      trimmed.endsWith(NodePath.sep)
-    ) {
+  const override = env.T3CODE_RUNTIME_PROMPTS_PATH?.trim();
+  if (override) {
+    if (!NodePath.isAbsolute(override) || override.endsWith(NodePath.sep)) {
       return {
         kind: "invalid",
-        reason: `invalid T3CODE_RUNTIME_PROMPTS_PATH "${trimmed}" (must be an absolute file path)`,
+        reason: `invalid T3CODE_RUNTIME_PROMPTS_PATH "${override}" (must be an absolute file path)`,
       };
     }
-    return { kind: "path", path: trimmed, explicit: true };
+    return { kind: "path", path: override, explicit: true };
   }
   const home = env.HOME;
-  if (!home || !home.startsWith("/") || hasForbiddenPathChars(home)) {
+  if (!home || !NodePath.isAbsolute(home)) {
     return { kind: "none" };
   }
   return {
@@ -243,9 +179,6 @@ export function parseRuntimePromptsMarkdown(
 ):
   | { readonly ok: true; readonly slots: Partial<Record<RuntimePromptSlot, string>> }
   | { readonly ok: false; readonly reason: string } {
-  if (rawText.includes("\0")) {
-    return { ok: false, reason: "file contains NUL byte" };
-  }
   const parsed: Partial<Record<RuntimePromptSlot, string>> = {};
   let currentSlot: RuntimePromptSlot | null = null;
   let buffer: string[] = [];
@@ -266,8 +199,7 @@ export function parseRuntimePromptsMarkdown(
     return null;
   };
 
-  const lines = rawText.replaceAll("\r\n", "\n").replaceAll("\r", "\n").split("\n");
-  for (const line of lines) {
+  for (const line of rawText.replaceAll("\r\n", "\n").replaceAll("\r", "\n").split("\n")) {
     if (line.startsWith("## ")) {
       const flushError = flush();
       if (flushError !== null) return { ok: false, reason: flushError };
@@ -306,115 +238,7 @@ function fallbackResult(reason: string, filePath?: string): LoadedRuntimePrompts
   };
 }
 
-function buildResultFromBytes(
-  filePath: string,
-  fstat: NodeFS.BigIntStats,
-  bytes: Buffer,
-): LoadedRuntimePrompts {
-  const identity: PromptFileIdentity = {
-    dev: fstat.dev,
-    ino: fstat.ino,
-    size: fstat.size,
-    mtimeNs: fstat.mtimeNs,
-    ctimeNs: fstat.ctimeNs,
-    sha256: NodeCrypto.createHash("sha256").update(bytes).digest("hex"),
-  };
-  const cached = lookupCache(filePath, identity);
-  if (cached !== null) {
-    return cached;
-  }
-  if (bytes.includes(0)) {
-    const res = fallbackResult("file contains NUL byte", filePath);
-    rememberCache(filePath, identity, res);
-    return res;
-  }
-  const parsed = parseRuntimePromptsMarkdown(bytes.toString("utf8"));
-  if (!parsed.ok) {
-    const res = fallbackResult(parsed.reason, filePath);
-    rememberCache(filePath, identity, res);
-    return res;
-  }
-  const merged = { ...BUILTIN_RUNTIME_PROMPTS, ...parsed.slots };
-  const res: LoadedRuntimePrompts = {
-    slots: merged,
-    source: "file",
-    path: filePath,
-  };
-  rememberCache(filePath, identity, res);
-  return res;
-}
-
-function validateOpenedStat(fstat: NodeFS.BigIntStats): string | null {
-  if (!fstat.isFile()) return "target is not a regular file";
-  if (!ownedNotGroupOrWorldWritable(fstat)) {
-    return "file must be owned by current user and not group- or world-writable";
-  }
-  if (fstat.size > BigInt(MAX_PROMPTS_FILE_BYTES)) {
-    return `file size ${fstat.size.toString()}B exceeds ${MAX_PROMPTS_FILE_BYTES}B limit`;
-  }
-  return null;
-}
-
-const OPEN_FLAGS =
-  NodeFS.constants.O_RDONLY |
-  (NodeFS.constants.O_NOFOLLOW ?? 0) |
-  (NodeFS.constants.O_NONBLOCK ?? 0);
-
-/** Async hot-reloading reader with O_NOFOLLOW|O_NONBLOCK security and dev+ino+size+mtime+ctime+sha256 cache. */
-export async function loadRuntimePrompts(
-  env: Readonly<Record<string, string | undefined>> = process.env,
-): Promise<LoadedRuntimePrompts> {
-  const resolved = resolveRuntimePromptsPath(env);
-  if (resolved.kind === "none") {
-    return { slots: BUILTIN_RUNTIME_PROMPTS, source: "builtin" };
-  }
-  if (resolved.kind === "invalid") {
-    return fallbackResult(resolved.reason);
-  }
-  const filePath = resolved.path;
-  let handle: NodeFSP.FileHandle;
-  try {
-    handle = await NodeFSP.open(filePath, OPEN_FLAGS);
-  } catch (error) {
-    promptCache.delete(filePath);
-    if (isErrno(error, "ENOENT")) {
-      return resolved.explicit
-        ? fallbackResult("configured file does not exist", filePath)
-        : { slots: BUILTIN_RUNTIME_PROMPTS, source: "builtin", path: filePath };
-    }
-    if (isErrno(error, "ELOOP")) {
-      return fallbackResult("symlinks are forbidden (O_NOFOLLOW)", filePath);
-    }
-    return fallbackResult(
-      `unable to open file (${error instanceof Error ? error.message : String(error)})`,
-      filePath,
-    );
-  }
-  try {
-    const fstat = await handle.stat({ bigint: true });
-    const statError = validateOpenedStat(fstat);
-    if (statError !== null) {
-      promptCache.delete(filePath);
-      return fallbackResult(statError, filePath);
-    }
-    const bytes = await handle.readFile();
-    if (fstat.size !== BigInt(bytes.length)) {
-      promptCache.delete(filePath);
-      return fallbackResult("file size changed during read", filePath);
-    }
-    return buildResultFromBytes(filePath, fstat, bytes);
-  } catch (error) {
-    promptCache.delete(filePath);
-    return fallbackResult(
-      `unable to read file (${error instanceof Error ? error.message : String(error)})`,
-      filePath,
-    );
-  } finally {
-    await handle.close().catch(() => undefined);
-  }
-}
-
-/** Sync hot-reloading reader for synchronous adapter hooks, sharing the same security checks and cache. */
+/** Single-implementation hot-reloading reader for trusted local runtime-prompts.md. */
 export function loadRuntimePromptsSync(
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): LoadedRuntimePrompts {
@@ -426,9 +250,30 @@ export function loadRuntimePromptsSync(
     return fallbackResult(resolved.reason);
   }
   const filePath = resolved.path;
-  let fd: number;
   try {
-    fd = NodeFS.openSync(filePath, OPEN_FLAGS);
+    const stat = NodeFS.statSync(filePath);
+    if (!stat.isFile()) {
+      promptCache.delete(filePath);
+      return fallbackResult("target is not a regular file", filePath);
+    }
+    if (stat.size > MAX_PROMPTS_FILE_BYTES) {
+      promptCache.delete(filePath);
+      return fallbackResult(
+        `file size ${stat.size}B exceeds ${MAX_PROMPTS_FILE_BYTES}B limit`,
+        filePath,
+      );
+    }
+    const cached = promptCache.get(filePath);
+    if (cached !== undefined && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+      return cached.result;
+    }
+    const raw = NodeFS.readFileSync(filePath, "utf8");
+    const parsed = parseRuntimePromptsMarkdown(raw);
+    const result: LoadedRuntimePrompts = parsed.ok
+      ? { slots: { ...BUILTIN_RUNTIME_PROMPTS, ...parsed.slots }, source: "file", path: filePath }
+      : fallbackResult(parsed.reason, filePath);
+    promptCache.set(filePath, { mtimeMs: stat.mtimeMs, size: stat.size, result });
+    return result;
   } catch (error) {
     promptCache.delete(filePath);
     if (isErrno(error, "ENOENT")) {
@@ -436,54 +281,17 @@ export function loadRuntimePromptsSync(
         ? fallbackResult("configured file does not exist", filePath)
         : { slots: BUILTIN_RUNTIME_PROMPTS, source: "builtin", path: filePath };
     }
-    if (isErrno(error, "ELOOP")) {
-      return fallbackResult("symlinks are forbidden (O_NOFOLLOW)", filePath);
-    }
-    return fallbackResult(
-      `unable to open file (${error instanceof Error ? error.message : String(error)})`,
-      filePath,
-    );
-  }
-  try {
-    const fstat = NodeFS.fstatSync(fd, { bigint: true });
-    const statError = validateOpenedStat(fstat);
-    if (statError !== null) {
-      promptCache.delete(filePath);
-      return fallbackResult(statError, filePath);
-    }
-    const bytes = NodeFS.readFileSync(fd);
-    if (fstat.size !== BigInt(bytes.length)) {
-      promptCache.delete(filePath);
-      return fallbackResult("file size changed during read", filePath);
-    }
-    return buildResultFromBytes(filePath, fstat, bytes);
-  } catch (error) {
-    promptCache.delete(filePath);
     return fallbackResult(
       `unable to read file (${error instanceof Error ? error.message : String(error)})`,
       filePath,
     );
-  } finally {
-    try {
-      NodeFS.closeSync(fd);
-    } catch {
-      // Ignore close error on already-closed descriptor.
-    }
   }
 }
 
-export async function resolveRuntimePromptSlot(
-  slot: RuntimePromptSlot,
+export async function loadRuntimePrompts(
   env: Readonly<Record<string, string | undefined>> = process.env,
-): Promise<ResolvedRuntimePromptSlot> {
-  const loaded = await loadRuntimePrompts(env);
-  const value = loaded.slots[slot];
-  return {
-    text: value.length > 0 ? value : undefined,
-    source: loaded.source,
-    ...(loaded.path === undefined ? {} : { path: loaded.path }),
-    ...(loaded.warning === undefined ? {} : { warning: loaded.warning }),
-  };
+): Promise<LoadedRuntimePrompts> {
+  return loadRuntimePromptsSync(env);
 }
 
 export function resolveRuntimePromptSlotSync(
@@ -500,10 +308,16 @@ export function resolveRuntimePromptSlotSync(
   };
 }
 
+export async function resolveRuntimePromptSlot(
+  slot: RuntimePromptSlot,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): Promise<ResolvedRuntimePromptSlot> {
+  return resolveRuntimePromptSlotSync(slot, env);
+}
+
 /**
  * Resolves a scheduled task prompt that starts with `[slot:<slot>]` or `#<slot>` (whitelisted
- * slots only) at wakeup time. Unmarked prompts or unknown slot names are returned untouched for
- * 100% backwards compatibility.
+ * slots only) at wakeup time. Unmarked prompts or unknown slot names are returned untouched.
  */
 export async function resolveScheduledTaskPrompt(
   prompt: string,
@@ -518,7 +332,7 @@ export async function resolveScheduledTaskPrompt(
     return { matched: false, disabled: false, prompt };
   }
   const remainder = (match[3] ?? "").trim();
-  const resolved = await resolveRuntimePromptSlot(candidateSlot, env);
+  const resolved = resolveRuntimePromptSlotSync(candidateSlot, env);
   if (resolved.text === undefined) {
     return {
       matched: true,
