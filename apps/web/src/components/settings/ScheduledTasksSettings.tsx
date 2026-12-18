@@ -113,7 +113,6 @@ import {
   webhookDeliveryLabel,
   defaultScheduledTaskProjectId,
   matchesScheduledTaskScope,
-  resolveScheduledTaskRunDisplay,
   scheduleFromDraft,
   scheduleLabel,
   scheduledTaskDefaultModel,
@@ -121,7 +120,6 @@ import {
   taskToDraft,
   unbindDraftFromThread,
   type DraftState,
-  type ScheduledTaskRunDisplayTone,
   type ScheduleMode,
   type WorkspaceMode,
 } from "./scheduledTasksSettings.logic";
@@ -401,10 +399,17 @@ function deliveryOutcomeVariant(outcome: string) {
   return "outline";
 }
 
-function statusBadgeVariant(tone: ScheduledTaskRunDisplayTone) {
-  if (tone === "error") return "error";
-  if (tone === "warning") return "warning";
-  if (tone === "info") return "info";
+const RUN_STATUS_LABELS: Record<ScheduledTask["lastRunStatus"], string | Msg> = {
+  never: msg("Never run"),
+  running: msg({ context: "scheduled task run status" })`Running`,
+  succeeded: msg("Succeeded"),
+  failed: msg({ context: "scheduled task run status" })`Failed`,
+};
+
+function statusVariant(status: ScheduledTask["lastRunStatus"]) {
+  if (status === "failed") return "error";
+  if (status === "succeeded") return "success";
+  if (status === "running") return "info";
   return "outline";
 }
 
@@ -933,13 +938,6 @@ function ScheduledTaskRow({
   const [busy, setBusy] = useState(false);
   const [deliveriesOpen, setDeliveriesOpen] = useState(false);
   const isWebhook = task.schedule.type === "webhook";
-  const boundThreadRef =
-    task.threadId !== null && scheduledTaskThreadMode(task) !== "new_thread"
-      ? scopeThreadRef(environmentId, task.threadId)
-      : null;
-  const boundThreadShell = useQuietThreadShell(boundThreadRef);
-  const runDisplay = resolveScheduledTaskRunDisplay(task, boundThreadShell, messages);
-  const hasGateScript = Boolean(task.gateScript?.trim());
   const toggle = useAtomCommand(serverEnvironment.setScheduledTaskEnabled, {
     label: "scheduled task enabled",
   });
@@ -1006,42 +1004,13 @@ function ScheduledTaskRow({
               gt`Not scheduled`
             )}
           </span>
-          {runDisplay.dispatch.kind !== "never" ? (
-            runDisplay.dispatch.detail !== null &&
-            runDisplay.dispatch.detail !== task.lastRunError ? (
-              <SharedTooltipTrigger
-                render={<Badge variant={statusBadgeVariant(runDisplay.dispatch.tone)} />}
-                label={runDisplay.dispatch.detail}
-              >
-                {runDisplay.dispatch.label}
-              </SharedTooltipTrigger>
-            ) : (
-              <Badge variant={statusBadgeVariant(runDisplay.dispatch.tone)}>
-                {runDisplay.dispatch.label}
-              </Badge>
-            )
+          {task.lastRunStatus !== "never" ? (
+            <Badge variant={statusVariant(task.lastRunStatus)}>
+              {messages(RUN_STATUS_LABELS[task.lastRunStatus])}
+            </Badge>
           ) : null}
-          {runDisplay.dispatch.kind === "dispatched" && task.lastRunAt !== null ? (
-            <span>
-              <T>
-                Last dispatched <ScheduledRelativeLabel value={task.lastRunAt} />
-              </T>
-            </span>
-          ) : null}
-          {runDisplay.boundThread !== null ? (
-            <SharedTooltipTrigger
-              render={<Badge variant={statusBadgeVariant(runDisplay.boundThread.tone)} />}
-              label={runDisplay.boundThread.detail}
-            >
-              {runDisplay.boundThread.label}
-            </SharedTooltipTrigger>
-          ) : null}
-          {hasGateScript ? <Badge variant="outline">{gt`Gate script`}</Badge> : null}
-          {boundThreadRef !== null ? (
-            <ScheduledTaskThreadLink
-              threadRef={boundThreadRef}
-              title={boundThreadShell?.title.trim()}
-            />
+          {task.threadId !== null && scheduledTaskThreadMode(task) !== "new_thread" ? (
+            <ScheduledTaskThreadLink environmentId={environmentId} threadId={task.threadId} />
           ) : null}
           {task.lastRunError ? <span className="text-destructive">{task.lastRunError}</span> : null}
         </div>
@@ -1104,17 +1073,19 @@ function ScheduledTaskRow({
 }
 
 function ScheduledTaskThreadLink({
-  threadRef,
-  title,
+  environmentId,
+  threadId,
 }: {
-  readonly threadRef: ReturnType<typeof scopeThreadRef>;
-  readonly title: string | undefined;
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
 }) {
   const gt = useGT();
+  const ref = scopeThreadRef(environmentId, threadId);
+  const title = useQuietThreadShell(ref)?.title.trim();
   return (
     <Link
       to="/$environmentId/$threadId"
-      params={buildThreadRouteParams(threadRef)}
+      params={buildThreadRouteParams(ref)}
       className="max-w-64 truncate underline underline-offset-2 hover:text-foreground"
     >
       {title || gt`Open thread`}

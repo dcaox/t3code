@@ -1,17 +1,10 @@
 import { assert, describe, it } from "@effect/vitest";
-import {
-  OrchestrationV2ProviderFailure,
-  RunId,
-  ThreadId,
-  type OrchestrationV2DomainEvent,
-} from "@t3tools/contracts";
-import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
+import { RunId, ThreadId, type OrchestrationV2DomainEvent } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
-import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
@@ -110,43 +103,5 @@ describe("limitRecoveryCommand arming", () => {
     const thread = failedThread(6 * HOUR_MS, HOUR_MS);
     const arm = limitRecoveryCommand(thread, true, nowMs);
     assert.equal(arm?.type, "thread.metadata.update");
-  });
-
-  it("blocks Tier C arming and preserves autoResumeEligible=false across schema roundtrip while keeping historical records eligible", () => {
-    const blocked = { ...failedThread(6 * HOUR_MS, -60_000), autoResumeEligible: false };
-    assert.isNull(limitRecoveryCommand(blocked, true, nowMs));
-    assert.isNull(limitRecoveryCommand(blocked, true, nowMs, true));
-
-    const historical = failedThread(6 * HOUR_MS, -60_000);
-    assert.equal(limitRecoveryCommand(historical, true, nowMs)?.type, "thread.metadata.update");
-
-    const failure = makeProviderFailure({
-      class: "usage_limit",
-      message: "Exhausted short retries",
-      code: "RATE_LIMIT_EXCEEDED",
-      retryable: true,
-      resetAt: DateTime.formatIso(DateTime.makeUnsafe(nowMs + 60_000)),
-      autoResumeEligible: false,
-    });
-    const encoded = Schema.encodeUnknownSync(Schema.fromJsonString(OrchestrationV2ProviderFailure))(
-      failure,
-    );
-    const decoded = Schema.decodeUnknownSync(Schema.fromJsonString(OrchestrationV2ProviderFailure))(
-      encoded,
-    );
-    assert.equal(decoded.autoResumeEligible, false);
-
-    const legacyDecoded = Schema.decodeUnknownSync(
-      Schema.fromJsonString(OrchestrationV2ProviderFailure),
-    )(
-      JSON.stringify({
-        class: "usage_limit",
-        message: "Legacy limit",
-        code: "QUOTA_EXHAUSTED",
-        retryable: true,
-        resetAt: DateTime.formatIso(DateTime.makeUnsafe(nowMs + 60_000)),
-      }),
-    );
-    assert.isUndefined(legacyDecoded.autoResumeEligible);
   });
 });

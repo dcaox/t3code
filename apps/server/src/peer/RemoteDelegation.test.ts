@@ -1,4 +1,6 @@
 import * as DocumentText from "../provider/DocumentText.ts";
+import { taskPrompt } from "../mcp/delegatedTaskModes.ts";
+import { resolveRuntimePromptSlotSync } from "../orchestration-v2/RuntimePrompts.ts";
 import { NodeHttpServer } from "@effect/platform-node";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -1561,9 +1563,9 @@ it.effect("a task's result is its own run's whole last reply, not a later run's"
       });
       expect(result.isError, JSON.stringify(result.content)).toBe(false);
       const { taskId } = result.structuredContent as { taskId: NodeId };
-      // The role reaches the thread there, as it does a child here.
+      // The role reaches the thread there, as it does a child here (hot-reloaded review_init).
       expect(yield* Ref.get(thread.message)).toBe(
-        "Act as the review sub-agent for this task.\n\nReview the diff.",
+        taskPrompt({ task: "Review the diff.", role: "review" }),
       );
 
       // A reply longer than one read, then a later run's reply on the same thread.
@@ -2166,7 +2168,12 @@ it.effect("stopping the parent stops follow-up work on a task there that has its
       });
       expect(sent.isError, JSON.stringify(sent.content)).toBe(false);
       const followUpId = (sent.structuredContent as { taskId: NodeId }).taskId;
-      expect(yield* Ref.get(thread.sent)).toEqual(["Now run the slow suite too."]);
+      const writerRevision = resolveRuntimePromptSlotSync("writer_revision").text;
+      expect(yield* Ref.get(thread.sent)).toEqual([
+        writerRevision === undefined
+          ? "Now run the slow suite too."
+          : `${writerRevision}\n\nNow run the slow suite too.`,
+      ]);
       expect(yield* Ref.get(thread.interrupted)).toBe(0);
 
       yield* a.threads.stopDelegatedTasks({
@@ -2637,4 +2644,69 @@ it.effect("a task cancelled while the box is unreachable is stopped there after 
       expect(yield* taskResult(after, delegated.taskId)).toMatchObject({ status: "cancelled" });
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "prepends review_followup on remote review child steers and follow-ups while keeping writer_revision for writers",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const reviewThread = yield* makeBoxThread;
+        const b = yield* serveBox(reviewThread);
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const a = yield* makeLaptop(database, offers);
+        yield* a.remote.start();
+        yield* linkTo(a.links, b, "full-access");
+        yield* seedParent(a);
+
+        // Delegate with role="review" to the linked machine.
+        const reviewCall = yield* a.call("delegate_task", {
+          task: "Review the patch",
+          role: "review",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: ProviderInstanceId.make("codex"),
+            model: "gpt-6.3-astra",
+          },
+        });
+        expect(reviewCall.isError, JSON.stringify(reviewCall.content)).toBe(false);
+        const reviewTaskId = (reviewCall.structuredContent as { taskId: NodeId }).taskId;
+        const parentSubagents = (yield* a.threads.getThreadRecords(parentThreadId, ["subagents"]))
+          .subagents;
+        const remoteReview = parentSubagents.find((task) => task.id === reviewTaskId);
+        expect(remoteReview?.role).toBe("review");
+        const remoteReviewThreadId = remoteReview!.remoteChild!.threadId;
+
+        // 1. Mid-run steer while review is still running -> receives review_followup.
+        const steer = yield* a.call("t3_thread_send", {
+          environmentId: box.environmentId,
+          threadId: remoteReviewThreadId,
+          message: "Also verify reconnect timeout.",
+        });
+        expect(steer.isError, JSON.stringify(steer.content)).toBe(false);
+
+        // 2. Post-completion follow-up -> also receives review_followup.
+        yield* Ref.set(reviewThread.reply, "Looks solid.");
+        yield* Ref.set(reviewThread.status, "completed");
+        yield* Deferred.succeed(reviewThread.finished, undefined);
+        expect(yield* taskResult(a, reviewTaskId)).toMatchObject({ status: "completed" });
+        const followUp = yield* a.call("t3_thread_send", {
+          environmentId: box.environmentId,
+          threadId: remoteReviewThreadId,
+          message: "Recheck the fix.",
+        });
+        expect(followUp.isError, JSON.stringify(followUp.content)).toBe(false);
+
+        const reviewFollowup = resolveRuntimePromptSlotSync("review_followup").text;
+        const expected = (msg: string) =>
+          reviewFollowup === undefined ? msg : `${reviewFollowup}\n\n${msg}`;
+        expect(yield* Ref.get(reviewThread.sent)).toEqual([
+          expected("Also verify reconnect timeout."),
+          expected("Recheck the fix."),
+        ]);
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

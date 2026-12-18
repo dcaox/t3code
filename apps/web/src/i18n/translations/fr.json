@@ -16022,16 +16022,7 @@
   "e05df18a60c4310e": "Politique partagée",
   "1a242d5421628927": "Détermine si le travail en arrière-plan peut s’exécuter après le déclenchement d’un intervalle abonné.",
   "77fdf9a4e5c0285d": "Actualiser l’état des branches distantes en arrière-plan.",
-  "f611fca39aa67e8f": [
-    [
-      "count",
-      "plural",
-      {
-        "one": "seconde",
-        "other": "secondes"
-      }
-    ]
-  ],
+  "f611fca39aa67e8f": [["count", "plural", { "one": "seconde", "other": "secondes" }]],
   "ec045fc4902f8611": "Intervalle de santé des fournisseurs",
   "bae66b38e31db722": "Actualise la disponibilité, les versions et l’état d’authentification des fournisseurs. Les mises à jour du catalogue de modèles suivent les vérifications de mise à jour des fournisseurs.",
   "4105164e21ea3baf": "Moniteur d’alimentation de l’hôte",
@@ -18744,6 +18735,8 @@
   "6a7f69bef2f46ade": ["dans ", ["hours"], " h"],
   "1f2255cd761b5a11": ["dans ", ["days"], " j"],
   "c234d189cb320d47": "Jamais exécutée",
+  "fc52382a95ac165d": "En cours",
+  "5ff891d376a6312e": "Réussie",
   "3151fa577f0a6433": "Échec",
   "dd23ffb4bc888868": "L’API Presse-papiers n’est pas disponible pour copier l’URL du webhook.",
   "8a239b0b1a372440": "Impossible de copier l’URL du webhook dans le presse-papiers.",
@@ -23535,77 +23528,5 @@
   "020d18c320e5dd3f": "Descendre",
   "f706aecb14cff5d5": ["Entrée : ", ["tokens"], ", ", ["cached"], " en cache"],
   "4dfea773d58f15a8": ["Entrée : ", ["tokens"]],
-  "a9de1f058a7e1f55": ["Sortie : ", ["tokens"]],
-  "1f4dedab7e6dbb2e": "Afficher dans la liste",
-  "112a9a916ba14122": "Masquer de la liste",
-  "f53a5a961934f9b4": [
-    [
-      "count",
-      "plural",
-      {
-        "one": ["Masquer ", ["count"], " agent terminé"],
-        "other": ["Masquer ", ["count"], " agents terminés"]
-      }
-    ]
-  ],
-  "f5b17663fa240d6b": "Agents masqués",
-  "801c679f70f17d37": "Afficher tous les agents masqués",
-  "96ba5d3b39cba03a": "Afficher tous les agents masqués",
-  "f36a77e3be9cd2ea": "Tous les sous-agents sont masqués de cette liste",
-  "ac7a2928d93eef93": "Agents masqués",
-  "09fc3237c10900f5": "Masquer les terminés",
-  "53850ba1eed411cd": "Script de contrôle",
-  "9ff21ec4814dfa6c": "Envoyé",
-  "8af6c0fc6a33babf": "Envoi accepté ; l’état du fil lié est indisponible.",
-  "b76b112caf9385e5": [
-    "Dernier envoi ",
-    {
-      "t": "ScheduledRelativeLabel",
-      "i": 1
-    }
-  ],
-  "7fcf45a0b2ab2969": "Fil : approbation requise",
-  "bdf4fa318c7ac2be": "Le fil lié attend actuellement une approbation.",
-  "0c2fad637f72c5de": "Fil : réponse requise",
-  "2c8169b86689118e": "Le fil lié attend actuellement une réponse.",
-  "1a1d93c88dd2cac3": "Fil en file d’attente",
-  "c6a42ce0e1b8c304": "Le fil lié a actuellement une exécution en file d’attente.",
-  "a0f1e02df60812c3": "Fil en attente",
-  "b84094ed3a31f939": "Le fil lié attend actuellement un travail en cours.",
-  "92444e8afb90884d": "Fil en cours",
-  "990da2b66e1f94fc": "Le fil lié est actuellement en cours d’exécution.",
-  "08c0caca7c9d921f": [
-    [
-      "count",
-      "plural",
-      {
-        "one": ["Fil : ", ["count"], " tâche en arrière-plan"],
-        "other": ["Fil : ", ["count"], " tâches en arrière-plan"]
-      }
-    ]
-  ],
-  "78681a90a20b4b4c": "Le fil lié a actuellement des tâches en arrière-plan en attente.",
-  "0fb3531a1e107b56": [
-    [
-      "count",
-      "plural",
-      {
-        "one": ["Fil : ", ["count"], " sous-agent en cours"],
-        "other": ["Fil : ", ["count"], " sous-agents en cours"]
-      }
-    ]
-  ],
-  "dc89a5a458bb5baf": "Le fil lié a actuellement des sous-agents en cours d’exécution.",
-  "cfa637ccd9703bfe": "Fil : travail distant actif",
-  "fa532c0d37c38bba": "Le fil lié a encore un travail distant actif.",
-  "955b7697fc116f28": "Dernier tour du fil échoué",
-  "f13665892b6c0720": "Le dernier tour visible du fil lié a échoué.",
-  "c9d47dccfb63de3d": "Dernier tour du fil interrompu",
-  "5b16be026538d7bf": "Le dernier tour visible du fil lié a été interrompu.",
-  "a027d45a7b33b8fb": "Dernier tour du fil annulé",
-  "4c12cc004416e3f7": "Le dernier tour visible du fil lié a été annulé.",
-  "04c792e0088784a9": "Envoi en cours",
-  "6146e2e81d4788d8": "Envoi accepté ; ouvrez le fil cible pour vérifier l’état d’exécution.",
-  "e48664b32aea7f07": "Envoi accepté ; ouvrez le fil lié pour vérifier s’il est terminé.",
-  "8b9d5869c779e12d": "Envoi vers le fil cible."
+  "a9de1f058a7e1f55": ["Sortie : ", ["tokens"]]
 }

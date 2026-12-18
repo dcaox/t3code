@@ -52,6 +52,8 @@ import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import { subagentThreadTitle } from "@t3tools/provider-core/server/subagentProjection";
+import { taskPrompt } from "./delegatedTaskModes.ts";
 import * as McpHttpServer from "./McpHttpServer.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
@@ -105,10 +107,17 @@ const readDelegatedTaskStatusTranscript = Effect.fn("readDelegatedTaskStatusTran
   function* (followupResult: string) {
     const fs = yield* FileSystem.FileSystem;
     const text = yield* fs.readFileString(NodeURL.fileURLToPath(delegatedTaskStatusTranscriptFile));
+    const expectedDelegatedPrompt = taskPrompt({ task: delegatedPrompt });
+    const expectedChildTitle = subagentThreadTitle({
+      parentTitle: "MCP replay parent",
+      prompt: expectedDelegatedPrompt,
+      ordinal: 1,
+    });
     // The recording names the parent, then the child, after the fixture's titles; this test's differ.
-    const threadNames = ["MCP replay parent", delegatedPrompt];
+    const threadNames = ["MCP replay parent", expectedChildTitle];
     const transcript = yield* decodeProviderReplayNdjson(
       text
+        .replaceAll(delegatedPrompt, JSON.stringify(expectedDelegatedPrompt).slice(1, -1))
         .replaceAll(queuedFollowupResult, followupResult)
         .replace(
           /"name":"Replay fixture: delegated_task_status"/g,

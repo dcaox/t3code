@@ -31,6 +31,7 @@ type Prompt = Pick<
     ProviderAdapter.ProviderAdapterV2TurnInput["providerThread"],
     "pendingBackgroundTasks"
   >;
+  readonly runOrdinal?: number;
   readonly inlineContextLength?: number;
   readonly resume?: boolean;
 };
@@ -57,6 +58,7 @@ const CODEX_SINGLE_NOTE_MAX_BYTES = 4000;
 const ANCHOR_KEY_PREFIX = "t3_current_task_";
 const SIGNAL_KEY = "t3_task_signal";
 const HUMAN_TURN_KEY = "t3_human_turn";
+const RUNTIME_EVENT_KEY = "t3_runtime_event";
 const REVIEW_PARENT_USER_KEY_PREFIX = "t3_review_parent_user_";
 const REVIEW_PARENT_USER_MAX_BYTES = 8000;
 const REVIEW_PARENT_USER_RECENT_COUNT = 4;
@@ -561,20 +563,54 @@ export function makeLongTaskContext(
       );
     }
 
-    const unavailable = () =>
+    const unavailable = (prefixNotes: ReadonlyArray<Note> = []) =>
       observed.has(id)
-        ? attach(
-            signalNotes(
+        ? attach([
+            ...prefixNotes,
+            ...signalNotes(
               "上次的长任务约束快照已无法确认。旧的 t3_current_task_* 约束与授权均视为失效，不要沿用旧授权，回到任务根核对当前范围。",
-              MCP_APP_MODEL_CONTEXT_MAX_BYTES,
+              Math.max(
+                0,
+                MCP_APP_MODEL_CONTEXT_MAX_BYTES -
+                  prefixNotes.reduce((sum, note) => sum + Buffer.byteLength(note.text), 0),
+              ),
             ),
-          )
-        : input;
+          ])
+        : attach(prefixNotes);
 
     // Non-direct-human turns (child callbacks, scheduled patrols, delegated owners, formal reviewers).
+    let resolvedEventNotes: ReadonlyArray<Note> = [];
     return Effect.gen(function* () {
       const thread = yield* store.getThread(id);
       if (!isLocallyIsolatedThread(thread, id)) return input;
+
+      // Hot-reloaded collaboration event slots fire BEFORE meta.md binding checks so unbound
+      // threads still receive callback_milestone / review_followup / writer_revision.
+      const isCallbackMilestone = input.message.delegatedCompletion === true;
+      const isInitialDelegatedTurn =
+        thread.lineage.relationshipToParent === "subagent" && input.runOrdinal === 1;
+      const isAgentFollowup =
+        !isCallbackMilestone && input.message.senderThreadId != null && !isInitialDelegatedTurn;
+      const eventSlot: RuntimePromptSlot | undefined = isCallbackMilestone
+        ? "callback_milestone"
+        : isAgentFollowup
+          ? thread.delegatedRole === "review"
+            ? "review_followup"
+            : "writer_revision"
+          : undefined;
+      const eventSlotResult = eventSlot === undefined ? undefined : yield* loadSlot(eventSlot);
+      const eventNotes: ReadonlyArray<Note> =
+        eventSlotResult?.text === undefined
+          ? []
+          : [
+              {
+                key: RUNTIME_EVENT_KEY,
+                text: escapeNoteXml(eventSlotResult.text),
+                delivery: "current",
+              },
+            ];
+      resolvedEventNotes = eventNotes;
+      const eventBytes = eventNotes.reduce((sum, note) => sum + Buffer.byteLength(note.text), 0);
 
       // Slice 3: Formal `role="review"` threads — unblock reviewer binding, resolve bound root
       // coordinator via verified 1-2 hop lineage, and inject unedited direct human messages in a
@@ -582,27 +618,52 @@ export function makeLongTaskContext(
       if (thread.delegatedRole === "review") {
         const resolved = yield* resolveBoundForFormalReview(thread);
         if (resolved.kind === "ambiguous") {
-          return attach(
-            signalNotes(
+          return attach([
+            ...eventNotes,
+            ...signalNotes(
               "本机有多个活跃任务登记了该会话。先澄清归属，不能混用约束或授权。",
-              MCP_APP_MODEL_CONTEXT_MAX_BYTES,
+              Math.max(0, MCP_APP_MODEL_CONTEXT_MAX_BYTES - eventBytes),
             ),
-          );
+          ]);
         }
         if (resolved.kind === "none") {
+          let unboundSignals: ReadonlyArray<Note> = [];
           if (observed.has(id)) {
             observed.delete(id);
-            return attach(
-              signalNotes(
-                "该会话已不再绑定原长任务（或原任务已结束/解绑）。旧的 t3_current_task_* 约束与授权均已失效，不要沿用旧范围；如需继续请重新核对当前任务根。",
-                MCP_APP_MODEL_CONTEXT_MAX_BYTES,
-              ),
+            unboundSignals = signalNotes(
+              "该会话已不再绑定原长任务（或原任务已结束/解绑）。旧的 t3_current_task_* 约束与授权均已失效，不要沿用旧范围；如需继续请重新核对当前任务根。",
+              Math.max(0, MCP_APP_MODEL_CONTEXT_MAX_BYTES - eventBytes),
             );
           }
-          return input;
+          const usedSignalBytes = unboundSignals.reduce(
+            (sum, note) => sum + Buffer.byteLength(note.text),
+            0,
+          );
+          const remainingBytes = Math.max(
+            0,
+            MCP_APP_MODEL_CONTEXT_MAX_BYTES - eventBytes - usedSignalBytes,
+          );
+          let parentUserNotes: ReadonlyArray<Note> = [];
+          if (store.listDirectHumanMessages !== undefined && remainingBytes > 0) {
+            const ancestors = yield* resolveVerifiedAncestorsWithinTwoHops({ store, thread });
+            for (const ancestor of ancestors) {
+              const parentMessages = yield* store
+                .listDirectHumanMessages(ancestor.id)
+                .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<DirectHumanThreadMessage>));
+              if (parentMessages.length > 0) {
+                parentUserNotes = formatReviewerParentUserMessages(
+                  ancestor.id,
+                  parentMessages,
+                  Math.min(REVIEW_PARENT_USER_MAX_BYTES, remainingBytes),
+                ).notes;
+                break;
+              }
+            }
+          }
+          return attach([...eventNotes, ...unboundSignals, ...parentUserNotes]);
         }
         if (resolved.kind !== "bound") {
-          return unavailable();
+          return unavailable(eventNotes);
         }
         const snapshot = resolved.snapshot;
         const anchorText = [
@@ -610,7 +671,15 @@ export function makeLongTaskContext(
           snapshot.text,
         ].join("\n");
         const anchor = taskSnapshotNotes(anchorText, "anchor");
-        let remainingBytes = Math.max(0, MCP_APP_MODEL_CONTEXT_MAX_BYTES - anchor.usedBytes);
+        const fitEventNotes =
+          eventBytes <= Math.max(0, MCP_APP_MODEL_CONTEXT_MAX_BYTES - anchor.usedBytes)
+            ? eventNotes
+            : [];
+        const usedEventBytes = fitEventNotes.length === 0 ? 0 : eventBytes;
+        let remainingBytes = Math.max(
+          0,
+          MCP_APP_MODEL_CONTEXT_MAX_BYTES - anchor.usedBytes - usedEventBytes,
+        );
 
         let parentUserNotes: ReadonlyArray<Note> = [];
         if (
@@ -636,7 +705,7 @@ export function makeLongTaskContext(
           version: anchorVersion,
           anchorChunkCount: anchor.notes.length,
         });
-        return attach([...anchor.notes, ...parentUserNotes]);
+        return attach([...anchor.notes, ...fitEventNotes, ...parentUserNotes]);
       }
 
       const result = yield* Effect.tryPromise({
@@ -644,27 +713,29 @@ export function makeLongTaskContext(
         catch: () => "task-snapshot-unavailable" as const,
       });
       if (result.status === "ambiguous") {
-        return attach(
-          signalNotes(
+        return attach([
+          ...eventNotes,
+          ...signalNotes(
             "本机有多个活跃任务登记了该会话。先澄清归属，不能混用约束或授权。",
-            MCP_APP_MODEL_CONTEXT_MAX_BYTES,
+            Math.max(0, MCP_APP_MODEL_CONTEXT_MAX_BYTES - eventBytes),
           ),
-        );
+        ]);
       }
       if (result.status !== "bound") {
         if (result.status === "none") {
           if (observed.has(id)) {
             observed.delete(id);
-            return attach(
-              signalNotes(
+            return attach([
+              ...eventNotes,
+              ...signalNotes(
                 "该会话已不再绑定原长任务（或原任务已结束/解绑）。旧的 t3_current_task_* 约束与授权均已失效，不要沿用旧范围；如需继续请重新核对当前任务根。",
-                MCP_APP_MODEL_CONTEXT_MAX_BYTES,
+                Math.max(0, MCP_APP_MODEL_CONTEXT_MAX_BYTES - eventBytes),
               ),
-            );
+            ]);
           }
-          return input;
+          return attach(eventNotes);
         }
-        return unavailable();
+        return unavailable(eventNotes);
       }
       const snapshot = result;
       const previous = observed.get(id);
@@ -679,7 +750,15 @@ export function makeLongTaskContext(
         snapshot.text,
       ].join("\n");
       const anchor = taskSnapshotNotes(anchorText, "anchor");
-      const remainingBytes = Math.max(0, MCP_APP_MODEL_CONTEXT_MAX_BYTES - anchor.usedBytes);
+      const fitEventNotes =
+        eventBytes <= Math.max(0, MCP_APP_MODEL_CONTEXT_MAX_BYTES - anchor.usedBytes)
+          ? eventNotes
+          : [];
+      const usedEventBytes = fitEventNotes.length === 0 ? 0 : eventBytes;
+      const remainingBytes = Math.max(
+        0,
+        MCP_APP_MODEL_CONTEXT_MAX_BYTES - anchor.usedBytes - usedEventBytes,
+      );
 
       const parent = thread.lineage.parentThreadId;
       const upstream =
@@ -746,8 +825,8 @@ export function makeLongTaskContext(
         version: anchorVersion,
         anchorChunkCount: anchor.notes.length,
       });
-      return attach([...anchor.notes, ...signals]);
-    }).pipe(Effect.orElseSucceed(unavailable));
+      return attach([...anchor.notes, ...fitEventNotes, ...signals]);
+    }).pipe(Effect.orElseSucceed(() => unavailable(resolvedEventNotes)));
   };
   return prepare;
 }

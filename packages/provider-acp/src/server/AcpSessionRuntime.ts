@@ -124,8 +124,6 @@ export interface AcpSessionRuntimeOptions {
   readonly ownDescendantProcessGroups?: boolean;
   readonly processGroupPlatform?: NodeJS.Platform;
   readonly processGroupTerminationGrace?: Duration.Input;
-  /** Optional long-lived scope for OS child-exit monitoring so closing runtimeScope does not interrupt it. */
-  readonly processExitWatcherScope?: Scope.Scope;
   readonly windowsProcessTreeTerminator?: (
     pid: number,
   ) => Effect.Effect<void, AcpProcessGroupTerminationError>;
@@ -498,9 +496,6 @@ const withWallClock = <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A
 
 function terminateLinuxCgroupLease(
   lease: AcpLinuxCgroupLease,
-  options?: {
-    readonly onConfirmedEmptyAndRemoved?: () => void;
-  },
 ): Effect.Effect<void, AcpProcessGroupTerminationError> {
   const failure = (name: string, cause: unknown) =>
     new AcpProcessGroupTerminationError({
@@ -509,26 +504,14 @@ function terminateLinuxCgroupLease(
     });
   return Effect.gen(function* () {
     let lastRemovalFailure: { readonly cause: unknown } | null = null;
-    let observedPopulatedFalse = false;
-    const finishIfRemoved = () => {
-      if (observedPopulatedFalse) {
-        options?.onConfirmedEmptyAndRemoved?.();
-      }
-    };
     for (let attempt = 0; attempt < 200; attempt += 1) {
-      if (!lease.exists()) {
-        finishIfRemoved();
-        return;
-      }
+      if (!lease.exists()) return;
       const killed = Result.try(() => lease.kill());
       if (Result.isFailure(killed)) {
         const cause = killed.failure;
         const code = (cause as NodeJS.ErrnoException | undefined)?.code;
         if (code !== "ENOENT") return yield* failure("kill", cause);
-        if (!lease.exists()) {
-          finishIfRemoved();
-          return;
-        }
+        if (!lease.exists()) return;
         yield* Effect.sleep("10 millis");
         continue;
       }
@@ -536,10 +519,7 @@ function terminateLinuxCgroupLease(
       if (Result.isFailure(populated)) {
         const cause = populated.failure;
         const code = (cause as NodeJS.ErrnoException | undefined)?.code;
-        if (code === "ENOENT" && !lease.exists()) {
-          finishIfRemoved();
-          return;
-        }
+        if (code === "ENOENT" && !lease.exists()) return;
         if (code === "ENOENT") {
           yield* Effect.sleep("10 millis");
           continue;
@@ -547,20 +527,15 @@ function terminateLinuxCgroupLease(
         return yield* failure("read state for", cause);
       }
       if (populated.success) {
-        observedPopulatedFalse = false;
         lastRemovalFailure = null;
         yield* Effect.sleep("10 millis");
         continue;
       }
-      observedPopulatedFalse = true;
       const removed = Result.try(() => lease.remove());
       if (Result.isFailure(removed)) {
         const cause = removed.failure;
         const code = (cause as NodeJS.ErrnoException | undefined)?.code;
-        if (code === "ENOENT" && !lease.exists()) {
-          finishIfRemoved();
-          return;
-        }
+        if (code === "ENOENT" && !lease.exists()) return;
         if (code !== "EBUSY" && code !== "ENOTEMPTY" && code !== "ENOENT") {
           return yield* failure("remove", cause);
         }
@@ -568,10 +543,7 @@ function terminateLinuxCgroupLease(
       } else {
         lastRemovalFailure = null;
       }
-      if (!lease.exists()) {
-        finishIfRemoved();
-        return;
-      }
+      if (!lease.exists()) return;
       yield* Effect.sleep("10 millis");
     }
     if (lastRemovalFailure !== null) {
@@ -1148,7 +1120,6 @@ export interface AcpSessionRuntimeStartResult {
     | EffectAcpSchema.LoadSessionResponse
     | EffectAcpSchema.NewSessionResponse
     | EffectAcpSchema.ResumeSessionResponse;
-  readonly sessionStartupMethod?: "new" | "load" | "resume";
   readonly modelConfigId: string | undefined;
   readonly acceptsHttpMcpServers?: boolean;
 }
@@ -1240,16 +1211,10 @@ export class AcpSessionRuntime extends Context.Service<
       options?: {
         readonly dispatched?: Deferred.Deferred<void>;
         readonly released?: Deferred.Deferred<void>;
-        readonly onBeforeQueueOffer?: () => Effect.Effect<void>;
       },
     ) => Effect.Effect<EffectAcpSchema.PromptResponse, EffectAcpErrors.AcpError>;
     readonly cancel: Effect.Effect<void, EffectAcpErrors.AcpError>;
     readonly terminateProcessGroup?: Effect.Effect<void, AcpProcessGroupTerminationError>;
-    /**
-     * Waits up to `timeout` (default 8s) for OS child exit, runtimeScope finalizer completion,
-     * and confirmed empty owned process tree/cgroup/unit. Returns false on timeout or watch failure.
-     */
-    readonly awaitExecutorExit?: (timeout?: Duration.Input) => Effect.Effect<boolean>;
     readonly setMode: (
       modeId: string,
     ) => Effect.Effect<EffectAcpSchema.SetSessionModeResponse, EffectAcpErrors.AcpError>;
@@ -1337,15 +1302,6 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const hostPlatform = yield* HostProcess.Platform;
   const runtimeScope = yield* Scope.fork(yield* Scope.Scope);
-  const finalizersDone = yield* Deferred.make<void>();
-  const processTreeCleanupFailedRef = yield* Ref.make(false);
-  const linuxCgroupEmptyAndRemovedRef = yield* Ref.make(false);
-  const processGroupTerminatedRef = yield* Ref.make(false);
-  // Register first so LIFO finalizer execution marks done only after stopScope, child, and group teardown complete.
-  yield* Scope.addFinalizer(
-    runtimeScope,
-    Deferred.succeed(finalizersDone, undefined).pipe(Effect.asVoid),
-  );
   const eventQueue = yield* Queue.unbounded<AcpSessionRuntimeEvent>();
   const modeStateRef = yield* Ref.make<AcpSessionModeState | undefined>(undefined);
   const toolCallsRef = yield* Ref.make(new Map<string, AcpToolCallTrackedState>());
@@ -1551,30 +1507,13 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
           }
         })
       : undefined;
-  const runLinuxCgroupLeaseTeardown = (lease: AcpLinuxCgroupLease) =>
-    Effect.gen(function* () {
-      let confirmedEmptyAndRemoved = false;
-      yield* terminateLinuxCgroupLease(lease, {
-        onConfirmedEmptyAndRemoved: () => {
-          confirmedEmptyAndRemoved = true;
-        },
-      });
-      if (confirmedEmptyAndRemoved) {
-        yield* Ref.set(linuxCgroupEmptyAndRemovedRef, true);
-      }
-    });
-
   // This is lifecycle containment for inherited provider work. It is not a
   // security boundary against a provider that can modify its delegated cgroup.
   if (linuxCgroupLease !== undefined) {
     yield* Scope.addFinalizer(
       runtimeScope,
-      Effect.uninterruptible(runLinuxCgroupLeaseTeardown(linuxCgroupLease)).pipe(
-        Effect.catchCause((cause) =>
-          Ref.set(processTreeCleanupFailedRef, true).pipe(
-            Effect.andThen(Effect.logWarning("ACP cgroup teardown failed", cause)),
-          ),
-        ),
+      Effect.uninterruptible(terminateLinuxCgroupLease(linuxCgroupLease)).pipe(
+        Effect.ignoreCause({ log: true }),
       ),
     );
   }
@@ -1655,43 +1594,6 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
           }),
       ),
     );
-
-  // Monitor OS child exit outside runtimeScope so closing runtimeScope cannot interrupt it;
-  // NEVER use Effect.ensuring here, and fall back to polling child.isRunning when exitStatus fails early.
-  const osChildExited = yield* Deferred.make<void>();
-  const exitWatchFailedRef = yield* Ref.make(false);
-  const watchChildExit = Effect.gen(function* () {
-    const statusExit = yield* Effect.exit(child.exitStatus);
-    if (Exit.isSuccess(statusExit)) {
-      yield* Deferred.succeed(osChildExited, undefined);
-      return;
-    }
-    if (Cause.hasInterrupts(statusExit.cause)) {
-      yield* Ref.set(exitWatchFailedRef, true);
-      return;
-    }
-    while (true) {
-      const runningExit = yield* Effect.exit(child.isRunning);
-      if (Exit.isFailure(runningExit)) {
-        yield* Ref.set(exitWatchFailedRef, true);
-        return;
-      }
-      if (!runningExit.value) {
-        yield* Deferred.succeed(osChildExited, undefined);
-        return;
-      }
-      yield* Effect.sleep("25 millis");
-    }
-  }).pipe(
-    Effect.onInterrupt(() =>
-      Deferred.isDoneUnsafe(osChildExited) ? Effect.void : Ref.set(exitWatchFailedRef, true),
-    ),
-  );
-  if (options.processExitWatcherScope !== undefined) {
-    yield* watchChildExit.pipe(Effect.forkIn(options.processExitWatcherScope));
-  } else {
-    yield* watchChildExit.pipe(Effect.forkDetach);
-  }
 
   // Detached children can keep stdout open, delaying protocol termination.
   if (scopeUnit !== undefined) {
@@ -1824,7 +1726,7 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
       }
       const grace = options.processGroupTerminationGrace ?? "1 second";
       if (grace !== 0) yield* Effect.sleep(grace);
-      return yield* runLinuxCgroupLeaseTeardown(linuxCgroupLease);
+      return yield* terminateLinuxCgroupLease(linuxCgroupLease);
     }
     if (options.ownDescendantProcessGroups === true) {
       return yield* terminatePosixProcessTree(options.processGroupTerminationGrace ?? "1 second");
@@ -1836,15 +1738,7 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
       yield* Effect.sleep(grace);
     }
     yield* signalOwnedProcessGroup("SIGKILL");
-  }).pipe(
-    Effect.andThen(Ref.set(processGroupTerminatedRef, true)),
-    Effect.tapCause((cause) =>
-      Ref.set(processTreeCleanupFailedRef, true).pipe(
-        Effect.andThen(Effect.logWarning("ACP process group termination failed", cause)),
-      ),
-    ),
-    withWallClock,
-  );
+  }).pipe(withWallClock);
   const terminateProcessGroup = yield* Effect.cached(
     Effect.uninterruptible(terminateOwnedProcessGroupImpl),
   );
@@ -1855,83 +1749,17 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
             Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
           )
         : linuxCgroupLease !== undefined
-          ? runLinuxCgroupLeaseTeardown(linuxCgroupLease)
+          ? terminateLinuxCgroupLease(linuxCgroupLease)
           : options.ownDescendantProcessGroups === true
             ? terminatePosixProcessTree(0, hostPlatform)
             : signalOwnedProcessGroup("SIGKILL").pipe(Effect.asVoid);
     yield* Scope.addFinalizer(
       runtimeScope,
       Effect.uninterruptible(forceTerminateOwnedProcessGroup).pipe(
-        Effect.andThen(Ref.set(processGroupTerminatedRef, true)),
-        Effect.catchCause((cause) =>
-          Ref.set(processTreeCleanupFailedRef, true).pipe(
-            Effect.andThen(Effect.logWarning("ACP forced process group teardown failed", cause)),
-          ),
-        ),
+        Effect.ignoreCause({ log: true }),
       ),
     );
   }
-
-  const checkOwnedProcessTreeEmpty = Effect.gen(function* () {
-    if (yield* Ref.get(processTreeCleanupFailedRef)) {
-      return false;
-    }
-    if (scopeUnit !== undefined) {
-      if (agentScope.isUnitEmpty === undefined) {
-        return false;
-      }
-      return yield* agentScope.isUnitEmpty(scopeUnit);
-    }
-    if (linuxCgroupLease !== undefined) {
-      if (yield* Ref.get(linuxCgroupEmptyAndRemovedRef)) {
-        return true;
-      }
-      const inspected = Result.try(() => {
-        if (!linuxCgroupLease.exists()) return "missing_unconfirmed" as const;
-        return linuxCgroupLease.populated() ? ("populated" as const) : ("empty" as const);
-      });
-      return Result.isSuccess(inspected) && inspected.success === "empty";
-    }
-    if (options.ownDetachedProcessGroup === true) {
-      return yield* Ref.get(processGroupTerminatedRef);
-    }
-    return true;
-  });
-
-  const awaitExecutorExit = (timeout: Duration.Input = "8 seconds") =>
-    Effect.gen(function* () {
-      const timeoutMillis = Math.max(0, Duration.toMillis(Duration.fromInputUnsafe(timeout)));
-      const deadlineAt = (yield* Clock.currentTimeMillis) + timeoutMillis;
-      while (true) {
-        if ((yield* Ref.get(exitWatchFailedRef)) || (yield* Ref.get(processTreeCleanupFailedRef))) {
-          return false;
-        }
-        if (
-          Deferred.isDoneUnsafe(osChildExited) &&
-          Deferred.isDoneUnsafe(finalizersDone) &&
-          (yield* checkOwnedProcessTreeEmpty)
-        ) {
-          return true;
-        }
-        const now = yield* Clock.currentTimeMillis;
-        const remaining = deadlineAt - now;
-        if (remaining <= 0) {
-          return false;
-        }
-        const stepMs = Math.min(remaining, 25);
-        if (!Deferred.isDoneUnsafe(osChildExited) || !Deferred.isDoneUnsafe(finalizersDone)) {
-          yield* Effect.raceFirst(
-            Effect.all([Deferred.await(osChildExited), Deferred.await(finalizersDone)], {
-              concurrency: "unbounded",
-              discard: true,
-            }),
-            Effect.sleep(Duration.millis(stepMs)),
-          );
-        } else {
-          yield* Effect.sleep(Duration.millis(stepMs));
-        }
-      }
-    });
   yield* child.stderr.pipe(
     Stream.decodeText(),
     Stream.runForEach((chunk) =>
@@ -2665,7 +2493,6 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
 
     const setupSession = Effect.gen(function* () {
       let sessionId: string;
-      let sessionStartupMethod: "new" | "load" | "resume" = "new";
       let sessionSetupResult:
         | EffectAcpSchema.LoadSessionResponse
         | EffectAcpSchema.NewSessionResponse
@@ -2677,7 +2504,6 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
           initializeResult.agentCapabilities?.loadSession === true &&
           options.resumeMethod !== "resume"
         ) {
-          sessionStartupMethod = "load";
           const loadPayload = {
             sessionId,
             cwd: options.cwd,
@@ -2686,7 +2512,6 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
           } satisfies EffectAcpSchema.LoadSessionRequest;
           sessionSetupResult = yield* runLoadSessionWithReplayIdle(loadPayload, initializeResult);
         } else if (initializeResult.agentCapabilities?.sessionCapabilities?.resume != null) {
-          sessionStartupMethod = "resume";
           const resumePayload = {
             sessionId,
             cwd: options.cwd,
@@ -2697,33 +2522,7 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
             "session/resume",
             resumePayload,
             withStartupTimeout("session/resume", acp.agent.resumeSession(resumePayload)),
-          ).pipe(
-            Effect.catchIf(
-              (error) =>
-                error._tag === "AcpRequestError" &&
-                error.code === -32601 &&
-                initializeResult.agentCapabilities?.loadSession === true,
-              () => {
-                sessionStartupMethod = "load";
-                const loadPayload = {
-                  sessionId,
-                  cwd: options.cwd,
-                  ...additionalDirectories,
-                  mcpServers: sessionMcpServers(initializeResult),
-                } satisfies EffectAcpSchema.LoadSessionRequest;
-                return runLoadSessionWithReplayIdle(loadPayload, initializeResult);
-              },
-            ),
           );
-        } else if (initializeResult.agentCapabilities?.loadSession === true) {
-          sessionStartupMethod = "load";
-          const loadPayload = {
-            sessionId,
-            cwd: options.cwd,
-            ...additionalDirectories,
-            mcpServers: sessionMcpServers(initializeResult),
-          } satisfies EffectAcpSchema.LoadSessionRequest;
-          sessionSetupResult = yield* runLoadSessionWithReplayIdle(loadPayload, initializeResult);
         } else {
           return yield* new EffectAcpErrors.AcpRequestError({
             code: -32601,
@@ -2731,7 +2530,6 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
           });
         }
       } else {
-        sessionStartupMethod = "new";
         const createPayload = {
           cwd: options.cwd,
           mcpServers: sessionMcpServers(initializeResult),
@@ -2746,7 +2544,7 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
         sessionSetupResult = created;
       }
 
-      return { sessionId, sessionSetupResult, sessionStartupMethod };
+      return { sessionId, sessionSetupResult };
     });
 
     if (options.authenticateEagerly === true) {
@@ -2761,7 +2559,7 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
         acp.agent.authenticate(authenticatePayload),
       );
     }
-    const { sessionId, sessionSetupResult, sessionStartupMethod } = yield* setupSession.pipe(
+    const { sessionId, sessionSetupResult } = yield* setupSession.pipe(
       Effect.catchIf(
         (error) =>
           !(!isAcpAuthenticationRequired(error) || options.authenticateOnAuthRequired === false),
@@ -2776,7 +2574,6 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
       sessionId,
       initializeResult,
       sessionSetupResult,
-      sessionStartupMethod,
       modelConfigId: extractModelConfigId(sessionSetupResult),
       acceptsHttpMcpServers: acceptsHttpMcpServers(
         initializeResult,
@@ -3150,23 +2947,15 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
                 } satisfies EffectAcpSchema.PromptRequest;
                 const completed = yield* Deferred.make<void>();
                 const queued = yield* Deferred.make<void>();
-                const basePromptEffect = acp.agent
-                  .prompt(requestPayload)
-                  .pipe(
-                    Effect.provideService(EffectAcpProtocol.AcpOutgoingQueued, queued),
-                    Effect.ensuring(Deferred.succeed(queued, undefined)),
-                  );
                 const fiber = yield* runLoggedRequest(
                   "session/prompt",
                   requestPayload,
-                  promptOptions?.onBeforeQueueOffer !== undefined
-                    ? basePromptEffect.pipe(
-                        Effect.provideService(
-                          EffectAcpProtocol.AcpBeforeOutgoingQueue,
-                          promptOptions.onBeforeQueueOffer,
-                        ),
-                      )
-                    : basePromptEffect,
+                  acp.agent
+                    .prompt(requestPayload)
+                    .pipe(
+                      Effect.provideService(EffectAcpProtocol.AcpOutgoingQueued, queued),
+                      Effect.ensuring(Deferred.succeed(queued, undefined)),
+                    ),
                 ).pipe(Effect.forkIn(runtimeScope));
                 const active = { fiber, completed, queued } satisfies AcpActivePrompt;
                 yield* Ref.set(activePromptRef, Option.some(active));
@@ -3232,7 +3021,6 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
         ? promptDispatchSemaphore.withPermit(cancel)
         : cancel,
     ...(options.ownDetachedProcessGroup === true ? { terminateProcessGroup } : {}),
-    awaitExecutorExit,
     // A session's mode is its `category: "mode"` config option. ACP v1 agents
     // that only advertise `modes` (gemini-cli) take `session/set_mode`
     // instead, which ACP v2 removed.

@@ -15981,16 +15981,7 @@
   "e05df18a60c4310e": "Política compartilhada",
   "1a242d5421628927": "Controla se o trabalho em segundo plano pode rodar depois que um intervalo inscrito dispara.",
   "77fdf9a4e5c0285d": "Atualiza o status dos branches remotos em segundo plano.",
-  "f611fca39aa67e8f": [
-    [
-      "count",
-      "plural",
-      {
-        "one": "segundo",
-        "other": "segundos"
-      }
-    ]
-  ],
+  "f611fca39aa67e8f": [["count", "plural", { "one": "segundo", "other": "segundos" }]],
   "ec045fc4902f8611": "Intervalo de saúde dos provedores",
   "bae66b38e31db722": "Atualiza a disponibilidade, as versões e o estado de autenticação dos provedores. As atualizações do catálogo de modelos seguem as verificações de atualização dos provedores.",
   "4105164e21ea3baf": "Monitor de energia do host",
@@ -18674,6 +18665,8 @@
   "6a7f69bef2f46ade": ["em ", ["hours"], " h"],
   "1f2255cd761b5a11": ["em ", ["days"], " d"],
   "c234d189cb320d47": "Nunca executada",
+  "fc52382a95ac165d": "Em execução",
+  "5ff891d376a6312e": "Concluída com sucesso",
   "3151fa577f0a6433": "Falhou",
   "dd23ffb4bc888868": "A API da área de transferência não está disponível ao copiar a URL do webhook.",
   "8a239b0b1a372440": "Falha ao copiar a URL do webhook para a área de transferência.",
@@ -23436,77 +23429,5 @@
   "020d18c320e5dd3f": "Mover para baixo",
   "f706aecb14cff5d5": ["Entrada: ", ["tokens"], ", ", ["cached"], " em cache"],
   "4dfea773d58f15a8": ["Entrada: ", ["tokens"]],
-  "a9de1f058a7e1f55": ["Saída: ", ["tokens"]],
-  "1f4dedab7e6dbb2e": "Mostrar na lista",
-  "112a9a916ba14122": "Ocultar da lista",
-  "f53a5a961934f9b4": [
-    [
-      "count",
-      "plural",
-      {
-        "one": ["Ocultar ", ["count"], " agente concluído"],
-        "other": ["Ocultar ", ["count"], " agentes concluídos"]
-      }
-    ]
-  ],
-  "f5b17663fa240d6b": "Agentes ocultos",
-  "801c679f70f17d37": "Mostrar todos os agentes ocultos",
-  "96ba5d3b39cba03a": "Mostrar todos os agentes ocultos",
-  "f36a77e3be9cd2ea": "Todos os subagentes estão ocultos desta lista",
-  "ac7a2928d93eef93": "Agentes ocultos",
-  "09fc3237c10900f5": "Ocultar concluídos",
-  "53850ba1eed411cd": "Script de verificação",
-  "9ff21ec4814dfa6c": "Enviado",
-  "8af6c0fc6a33babf": "Envio aceito; o status da conversa vinculada não está disponível.",
-  "b76b112caf9385e5": [
-    "Último envio ",
-    {
-      "t": "ScheduledRelativeLabel",
-      "i": 1
-    }
-  ],
-  "7fcf45a0b2ab2969": "Conversa precisa de aprovação",
-  "bdf4fa318c7ac2be": "A conversa vinculada está aguardando aprovação no momento.",
-  "0c2fad637f72c5de": "Conversa precisa de resposta",
-  "2c8169b86689118e": "A conversa vinculada está aguardando resposta no momento.",
-  "1a1d93c88dd2cac3": "Conversa na fila",
-  "c6a42ce0e1b8c304": "A conversa vinculada tem atualmente uma execução na fila.",
-  "a0f1e02df60812c3": "Conversa aguardando",
-  "b84094ed3a31f939": "A conversa vinculada está aguardando trabalho em andamento.",
-  "92444e8afb90884d": "Conversa em execução",
-  "990da2b66e1f94fc": "A conversa vinculada está em execução no momento.",
-  "08c0caca7c9d921f": [
-    [
-      "count",
-      "plural",
-      {
-        "one": ["Conversa: ", ["count"], " tarefa em segundo plano"],
-        "other": ["Conversa: ", ["count"], " tarefas em segundo plano"]
-      }
-    ]
-  ],
-  "78681a90a20b4b4c": "A conversa vinculada tem tarefas em segundo plano pendentes no momento.",
-  "0fb3531a1e107b56": [
-    [
-      "count",
-      "plural",
-      {
-        "one": ["Conversa: ", ["count"], " subagente em execução"],
-        "other": ["Conversa: ", ["count"], " subagentes em execução"]
-      }
-    ]
-  ],
-  "dc89a5a458bb5baf": "A conversa vinculada tem subagentes em execução no momento.",
-  "cfa637ccd9703bfe": "Conversa: trabalho remoto ativo",
-  "fa532c0d37c38bba": "A conversa vinculada ainda tem trabalho remoto ativo.",
-  "955b7697fc116f28": "Último turno da conversa falhou",
-  "f13665892b6c0720": "O último turno visível da conversa vinculada falhou.",
-  "c9d47dccfb63de3d": "Último turno da conversa interrompido",
-  "5b16be026538d7bf": "O último turno visível da conversa vinculada foi interrompido.",
-  "a027d45a7b33b8fb": "Último turno da conversa cancelado",
-  "4c12cc004416e3f7": "O último turno visível da conversa vinculada foi cancelado.",
-  "04c792e0088784a9": "Enviando",
-  "6146e2e81d4788d8": "Envio aceito; abra a conversa de destino para verificar o status da execução.",
-  "e48664b32aea7f07": "Envio aceito; abra a conversa vinculada para verificar a conclusão.",
-  "8b9d5869c779e12d": "Enviando para a conversa de destino."
+  "a9de1f058a7e1f55": ["Saída: ", ["tokens"]]
 }

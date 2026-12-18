@@ -1,5 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
-import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   sideThreadComposer,
   sideThreadKindOf,
@@ -40,8 +40,6 @@ import {
   ArrowUpRightIcon,
   BotIcon,
   ChevronDownIcon,
-  EyeIcon,
-  EyeOffIcon,
   GitBranchIcon,
   GitForkIcon,
   SquareIcon,
@@ -56,21 +54,12 @@ import { requestWorkspaceFocus } from "~/lib/workspaceFocus";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { selectThreadRightPanelState, useRightPanelStore } from "~/rightPanelStore";
 import {
-  EMPTY_HIDDEN_SUBAGENTS,
-  evaluateSubagentVisibility,
-  isHiddenEntryEffective,
-  remoteSubagentChildKey,
-  useHiddenSubagentsStore,
-  type SubagentVisibilityFingerprint,
-} from "~/hiddenSubagentsStore";
-import {
   readThreadShell,
   useDescendantSubagentShells,
   useHiddenThreadKeys,
   useProjects,
   useQuietThreadProjection,
   useQuietThreadShell,
-  useRemoteSubagentShells,
   useReopenedRemoteTasks,
   useServerConfigs,
 } from "~/state/entities";
@@ -131,9 +120,6 @@ interface PanelCtxValue {
   readonly openSideThread: (threadId: ThreadId, intent: SideThreadOpenIntent) => void;
   readonly openInMain: (threadId: ThreadId) => void;
   readonly stopTarget: (stopKey: string, target: PanelSubagentStopTarget) => void;
-  readonly hideFingerprintByKey: ReadonlyMap<string, SubagentVisibilityFingerprint>;
-  readonly hideRow: (fingerprint: SubagentVisibilityFingerprint) => void;
-  readonly restoreRow: (itemKey: string) => void;
 }
 
 const PanelCtx = createContext<PanelCtxValue | null>(null);
@@ -353,7 +339,6 @@ function RemoteSubagentRow(props: {
   readonly subagent: OrchestrationV2Subagent & {
     readonly remoteChild: NonNullable<OrchestrationV2Subagent["remoteChild"]>;
   };
-  readonly hidden?: boolean | undefined;
 }) {
   const ctx = use(PanelCtx)!;
   const gt = useGT();
@@ -382,7 +367,6 @@ function RemoteSubagentRow(props: {
     .get(remoteChild.environmentId)
     ?.find((entry) => entry.instanceId === subagent.providerInstanceId);
   const preview = formatCompactPreview(subagentDetailPreview(subagent));
-  const hideFingerprint = props.hidden ? undefined : ctx.hideFingerprintByKey.get(row.key);
 
   return (
     <li className="list-none">
@@ -427,23 +411,6 @@ function RemoteSubagentRow(props: {
         }
         updatedAt={!row.active && row.updatedAt ? DateTime.formatIso(row.updatedAt) : null}
         triggerProps={opener ? trigger(opener.open, { panel: opener.mode === "linked" }) : null}
-        endAccessory={
-          props.hidden ? (
-            <RowActionButton label={gt`Show in list`} onClick={() => ctx.restoreRow(row.key)}>
-              <EyeIcon aria-hidden className="size-3.5" />
-            </RowActionButton>
-          ) : null
-        }
-        actions={
-          hideFingerprint !== undefined ? (
-            <RowActionButton
-              label={gt`Hide from list`}
-              onClick={() => ctx.hideRow(hideFingerprint)}
-            >
-              <EyeOffIcon aria-hidden className="size-3.5" />
-            </RowActionButton>
-          ) : null
-        }
         tooltip={
           <TooltipPopup side="left">
             <span className="block font-medium">{title}</span>
@@ -462,7 +429,6 @@ function RemoteSubagentRow(props: {
 function SubagentRowItem(props: {
   readonly row: ThreadSubagentOverviewRow;
   readonly depthOverride?: number;
-  readonly hidden?: boolean | undefined;
 }) {
   const ctx = use(PanelCtx)!;
   const gt = useGT();
@@ -478,11 +444,7 @@ function SubagentRowItem(props: {
 
   if (subagent?.remoteChild !== undefined) {
     return (
-      <RemoteSubagentRow
-        row={row}
-        subagent={{ ...subagent, remoteChild: subagent.remoteChild }}
-        hidden={props.hidden}
-      />
+      <RemoteSubagentRow row={row} subagent={{ ...subagent, remoteChild: subagent.remoteChild }} />
     );
   }
 
@@ -640,8 +602,6 @@ function SubagentRowItem(props: {
   );
 
   const phases = workflowGroup?.phases.filter((phase) => phase.members.length > 0) ?? [];
-  const hideFingerprint =
-    props.hidden || depth > 0 ? undefined : ctx.hideFingerprintByKey.get(row.key);
 
   return (
     <li className="list-none">
@@ -744,11 +704,7 @@ function SubagentRowItem(props: {
           )
         }
         endAccessory={
-          props.hidden ? (
-            <RowActionButton label={gt`Show in list`} onClick={() => ctx.restoreRow(row.key)}>
-              <EyeIcon aria-hidden className="size-3.5" />
-            </RowActionButton>
-          ) : workflowGroup !== null ? (
+          workflowGroup !== null ? (
             <Button
               variant="ghost"
               size="icon-micro"
@@ -769,7 +725,7 @@ function SubagentRowItem(props: {
           ) : null
         }
         actions={
-          stopTarget !== null || childThreadId !== null || hideFingerprint !== undefined ? (
+          stopTarget !== null || childThreadId !== null ? (
             <>
               {stopTarget !== null ? (
                 <RowActionButton
@@ -793,14 +749,6 @@ function SubagentRowItem(props: {
                   ) : (
                     <SquareIcon aria-hidden className="size-3 fill-current text-destructive" />
                   )}
-                </RowActionButton>
-              ) : null}
-              {hideFingerprint !== undefined ? (
-                <RowActionButton
-                  label={gt`Hide from list`}
-                  onClick={() => ctx.hideRow(hideFingerprint)}
-                >
-                  <EyeOffIcon aria-hidden className="size-3.5" />
                 </RowActionButton>
               ) : null}
               {childThreadId !== null ? (
@@ -880,7 +828,6 @@ function EnabledThreadSubagentsPanel({ threadRef }: { readonly threadRef: Scoped
   const hiddenKeys = useHiddenThreadKeys();
   const allProjects = useProjects();
   const reopenedRemoteTasks = useReopenedRemoteTasks(threadRef);
-  const remoteSubagentShells = useRemoteSubagentShells(threadRef);
   const openSurfaces = useRightPanelStore(
     (state) => selectThreadRightPanelState(state.byThreadKey, threadRef).surfaces,
   );
@@ -891,15 +838,6 @@ function EnabledThreadSubagentsPanel({ threadRef }: { readonly threadRef: Scoped
     orchestrationEnvironment.stopWorkflow.permissionAtom(environmentId),
   );
   const [stoppingId, setStoppingId] = useState<string | null>(null);
-  const [hiddenExpanded, setHiddenExpanded] = useState(false);
-  const threadScopeKey = scopedThreadKey(threadRef);
-  const hiddenByItemKey = useHiddenSubagentsStore(
-    (state) => state.byThreadKey[threadScopeKey] ?? EMPTY_HIDDEN_SUBAGENTS,
-  );
-  const hideSubagent = useHiddenSubagentsStore((state) => state.hideSubagent);
-  const hideSubagents = useHiddenSubagentsStore((state) => state.hideSubagents);
-  const restoreSubagent = useHiddenSubagentsStore((state) => state.restoreSubagent);
-  const restoreAllSubagents = useHiddenSubagentsStore((state) => state.restoreAllSubagents);
 
   const currentThread = projection?.thread ?? currentShell?.source ?? null;
   const overview = deriveThreadSubagentsOverview({
@@ -910,46 +848,6 @@ function EnabledThreadSubagentsPanel({ threadRef }: { readonly threadRef: Scoped
     isThreadHidden: (targetId) => hiddenKeys.has(threadKey({ environmentId, threadId: targetId })),
     resolve: m,
   });
-
-  const visibleRows: ThreadSubagentOverviewRow[] = [];
-  const hiddenRootRows: ThreadSubagentOverviewRow[] = [];
-  const hideFingerprintByKey = new Map<string, SubagentVisibilityFingerprint>();
-  const batchHideableFingerprints: SubagentVisibilityFingerprint[] = [];
-  let currentRootHidden = false;
-  for (const row of overview.rows) {
-    if (row.depth === 0) {
-      const remoteChild = row.subagent?.remoteChild ?? row.rawSubagent?.remoteChild;
-      const effectiveChildShell =
-        remoteChild !== undefined
-          ? (remoteSubagentShells.get(remoteSubagentChildKey(remoteChild)) ?? null)
-          : row.childShell;
-      const assessment = evaluateSubagentVisibility({
-        itemKey: row.key,
-        status: row.status,
-        origin: row.subagent?.origin ?? row.rawSubagent?.origin,
-        driver: row.subagent?.driver ?? row.rawSubagent?.driver,
-        isRemote: remoteChild !== undefined,
-        isReopenedRemote: row.rawSubagent !== null && reopenedRemoteTasks.has(row.rawSubagent.id),
-        subtreeActive: row.subtreeActive,
-        subagent: row.subagent ?? row.rawSubagent,
-        childShell: effectiveChildShell,
-      });
-      currentRootHidden = isHiddenEntryEffective(hiddenByItemKey[row.key], assessment.fingerprint);
-      if (currentRootHidden) {
-        hiddenRootRows.push(row);
-      } else {
-        visibleRows.push(row);
-        if (assessment.canManuallyHide) {
-          hideFingerprintByKey.set(row.key, assessment.fingerprint);
-        }
-        if (assessment.isDefinitivelyFinished) {
-          batchHideableFingerprints.push(assessment.fingerprint);
-        }
-      }
-    } else if (!currentRootHidden) {
-      visibleRows.push(row);
-    }
-  }
 
   const projects = allProjects.filter((project) => project.environmentId === environmentId);
   const openInMain = (targetThreadId: ThreadId) => {
@@ -1047,77 +945,16 @@ function EnabledThreadSubagentsPanel({ threadRef }: { readonly threadRef: Scoped
           },
           openInMain,
           stopTarget: (stopKey, target) => void stopTarget(stopKey, target),
-          hideFingerprintByKey,
-          hideRow: (fingerprint) => hideSubagent(threadRef, fingerprint),
-          restoreRow: (itemKey) => restoreSubagent(threadRef, itemKey),
         }}
       >
         <div data-testid="thread-subagents-panel" className="flex h-full min-h-0 flex-col">
           <ScrollArea scrollFade className="min-h-0 flex-1">
             <div className="flex flex-col p-1.5">
-              {visibleRows.length > 0 ? (
-                <ul aria-label={gt`Subagents`} className="m-0 flex list-none flex-col p-0">
-                  {visibleRows.map((row) => (
-                    <SubagentRowItem key={row.key} row={row} />
-                  ))}
-                </ul>
-              ) : hiddenRootRows.length > 0 ? (
-                <div className="flex flex-col items-center justify-center gap-2 py-6 text-center">
-                  <EyeOffIcon aria-hidden className="size-5 text-muted-foreground/60" />
-                  <p className="text-xs text-muted-foreground">
-                    <T>All subagents are hidden from this list</T>
-                  </p>
-                  <Button
-                    size="xs"
-                    variant="outline"
-                    onClick={() => restoreAllSubagents(threadRef)}
-                  >
-                    <T>Show all</T>
-                  </Button>
-                </div>
-              ) : null}
-              {hiddenRootRows.length > 0 ? (
-                <div className="mt-2 border-t border-border/60 pt-1.5">
-                  <div className="flex items-center justify-between gap-1 px-1">
-                    <button
-                      type="button"
-                      aria-expanded={hiddenExpanded}
-                      onClick={() => setHiddenExpanded((value) => !value)}
-                      className="flex h-7 min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-md px-1.5 text-left text-2xs font-medium text-muted-foreground hover:bg-accent/50 hover:text-foreground"
-                    >
-                      <ChevronDownIcon
-                        aria-hidden
-                        className={cn(
-                          "size-3 shrink-0 transition-transform",
-                          !hiddenExpanded && "-rotate-90",
-                        )}
-                      />
-                      <EyeOffIcon aria-hidden className="size-3 shrink-0" />
-                      <span className="min-w-0 truncate">
-                        <T>Hidden agents</T>
-                      </span>
-                      <span className="shrink-0 tabular-nums">{hiddenRootRows.length}</span>
-                    </button>
-                    <Button
-                      size="xs"
-                      variant="ghost"
-                      onClick={() => restoreAllSubagents(threadRef)}
-                    >
-                      <T>Show all</T>
-                    </Button>
-                  </div>
-                  {hiddenExpanded ? (
-                    <ul
-                      aria-label={gt`Hidden agents`}
-                      className="m-0 mt-1 flex list-none flex-col p-0"
-                    >
-                      {hiddenRootRows.map((row) => (
-                        <SubagentRowItem key={row.key} row={row} hidden />
-                      ))}
-                    </ul>
-                  ) : null}
-                </div>
-              ) : null}
+              <ul aria-label={gt`Subagents`} className="m-0 flex list-none flex-col p-0">
+                {overview.rows.map((row) => (
+                  <SubagentRowItem key={row.key} row={row} />
+                ))}
+              </ul>
               {familyReadState === "failed" ? (
                 <div className="mt-2 flex items-center justify-between gap-2 border-t border-border/60 px-2 pt-2 text-xs text-muted-foreground">
                   <span className="min-w-0 truncate">
@@ -1135,7 +972,7 @@ function EnabledThreadSubagentsPanel({ threadRef }: { readonly threadRef: Scoped
             </div>
           </ScrollArea>
 
-          <footer className="flex items-center justify-between gap-2 border-t border-border/60 px-2.5 py-1.5 text-2xs text-muted-foreground">
+          <footer className="flex items-center justify-between border-t border-border/60 px-2.5 py-1.5 text-2xs text-muted-foreground">
             <span className="min-w-0 truncate tabular-nums">
               {summarizeSubagentStatuses(overview.statuses, m)}
               {" · "}
@@ -1147,15 +984,6 @@ function EnabledThreadSubagentsPanel({ threadRef }: { readonly threadRef: Scoped
                 },
               )}`}
             </span>
-            {batchHideableFingerprints.length > 0 ? (
-              <Button
-                size="xs"
-                variant="ghost"
-                onClick={() => hideSubagents(threadRef, batchHideableFingerprints)}
-              >
-                <T>Hide finished</T>
-              </Button>
-            ) : null}
           </footer>
         </div>
       </PanelCtx>

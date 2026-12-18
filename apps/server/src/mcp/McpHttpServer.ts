@@ -14,6 +14,7 @@ import * as Path from "effect/Path";
 import * as Predicate from "effect/Predicate";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import type * as Types from "effect/Types";
@@ -43,6 +44,7 @@ import * as HtmlRender from "../htmlRender/HtmlRender.ts";
 import * as MilestoneEvents from "../milestones/MilestoneEvents.ts";
 import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import { resolveRuntimePromptSlotSync } from "../orchestration-v2/RuntimePrompts.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import * as PullRequestWatchService from "../pullRequest/PullRequestWatchService.ts";
@@ -454,6 +456,7 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
     const admitted = yield* authenticateRequest(request);
     if (HttpServerResponse.isHttpServerResponse(admitted)) return admitted;
     if (yield* isUndefinedNotification(request)) return HttpServerResponse.empty({ status: 202 });
+    yield* refreshDelegateTaskDescriptions;
     const linkExpiresAt = admitted.client?.linkExpiresAt;
     return yield* httpEffect.pipe(
       Effect.provideService(McpInvocationContext.McpInvocationContext, admitted),
@@ -1469,6 +1472,24 @@ const withClientInput = Effect.fn("McpHttpServer.withClientInput")(function* <A,
   return yield* registration.pipe(Effect.provideService(McpServer.McpServer, askingServer));
 });
 
+/** Hot-reloads the `delegate_sender` slot into `delegate_task`'s advertised description. */
+export function formatDelegateTaskDescription(
+  baseDescription: string,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): string {
+  const slotText = resolveRuntimePromptSlotSync("delegate_sender", env).text;
+  if (slotText === undefined) return baseDescription;
+  return baseDescription.length > 0 ? `${baseDescription}\n\n${slotText}` : slotText;
+}
+
+const delegateTaskRefreshers = new Set<() => Effect.Effect<void>>();
+
+const refreshDelegateTaskDescriptions: Effect.Effect<void> = Effect.suspend(() =>
+  delegateTaskRefreshers.size === 0
+    ? Effect.void
+    : Effect.forEach(delegateTaskRefreshers, (refresh) => refresh(), { discard: true }),
+);
+
 /** `McpServer.registerToolkit` advertises the full codec schema; agents get the compact one. */
 const withAdvertisedSchemas = Effect.fn("McpHttpServer.withAdvertisedSchemas")(function* <
   Tools extends Record<string, Tool.Any>,
@@ -1477,21 +1498,56 @@ const withAdvertisedSchemas = Effect.fn("McpHttpServer.withAdvertisedSchemas")(f
   R,
 >(toolkit: Toolkit.Toolkit<Tools>, registration: Effect.Effect<A, E, R>) {
   const server = yield* McpServer.McpServer;
+  const registrationScope = yield* Effect.scope;
   const tools: Record<string, Tool.Any> = toolkit.tools;
   const advertisingServer = McpServer.McpServer.of({
     ...server,
-    addTool: Effect.fn("McpServer.addTool", { attributes: routineSpan })(function (options) {
+    addTool: Effect.fn("McpServer.addTool", { attributes: routineSpan })(function* (options) {
       const tool = tools[options.tool.name];
-      return server.addTool(
-        tool === undefined
-          ? options
-          : {
-              ...options,
-              tool: new McpSchema.Tool({
-                ...options.tool,
-                inputSchema: advertisedJsonSchema(tool),
-              }),
-            },
+      if (tool === undefined) {
+        return yield* server.addTool(options);
+      }
+      const inputSchema = advertisedJsonSchema(tool);
+      const title = options.tool.title ?? options.tool.annotations?.title;
+      if (options.tool.name !== "delegate_task") {
+        return yield* server.addTool({
+          ...options,
+          tool: new McpSchema.Tool({
+            ...options.tool,
+            ...(title === undefined ? {} : { title }),
+            inputSchema,
+          }),
+        });
+      }
+      const baseDescription = options.tool.description ?? "";
+      let currentDescription = formatDelegateTaskDescription(baseDescription);
+      const buildDelegateTool = (description: string) =>
+        new McpSchema.Tool({
+          ...options.tool,
+          ...(title === undefined ? {} : { title }),
+          description,
+          inputSchema,
+        });
+      yield* server.addTool({
+        ...options,
+        tool: buildDelegateTool(currentDescription),
+      });
+      const refresh = () =>
+        Effect.suspend(() => {
+          const nextDescription = formatDelegateTaskDescription(baseDescription);
+          if (nextDescription === currentDescription) return Effect.void;
+          currentDescription = nextDescription;
+          return server.addTool({
+            ...options,
+            tool: buildDelegateTool(nextDescription),
+          });
+        });
+      delegateTaskRefreshers.add(refresh);
+      yield* Scope.addFinalizer(
+        registrationScope,
+        Effect.sync(() => {
+          delegateTaskRefreshers.delete(refresh);
+        }),
       );
     }),
   });

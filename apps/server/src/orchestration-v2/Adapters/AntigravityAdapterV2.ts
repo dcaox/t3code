@@ -42,17 +42,12 @@ import {
   readAntigravityDetachedChildrenAtWork,
   readAntigravityExecutedModel,
   readAntigravityPendingReply,
-  readAntigravityPendingReplyStatus,
   readAntigravityPromptBackgroundActivity,
   readAntigravitySubagentTranscript,
-  snapshotAntigravityPendingReply,
 } from "../../provider/acp/AntigravityChildWork.ts";
 import { readAntigravityClientTextFile } from "../../provider/acp/AntigravityClientFiles.ts";
 import {
-  getAntigravityOutcomeDetails,
-  inspectAntigravitySideEffectRisk,
   readAntigravityContextVersion,
-  watchAntigravityContinuationOutcome,
   watchAntigravityPromptOutcome,
 } from "../../provider/acp/AntigravityTurnOutcome.ts";
 import {
@@ -75,6 +70,7 @@ import {
 } from "../../provider/acp/AntigravityProtocol.ts";
 import { isAntigravitySignInRequiredError } from "../../provider/antigravityAuthSupport.ts";
 import {
+  ACP_AUTO_RETRY_DELAYS_MS,
   AcpProviderCapabilitiesV2,
   makeAcpAdapterV2,
   type AcpAdapterV2Flavor,
@@ -133,6 +129,8 @@ export interface AntigravityAdapterV2Options {
   readonly nativeLogging?: Parameters<typeof makeAcpAdapterV2>[0]["nativeLogging"];
   readonly continuationRequests?: Parameters<typeof makeAcpAdapterV2>[0]["continuationRequests"];
   readonly testHooks?: Parameters<typeof makeAcpAdapterV2>[0]["testHooks"];
+  /** Override outer auto-retry backoff delays (defaults to 5 attempts: 5s/15s/30s/60s/60s). */
+  readonly autoRetryDelaysMs?: ReadonlyArray<number>;
   /** The agent's GEMINI_HOME. Its session logs show turns that ended on an upstream error. */
   readonly profileDirectory?: string;
   readonly userHome?: string;
@@ -275,6 +273,10 @@ export function makeAntigravityAcpAdapterFlavor(
             );
       let profileMcpChecked = false;
       let stopProfileMcpWait: Deferred.Deferred<void> | undefined;
+      const delegateSenderText =
+        input.t3StaticInstructions !== undefined && input.t3StaticInstructions.trim().length > 0
+          ? resolveRuntimePromptSlotSync("delegate_sender").text
+          : undefined;
       const runtime = yield* options
         .withProcess(
           Scope.close(scope, Exit.void),
@@ -285,6 +287,9 @@ export function makeAntigravityAcpAdapterFlavor(
             sessionSystemPromptAppend: [
               PULL_REQUEST_LINKING_INSTRUCTIONS,
               input.t3StaticInstructions,
+              delegateSenderText === undefined
+                ? undefined
+                : `### Delegating tasks\n\n${delegateSenderText}`,
             ]
               .filter((part): part is string => Boolean(part && part.trim().length > 0))
               .join("\n\n"),
@@ -528,6 +533,8 @@ export function makeAntigravityAcpAdapterFlavor(
     compactViaAdvertisedCommand: true,
     requiresSignIn: isAntigravitySignInRequiredError,
     checksVersionAtHandshake: true,
+    // Bounded outer retry + crash reconnect (5 attempts: 5s -> 15s -> 30s -> 60s -> 60s).
+    autoRetryDelaysMs: options.autoRetryDelaysMs ?? ACP_AUTO_RETRY_DELAYS_MS,
     // Antigravity can leave a prompt open without updates; long tools and approvals pause this.
     promptInactivityTimeout: "15 minutes",
     reportsPerTurnPromptUsage: true,
@@ -537,10 +544,8 @@ export function makeAntigravityAcpAdapterFlavor(
       : {
           // Verify silent prompts shortly after usage_update closes a reply instead of waiting 15m.
           unsettledReplyVerifyGrace: "10 seconds",
-          watchPromptOutcome: (sessionId, turnStart, previous) =>
-            watchAntigravityPromptOutcome(profileDirectory, sessionId, turnStart, previous),
-          watchContinuationOutcome: (sessionId, previous) =>
-            watchAntigravityContinuationOutcome(profileDirectory, sessionId, previous),
+          watchPromptOutcome: (sessionId, turnStart) =>
+            watchAntigravityPromptOutcome(profileDirectory, sessionId, turnStart),
           readSessionContextVersion: (sessionId) =>
             readAntigravityContextVersion(profileDirectory, sessionId),
           subagentsOutlivingPrompt: ({ sessionId, nativeTaskIds, childSessionIds }) =>
@@ -570,32 +575,8 @@ export function makeAntigravityAcpAdapterFlavor(
               siblings,
               finalize,
             }),
-          hasPendingReply: (sessionId: string, options) =>
+          hasPendingReply: (sessionId: string) =>
             readAntigravityPendingReply({
-              profileDirectory,
-              sessionId,
-              ...(options?.ignoreRetired === undefined
-                ? {}
-                : { ignoreRetired: options.ignoreRetired }),
-            }),
-          hasPendingReplyStatus: (sessionId: string, options) =>
-            readAntigravityPendingReplyStatus({
-              profileDirectory,
-              sessionId,
-              ...(options?.ignoreRetired === undefined
-                ? {}
-                : { ignoreRetired: options.ignoreRetired }),
-            }),
-          inspectSideEffectRisk: (arg) =>
-            inspectAntigravitySideEffectRisk({
-              profileDirectory,
-              sessionId: arg.sessionId,
-              ...(arg.outcome === undefined ? {} : { outcome: arg.outcome }),
-              ...(arg.check === undefined ? {} : { check: arg.check }),
-            }),
-          getOutcomeDetails: getAntigravityOutcomeDetails,
-          snapshotPendingReply: (sessionId: string) =>
-            snapshotAntigravityPendingReply({
               profileDirectory,
               sessionId,
             }),

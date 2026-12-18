@@ -1197,7 +1197,11 @@ it.effect(
         clearRuntimePromptsCacheForTests();
         process.env.T3CODE_RUNTIME_PROMPTS_PATH = promptsPath;
         yield* Effect.promise(() =>
-          NodeFSP.writeFile(promptsPath, "## patrol\n\n热更新巡航 V1。\n", { mode: 0o644 }),
+          NodeFSP.writeFile(
+            promptsPath,
+            "## patrol\n\n热更新巡航 V1。\n\n## cold_audit_launcher\n\n热更新冷审启动 V1。\n",
+            { mode: 0o644 },
+          ),
         );
 
         const dispatchedTexts: string[] = [];
@@ -1261,6 +1265,22 @@ it.effect(
             runtimeMode: "full-access",
             interactionMode: "default",
           });
+          const { task: coldAuditTask } = yield* service.upsert({
+            id: ScheduledTaskId.make("task:cold-audit-slot"),
+            title: "Cold audit launcher slot",
+            prompt: "[slot:cold_audit_launcher]\n任务目录：/work/task-1",
+            enabled: true,
+            schedule: { type: "interval", everyMs: 60_000 },
+            projectId: ProjectId.make("project:test"),
+            threadId,
+            workspaceStrategy: { type: "root" },
+            modelSelection: {
+              instanceId: ProviderInstanceId.make("codex"),
+              model: "gpt-6.3-astra",
+            },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+          });
           const { task: legacyTask } = yield* service.upsert({
             id: ScheduledTaskId.make("task:legacy-unmarked"),
             title: "Legacy task",
@@ -1278,25 +1298,36 @@ it.effect(
             interactionMode: "default",
           });
 
-          // Wakeup 1: resolves V1 live.
+          // Wakeup 1: resolves patrol + cold_audit_launcher V1 live.
           yield* service.runNow({ id: patrolTask.id });
+          yield* service.runNow({ id: coldAuditTask.id });
           // Edit runtime-prompts.md before Wakeup 2 -> immediately resolves V2!
           yield* Effect.promise(() =>
-            NodeFSP.writeFile(promptsPath, "## patrol\n\n热更新巡航 V2。\n", { mode: 0o644 }),
+            NodeFSP.writeFile(
+              promptsPath,
+              "## patrol\n\n热更新巡航 V2。\n\n## cold_audit_launcher\n\n热更新冷审启动 V2。\n",
+              { mode: 0o644 },
+            ),
           );
           yield* service.runNow({ id: patrolTask.id });
+          yield* service.runNow({ id: coldAuditTask.id });
           // Empty slot disables BOTH bare [slot:patrol] and [slot:patrol] + trailing context (0 dispatch).
           yield* Effect.promise(() =>
-            NodeFSP.writeFile(promptsPath, "## patrol\n\n", { mode: 0o644 }),
+            NodeFSP.writeFile(promptsPath, "## patrol\n\n\n## cold_audit_launcher\n\n", {
+              mode: 0o644,
+            }),
           );
           yield* service.runNow({ id: bareSlotTask.id });
           yield* service.runNow({ id: patrolTask.id });
+          yield* service.runNow({ id: coldAuditTask.id });
           // Legacy unmarked prompt remains 100% unchanged.
           yield* service.runNow({ id: legacyTask.id });
 
           assert.deepEqual(dispatchedTexts, [
             "热更新巡航 V1。\n\n任务目录：/work/task-1",
+            "热更新冷审启动 V1。\n\n任务目录：/work/task-1",
             "热更新巡航 V2。\n\n任务目录：/work/task-1",
+            "热更新冷审启动 V2。\n\n任务目录：/work/task-1",
             "旧固化巡航正文",
           ]);
         }).pipe(Effect.provide(layer));

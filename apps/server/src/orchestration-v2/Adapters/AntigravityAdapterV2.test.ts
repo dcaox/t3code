@@ -2164,44 +2164,6 @@ describe("AntigravityAdapterV2 html_render pages", () => {
  * A session whose prompt reports one running command and returns end_turn, as agy 1.5.11 does
  * for `run_command` once `WaitMsBeforeAsync` passes. The test sends every later frame.
  */
-const writeCompletedAntigravityPlannerStep = (
-  databasePath: string,
-  index: number,
-  options?: { readonly status?: number; readonly withToolCall?: boolean },
-) => {
-  const varint = (value: number) => {
-    const bytes: number[] = [];
-    let remaining = value;
-    do {
-      let byte = remaining & 0x7f;
-      remaining >>>= 7;
-      if (remaining > 0) byte |= 0x80;
-      bytes.push(byte);
-    } while (remaining > 0);
-    return Buffer.from(bytes);
-  };
-  const protoField = (field: number, body: Uint8Array) =>
-    Buffer.concat([varint((field << 3) | 2), varint(body.length), body]);
-  const body =
-    options?.withToolCall === true
-      ? Buffer.concat([
-          protoField(1, Buffer.from("Running tool.")),
-          protoField(7, protoField(1, Buffer.from("call_1"))),
-        ])
-      : protoField(1, Buffer.from("Recovered reply."));
-  const database = new NodeSqlite.DatabaseSync(databasePath);
-  try {
-    database.exec(
-      "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_format INTEGER, step_payload BLOB)",
-    );
-    database
-      .prepare("INSERT OR REPLACE INTO steps VALUES (?, ?, ?, ?, ?)")
-      .run(index, 15, options?.status ?? 3, 0, protoField(20, body));
-  } finally {
-    database.close();
-  }
-};
-
 const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")(function* (
   commandInput: Record<string, unknown>,
   /** The prompt launches one agy 1.5 subagent instead; its records live below this profile. */
@@ -2226,6 +2188,7 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
     readonly idleTimeoutMs?: number;
     readonly userHome?: string;
     readonly watchPromptOutcome?: AcpAdapterV2Flavor["watchPromptOutcome"];
+    readonly autoRetryDelaysMs?: ReadonlyArray<number>;
     readonly steerDispatchGate?: {
       readonly reached: Deferred.Deferred<void>;
       readonly release: Deferred.Deferred<void>;
@@ -2389,28 +2352,22 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
           path,
           host: yield* ProviderHost.ProviderHost,
         });
-  const baseFlavorWithoutPendingStatus =
-    baseFlavor === undefined
-      ? undefined
-      : (() => {
-          const { hasPendingReplyStatus: _omitted, ...rest } = baseFlavor;
-          return rest;
-        })();
   const adapter =
-    baseFlavorWithoutPendingStatus === undefined
+    baseFlavor === undefined
       ? yield* makeAntigravityAdapterV2(adapterOptions)
       : yield* makeAcpAdapterV2({
           instanceId,
           flavor: {
-            ...baseFlavorWithoutPendingStatus,
+            ...baseFlavor,
+            ...(options?.autoRetryDelaysMs === undefined
+              ? {}
+              : { autoRetryDelaysMs: options.autoRetryDelaysMs }),
             ...(options?.watchPromptOutcome === undefined
               ? {}
               : { watchPromptOutcome: options.watchPromptOutcome }),
             ...(options?.hasPendingReply === undefined
               ? {}
-              : {
-                  hasPendingReply: () => options.hasPendingReply!(),
-                }),
+              : { hasPendingReply: () => options.hasPendingReply!() }),
             ...(finalizeGate === undefined
               ? {}
               : {
@@ -2423,7 +2380,7 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
             ...(trailingTranscriptGate === undefined
               ? {}
               : {
-                  ...(baseFlavorWithoutPendingStatus.readSubagentTranscript === undefined
+                  ...(baseFlavor.readSubagentTranscript === undefined
                     ? {}
                     : {
                         readSubagentTranscript: (readInput) =>
@@ -2436,16 +2393,14 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
                               yield* Deferred.succeed(trailingTranscriptGate.reached, undefined);
                               yield* Deferred.await(trailingTranscriptGate.release);
                             }
-                            return yield* baseFlavorWithoutPendingStatus.readSubagentTranscript!(
-                              readInput,
-                            );
+                            return yield* baseFlavor.readSubagentTranscript!(readInput);
                           }),
                       }),
-                  ...(baseFlavorWithoutPendingStatus.subagentsOutlivingPrompt === undefined
+                  ...(baseFlavor.subagentsOutlivingPrompt === undefined
                     ? {}
                     : {
                         subagentsOutlivingPrompt: (queryInput) =>
-                          baseFlavorWithoutPendingStatus.subagentsOutlivingPrompt!(queryInput).pipe(
+                          baseFlavor.subagentsOutlivingPrompt!(queryInput).pipe(
                             Effect.tap((working) =>
                               Effect.gen(function* () {
                                 if (
@@ -2753,9 +2708,6 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
         const fileSystem = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const profile = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-agy-race-" });
-        const conversationsDir = path.join(profile, "antigravity-acp", "conversations");
-        yield* fileSystem.makeDirectory(conversationsDir, { recursive: true });
-        const databasePath = path.join(conversationsDir, "mock-session-1.db");
         const generated = (kind: string) =>
           path.join(
             profile,
@@ -2889,7 +2841,6 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
               ]
           ).join("\n") + "\n",
         );
-        writeCompletedAntigravityPlannerStep(databasePath, 1);
         yield* send(usage);
         assert.equal(yield* Queue.take(scheduledFinalizes), "3000 millis");
 
@@ -2952,7 +2903,6 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
             }),
           ].join("\n") + "\n",
         );
-        writeCompletedAntigravityPlannerStep(databasePath, 2);
         yield* send(usage);
         assert.equal(yield* Queue.take(scheduledFinalizes), "3000 millis");
         yield* TestClock.adjust("3 seconds");
@@ -3886,9 +3836,6 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
       const fileSystem = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const profile = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-antigravity-kids-" });
-      const conversationsDir = path.join(profile, "antigravity-acp", "conversations");
-      yield* fileSystem.makeDirectory(conversationsDir, { recursive: true });
-      const databasePath = path.join(conversationsDir, "mock-session-1.db");
       const records = (conversationId: string, kind: string) =>
         path.join(profile, "antigravity-acp", "brain", conversationId, ".system_generated", kind);
       const write = (directory: string, name: string, value: unknown) =>
@@ -3925,7 +3872,6 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
           sessionUpdate: "agent_message_chunk",
           content: { type: "text", text: "The researcher found it." },
         });
-        writeCompletedAntigravityPlannerStep(databasePath, 1);
         yield* send(usage);
         yield* TestClock.adjust("3 seconds");
       }
@@ -3951,9 +3897,6 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
         const profile = yield* fileSystem.makeTempDirectoryScoped({
           prefix: "t3-antigravity-subagent-live-",
         });
-        const conversationsDir = path.join(profile, "antigravity-acp", "conversations");
-        yield* fileSystem.makeDirectory(conversationsDir, { recursive: true });
-        const databasePath = path.join(conversationsDir, "mock-session-1.db");
         const records = (conversationId: string, kind: string) =>
           path.join(profile, "antigravity-acp", "brain", conversationId, ".system_generated", kind);
         const writeJson = (directory: string, name: string, value: unknown) =>
@@ -4098,7 +4041,6 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
           sessionUpdate: "agent_message_chunk",
           content: { type: "text", text: "The researcher finished." },
         });
-        writeCompletedAntigravityPlannerStep(databasePath, 1);
         yield* send(usage);
         yield* TestClock.adjust("3 seconds");
         const tailEvents = yield* until((event) => event.type === "turn.terminal");
@@ -4685,12 +4627,8 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
             },
           ],
         });
-        const conversationsDir = path.join(profile, "antigravity-acp", "conversations");
-        yield* fileSystem.makeDirectory(conversationsDir, { recursive: true });
-        const databasePath = path.join(conversationsDir, "mock-session-1.db");
 
         yield* startTurn(1, false);
-        writeCompletedAntigravityPlannerStep(databasePath, 1);
         yield* TestClock.adjust("3 seconds");
         yield* until((event) => event.type === "turn.terminal");
         yield* Queue.clear(scheduledFinalizes);
@@ -4735,7 +4673,6 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
 
         // The worker parks without any further root usage_update or tool call.
         yield* writeMembers("mentions");
-        writeCompletedAntigravityPlannerStep(databasePath, 2);
         yield* TestClock.adjust("5 seconds");
         assert.equal(yield* Queue.take(scheduledFinalizes), "3000 millis");
         yield* TestClock.adjust("3 seconds");
@@ -4767,7 +4704,12 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
     "ends a run held open by a running command on $ending",
     ({ ending, cancels, status }) =>
       Effect.gen(function* () {
-        const opened = yield* openSessionWithRunningCommand({ WaitMsBeforeAsync: 10000 });
+        const opened = yield* openSessionWithRunningCommand(
+          { WaitMsBeforeAsync: 10000 },
+          undefined,
+          undefined,
+          { autoRetryDelaysMs: [] },
+        );
         yield* opened.startTurn(1, false);
         const started = yield* opened.throughPromptSettled;
         const turn = started.find((event) => event.type === "provider_turn.updated");
@@ -5616,6 +5558,7 @@ describe("AntigravityAdapterV2 human turn cue", () => {
         { agentVersion: "1.5.11", holdsFirstPrompt: false },
         {
           humanTurnCueEnabled: true,
+          autoRetryDelaysMs: [0],
           initialToolCalls: [],
           skipInitialReply: true,
           skipInitialUsage: true,
@@ -5639,8 +5582,6 @@ describe("AntigravityAdapterV2 human turn cue", () => {
         },
       );
       yield* opened.startTurn(1, false);
-      yield* Effect.yieldNow;
-      yield* TestClock.adjust("2 seconds");
       const prompt = yield* Deferred.await(recoveredPrompt);
       assert.deepEqual(prompt, [{ type: "text", text: "continue" }]);
       assert.equal(cueCount(prompt), 0);
@@ -5974,11 +5915,10 @@ describe("AntigravityAdapterV2 mid-turn restart recovery", () => {
             );
           },
         });
-        const { hasPendingReplyStatus: _omittedStatus, ...baseFlavorNoPendingStatus } = baseFlavor;
         const adapter = yield* makeAcpAdapterV2({
           instanceId,
           flavor: {
-            ...baseFlavorNoPendingStatus,
+            ...baseFlavor,
             hasPendingReply: () =>
               Effect.sync(() => pendingReply).pipe(
                 Effect.tap((pending) =>
@@ -6267,7 +6207,6 @@ describe("AntigravityAdapterV2 mid-turn restart recovery", () => {
           sessionUpdate: "agent_message_chunk",
           content: { type: "text", text: "Background fetch succeeded." },
         });
-        writePlannerStep(databasePath, 2, { status: 3 });
         yield* send(usage);
         yield* TestClock.adjust("3 seconds");
         const turn3Events = yield* throughTerminal;
@@ -7439,6 +7378,89 @@ describe("AntigravityAdapterV2 native checkpoint compaction detection", () => {
         assert.notInclude(turn5, "ONESHOT_TASK_STATE");
         assert.notInclude(turn5, "ONESHOT_TASK_RESUME");
         assert.notInclude(turn5, "OLD_PERSISTENT_ANCHOR");
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect(
+    "appends hot-loaded delegate_sender to sessionSystemPromptAppend only when T3 MCP instructions are active",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const random = yield* SecureRandom.SecureRandom;
+        const host = yield* ProviderHost.ProviderHost;
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-delegate-sender-" });
+        const promptsPath = path.join(dir, "runtime-prompts.md");
+        const prev = process.env.T3CODE_RUNTIME_PROMPTS_PATH;
+        process.env.T3CODE_RUNTIME_PROMPTS_PATH = promptsPath;
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            if (prev === undefined) {
+              delete process.env.T3CODE_RUNTIME_PROMPTS_PATH;
+            } else {
+              process.env.T3CODE_RUNTIME_PROMPTS_PATH = prev;
+            }
+          }),
+        );
+
+        const capturedAppends: Array<string | undefined> = [];
+        const stubRuntime = {
+          start: () => Effect.die("unused"),
+          prompt: () => Effect.die("unused"),
+          cancel: Effect.void,
+          handleSessionUpdate: () => Effect.void,
+          handleReadTextFile: () => Effect.void,
+        } as unknown as AcpSessionRuntime.AcpSessionRuntime["Service"];
+        const testFlavor = makeAntigravityAcpAdapterFlavor({
+          instanceId: ProviderInstanceId.make("antigravity-delegate-sender"),
+          random,
+          fileSystem: fs,
+          path,
+          host,
+          selfInvocation: { command: "node", args: [] },
+          defaultModel: Effect.succeed("gemini-4-neon"),
+          withProcess: (_close, effect) => effect,
+          makeRuntime: (runtimeInput) =>
+            Effect.sync(() => {
+              capturedAppends.push(runtimeInput.sessionSystemPromptAppend);
+              return stubRuntime;
+            }),
+        });
+        const baseInput = {
+          cwd: dir,
+          runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            cwd: dir,
+          }),
+          mcpServers: [],
+          acpMcpServers: [],
+          httpMcpServers: [],
+          interruptPromptOnCancel: false,
+          clientCapabilities: {},
+          clientInfo: { name: "t3-code", version: "0.0.0" },
+          onTermination: () => Effect.void,
+        };
+
+        yield* fs.writeFileString(promptsPath, "## delegate_sender\nAntigravity delegate rules\n");
+        yield* testFlavor.makeRuntime({
+          ...baseInput,
+          t3StaticInstructions: "## T3 Code orchestration",
+        });
+        yield* testFlavor.makeRuntime({ ...baseInput });
+
+        yield* fs.writeFileString(promptsPath, "## delegate_sender\n\n");
+        yield* testFlavor.makeRuntime({
+          ...baseInput,
+          t3StaticInstructions: "## T3 Code orchestration",
+        });
+
+        assert.include(
+          capturedAppends[0] ?? "",
+          "### Delegating tasks\n\nAntigravity delegate rules",
+        );
+        assert.notInclude(capturedAppends[1] ?? "", "Antigravity delegate rules");
+        assert.notInclude(capturedAppends[2] ?? "", "### Delegating tasks");
       }).pipe(Effect.provide(layerSession)),
   );
 });

@@ -895,6 +895,8 @@ export const OrchestratorMcpCapabilitiesResult = Schema.Struct({
     scheduledTasks: Schema.Boolean,
     maxBatchThreads: Schema.Number,
   }),
+  /** Live hot-reloaded guidance for delegating tasks (`delegate_sender` slot in runtime-prompts.md). */
+  delegationGuidance: Schema.optional(Schema.String),
 });
 export type OrchestratorMcpCapabilitiesResult = typeof OrchestratorMcpCapabilitiesResult.Type;
 

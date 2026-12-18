@@ -40,11 +40,6 @@ export interface AgentScopeShape {
    */
   readonly controlGroups: Effect.Effect<AgentControlGroups | undefined>;
   /**
-   * Confirms whether all processes belonging to the given runtime scope unit have exited.
-   * Returns `false` when still active/deactivating, populated, or unreadable.
-   */
-  readonly isUnitEmpty?: (unit: string) => Effect.Effect<boolean>;
-  /**
    * Forgets the thread's scope. The session manager calls it before it opens
    * a provider session, so a scope only answers for the session that launched
    * it, even when the next session runs without one (Cursor, OpenCode).
@@ -81,7 +76,6 @@ export const AgentScope = Context.Reference<AgentScopeShape>("@t3tools/shared/Ag
     hold: () => Effect.void,
     kill: () => Effect.succeed(false),
     controlGroups: Effect.undefined,
-    isUnitEmpty: () => Effect.succeed(true),
     clear: () => Effect.void,
   }),
 });

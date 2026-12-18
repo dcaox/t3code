@@ -11,6 +11,11 @@ import {
 } from "@t3tools/contracts";
 import { ACP_SESSION_MODE_OPTION_ID } from "@t3tools/provider-acp/server/sessionConfig";
 import * as Effect from "effect/Effect";
+import {
+  resolveMarkedRuntimePromptSync,
+  resolveRuntimePromptSlotSync,
+  type RuntimePromptSlot,
+} from "../orchestration-v2/RuntimePrompts.ts";
 
 /** How much a runtime mode allows, narrowest first. */
 export function runtimeModeRank(mode: RuntimeMode): number {
@@ -148,9 +153,31 @@ export const providerOptionDescriptors = (
 ): ReadonlyArray<ProviderOptionDescriptor> =>
   provider?.models.flatMap((model) => model.capabilities?.optionDescriptors ?? []) ?? [];
 
-/** The task as its child receives it, with the role the caller asked for. */
-export function taskPrompt(input: OrchestratorMcpDelegateTaskInput): string {
-  return input.role === undefined || input.role === "general"
-    ? input.task
-    : `Act as the ${input.role} sub-agent for this task.\n\n${input.task}`;
+/**
+ * The task as its child receives it, with the hot-reloaded runtime prompt slot for the role.
+ * Supports explicit leading `[slot:<name>]` / `#<name>` overrides (e.g. `[slot:cold_audit_observer]`)
+ * and avoids double-stacking when the caller already prefixed `cold_audit_observer` or the role slot.
+ */
+export function taskPrompt(
+  input: OrchestratorMcpDelegateTaskInput,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): string {
+  const marked = resolveMarkedRuntimePromptSync(input.task, env);
+  if (marked.matched) {
+    if (marked.disabled) {
+      return marked.remainder.length > 0 ? marked.remainder : input.task;
+    }
+    return marked.prompt;
+  }
+  const trimmedTask = input.task.trimStart();
+  const coldAuditObserver = resolveRuntimePromptSlotSync("cold_audit_observer", env).text;
+  if (coldAuditObserver !== undefined && trimmedTask.startsWith(coldAuditObserver)) {
+    return input.task;
+  }
+  const defaultSlot: RuntimePromptSlot = input.role === "review" ? "review_init" : "writer_init";
+  const slotText = resolveRuntimePromptSlotSync(defaultSlot, env).text;
+  if (slotText === undefined || trimmedTask.startsWith(slotText)) {
+    return input.task;
+  }
+  return `${slotText}\n\n${input.task}`;
 }

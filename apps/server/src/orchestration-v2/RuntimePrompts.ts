@@ -83,7 +83,7 @@ export interface ResolvedRuntimePromptSlot {
   readonly warning?: string;
 }
 
-export type ResolvedScheduledTaskPrompt =
+export type ResolvedMarkedRuntimePrompt =
   | {
       readonly matched: false;
       readonly disabled: false;
@@ -94,10 +94,13 @@ export type ResolvedScheduledTaskPrompt =
       readonly slot: RuntimePromptSlot;
       readonly disabled: boolean;
       readonly prompt: string;
+      readonly remainder: string;
       readonly source: LoadedRuntimePrompts["source"];
       readonly path?: string;
       readonly warning?: string;
     };
+
+export type ResolvedScheduledTaskPrompt = ResolvedMarkedRuntimePrompt;
 
 interface CachedRuntimePrompts {
   readonly mtimeMs: number;
@@ -316,13 +319,13 @@ export async function resolveRuntimePromptSlot(
 }
 
 /**
- * Resolves a scheduled task prompt that starts with `[slot:<slot>]` or `#<slot>` (whitelisted
- * slots only) at wakeup time. Unmarked prompts or unknown slot names are returned untouched.
+ * Resolves a prompt that starts with `[slot:<slot>]` or `#<slot>` (whitelisted slots only)
+ * synchronously from hot-reloaded `runtime-prompts.md`. Unmarked or unknown slots pass through untouched.
  */
-export async function resolveScheduledTaskPrompt(
+export function resolveMarkedRuntimePromptSync(
   prompt: string,
   env: Readonly<Record<string, string | undefined>> = process.env,
-): Promise<ResolvedScheduledTaskPrompt> {
+): ResolvedMarkedRuntimePrompt {
   const match = SCHEDULED_SLOT_MARKER_RE.exec(prompt);
   if (match === null) {
     return { matched: false, disabled: false, prompt };
@@ -339,6 +342,7 @@ export async function resolveScheduledTaskPrompt(
       slot: candidateSlot,
       disabled: true,
       prompt: "",
+      remainder,
       source: resolved.source,
       ...(resolved.path === undefined ? {} : { path: resolved.path }),
       ...(resolved.warning === undefined ? {} : { warning: resolved.warning }),
@@ -349,10 +353,22 @@ export async function resolveScheduledTaskPrompt(
     slot: candidateSlot,
     disabled: false,
     prompt: remainder.length > 0 ? `${resolved.text}\n\n${remainder}` : resolved.text,
+    remainder,
     source: resolved.source,
     ...(resolved.path === undefined ? {} : { path: resolved.path }),
     ...(resolved.warning === undefined ? {} : { warning: resolved.warning }),
   };
+}
+
+/**
+ * Resolves a scheduled task prompt that starts with `[slot:<slot>]` or `#<slot>` (whitelisted
+ * slots only) at wakeup time. Unmarked prompts or unknown slot names are returned untouched.
+ */
+export async function resolveScheduledTaskPrompt(
+  prompt: string,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): Promise<ResolvedScheduledTaskPrompt> {
+  return resolveMarkedRuntimePromptSync(prompt, env);
 }
 
 /** @internal Exposed for tests that reset process-local cache/warning deduplication state. */

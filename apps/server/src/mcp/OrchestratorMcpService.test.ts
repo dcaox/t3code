@@ -1928,6 +1928,86 @@ describe("OrchestratorMcpService provider resolution", () => {
       }),
   );
 
+  it.effect(
+    "hot-reloads delegationGuidance from delegate_sender on capabilities() and omits when empty",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-mcp-caps-guidance-" });
+        const promptsPath = `${dir}/runtime-prompts.md`;
+        const prev = process.env.T3CODE_RUNTIME_PROMPTS_PATH;
+        process.env.T3CODE_RUNTIME_PROMPTS_PATH = promptsPath;
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            if (prev === undefined) {
+              delete process.env.T3CODE_RUNTIME_PROMPTS_PATH;
+            } else {
+              process.env.T3CODE_RUNTIME_PROMPTS_PATH = prev;
+            }
+          }),
+        );
+        const parentThreadId = ThreadId.make("thread:mcp-caps-guidance");
+        const scope: McpInvocationScope = {
+          environmentId: EnvironmentId.make("environment:mcp-caps-guidance"),
+          requestNamespace: "provider-session:mcp-caps-guidance",
+          thread: {
+            threadId: parentThreadId,
+            providerSessionId: "provider-session:mcp-caps-guidance",
+            providerInstanceId: ProviderInstanceId.make("antigravity"),
+          },
+          client: undefined,
+          capabilities: new Set(["orchestration"]),
+          issuedAt: 1,
+        };
+        const layerDependencies = Layer.mergeAll(
+          NodeServices.layer,
+          NodeCrypto.layer,
+          Layer.mock(ThreadManagementService.ThreadManagementService)({
+            getThreadRecords: () =>
+              Effect.succeed({
+                thread: {
+                  id: parentThreadId,
+                  projectId: ProjectId.make("project:mcp-caps-guidance"),
+                  modelSelection: {
+                    instanceId: ProviderInstanceId.make("antigravity"),
+                    model: "gemini-4-neon",
+                  },
+                  runtimeMode: "full-access",
+                  interactionMode: "default",
+                },
+                runs: [],
+                subagents: [],
+                contextTransfers: [],
+              } as never),
+          }),
+          ServerSettings.layerTest(),
+          Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
+          Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+            list: () => Effect.succeed([]),
+          }),
+          Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedNone }),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+          Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+        );
+
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          yield* fs.writeFileString(promptsPath, "## delegate_sender\nHot guidance V1\n");
+          const first = yield* service.capabilities(scope);
+          assert.equal(first.delegationGuidance, "Hot guidance V1");
+
+          yield* fs.writeFileString(promptsPath, "## delegate_sender\nHot guidance V2 updated\n");
+          const second = yield* service.capabilities(scope);
+          assert.equal(second.delegationGuidance, "Hot guidance V2 updated");
+
+          yield* fs.writeFileString(promptsPath, "## delegate_sender\n\n");
+          const cleared = yield* service.capabilities(scope);
+          assert.isUndefined(cleared.delegationGuidance);
+        }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(layerDependencies))));
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
   describe("listed models", () => {
     const opencodeInstanceId = ProviderInstanceId.make("opencode");
     const model = (slug: string, extra: Partial<ServerProvider["models"][number]> = {}) => ({

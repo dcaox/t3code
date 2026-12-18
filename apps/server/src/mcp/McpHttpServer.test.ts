@@ -1,4 +1,10 @@
+// oxlint-disable effecttsgo/node-builtin-import -- temp file fixture for hot-reload delegate_sender test
+import * as NodeFSP from "node:fs/promises";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
+import { clearRuntimePromptsCacheForTests } from "../orchestration-v2/RuntimePrompts.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import { expect, it } from "@effect/vitest";
@@ -2091,6 +2097,104 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
         "schedule_task",
         "small_budget_tool",
       ]);
+
+      // Verify live hot-reload of `delegate_sender` slot in delegate_task description over HTTP tools/list + tool_search.
+      const tmp = yield* Effect.promise(() =>
+        NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-mcp-delegate-sender-")),
+      );
+      const promptsPath = NodePath.join(tmp, "runtime-prompts.md");
+      const previousEnv = process.env.T3CODE_RUNTIME_PROMPTS_PATH;
+      try {
+        clearRuntimePromptsCacheForTests();
+        process.env.T3CODE_RUNTIME_PROMPTS_PATH = promptsPath;
+        yield* Effect.promise(() =>
+          NodeFSP.writeFile(promptsPath, "## delegate_sender\n\n热更新派工提示 V1。\n", {
+            mode: 0o644,
+          }),
+        );
+        const listDelegateDescription = (tok: string) =>
+          session(tok).pipe(
+            Effect.flatMap(() =>
+              httpClient
+                .post("/mcp", {
+                  headers: {
+                    authorization: `Bearer ${tok}`,
+                    accept: "application/json, text/event-stream",
+                    "mcp-protocol-version": "2025-06-18",
+                  },
+                  body: HttpBody.text(
+                    JSON.stringify({
+                      jsonrpc: "2.0",
+                      id: 1,
+                      method: "initialize",
+                      params: {
+                        protocolVersion: "2025-06-18",
+                        capabilities: {},
+                        clientInfo: { name: "test", version: "1.0.0" },
+                      },
+                    }),
+                    "application/json",
+                  ),
+                })
+                .pipe(
+                  Effect.flatMap((initRes) =>
+                    httpClient.post("/mcp", {
+                      headers: {
+                        authorization: `Bearer ${tok}`,
+                        accept: "application/json, text/event-stream",
+                        "mcp-session-id": initRes.headers["mcp-session-id"]!,
+                        "mcp-protocol-version": "2025-06-18",
+                      },
+                      body: HttpBody.text(
+                        JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
+                        "application/json",
+                      ),
+                    }),
+                  ),
+                  Effect.flatMap((res) => res.text),
+                  Effect.map((text) => {
+                    const msg = text
+                      .split("\n")
+                      .filter((line) => line.startsWith("data: ") || line.startsWith("{"))
+                      .map(
+                        (line) =>
+                          JSON.parse(line.replace(/^data: /u, "")) as {
+                            id?: number;
+                            result?: {
+                              tools: ReadonlyArray<{ name: string; description?: string }>;
+                            };
+                          },
+                      )
+                      .find((entry) => entry.id === 2);
+                    return msg?.result?.tools.find((t) => t.name === "delegate_task")?.description;
+                  }),
+                ),
+            ),
+          );
+
+        expect(yield* listDelegateDescription("otherToken")).toBe(
+          "Delegates a task.\n\n热更新派工提示 V1。",
+        );
+        // Edit file on disk -> hot-reloads immediately without restarting MCP server.
+        yield* Effect.promise(() =>
+          NodeFSP.writeFile(promptsPath, "## delegate_sender\n\n热更新派工提示 V2。\n", {
+            mode: 0o644,
+          }),
+        );
+        expect(yield* listDelegateDescription("otherToken")).toBe(
+          "Delegates a task.\n\n热更新派工提示 V2。",
+        );
+        // Emptying the slot cleanly reverts to the base description.
+        yield* Effect.promise(() =>
+          NodeFSP.writeFile(promptsPath, "## delegate_sender\n\n", { mode: 0o644 }),
+        );
+        expect(yield* listDelegateDescription("otherToken")).toBe("Delegates a task.");
+      } finally {
+        if (previousEnv === undefined) delete process.env.T3CODE_RUNTIME_PROMPTS_PATH;
+        else process.env.T3CODE_RUNTIME_PROMPTS_PATH = previousEnv;
+        clearRuntimePromptsCacheForTests();
+        yield* Effect.promise(() => NodeFSP.rm(tmp, { recursive: true, force: true }));
+      }
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

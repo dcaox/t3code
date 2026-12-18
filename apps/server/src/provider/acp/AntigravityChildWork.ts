@@ -20,11 +20,7 @@ import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 
-import {
-  antigravityManagedPath,
-  antigravityManagedPathStatus,
-  antigravityProfileRoot,
-} from "./AntigravityProfilePaths.ts";
+import { antigravityManagedPath, antigravityProfileRoot } from "./AntigravityProfilePaths.ts";
 import {
   boundAntigravityToolText,
   isCutAntigravityToolText,
@@ -35,13 +31,10 @@ import {
 const STEP_METADATA = 5;
 const METADATA_TOOL_CALL = 4;
 const STEP_PLANNER_RESPONSE = 20;
-const PLANNER_RESPONSE_TEXT = 1;
-const PLANNER_THINKING_TEXT = 3;
 const PLANNER_TOOL_CALLS = 7;
 const STEP_INVOKE_SUBAGENT = 143;
 const INVOKE_SPECS = 9;
 const INVOKE_RESULTS = 10;
-const SIDE_EFFECT_TOOL_STEP_TYPE = 132;
 const INVOKE_SUBAGENT_STEP_TYPE = 127;
 
 // One open reads at most this much; past any bound the batch view stays as it was.
@@ -236,17 +229,6 @@ export const antigravityPlannerStepHasToolCalls = safely((payload): boolean | un
   const planner = message(payload, STEP_PLANNER_RESPONSE);
   if (planner === undefined) return undefined;
   return messages(planner, PLANNER_TOOL_CALLS).length > 0;
-});
-
-/** Whether a protobuf `PLANNER_RESPONSE` step payload already streamed model output (text, thinking, or tool calls). */
-export const antigravityPlannerStepHasModelOutput = safely((payload): boolean | undefined => {
-  const planner = message(payload, STEP_PLANNER_RESPONSE);
-  if (planner === undefined) return false;
-  return (
-    messages(planner, PLANNER_RESPONSE_TEXT).some((chunk) => chunk.length > 0) ||
-    messages(planner, PLANNER_THINKING_TEXT).some((chunk) => chunk.length > 0) ||
-    messages(planner, PLANNER_TOOL_CALLS).some((call) => call.length > 0)
-  );
 });
 
 const plannerInvokeCallIds = safely((payload): ReadonlyArray<string> => {
@@ -1470,7 +1452,7 @@ const BACKGROUND_TASK_STARTED = /^Tool is running as a background task with task
 const BACKGROUND_TASK_FINISHED = /^Task id "([^"]+)" finished with result:/u;
 const BACKGROUND_TASK_CANCELLED =
   /^(?:Created At: .*\nCompleted At: .*\n)*Task "([^"]+)" cancelled\.\s*$/u;
-const RUNNING_STEP_STATUSES = new Set(["RUNNING", "PENDING", "IN_PROGRESS", "WAITING"]);
+const RUNNING_STEP_STATUSES = new Set(["RUNNING", "PENDING", "IN_PROGRESS"]);
 const isRunningStep = (step: TranscriptStep) =>
   RUNNING_STEP_STATUSES.has(step.status?.trim().toUpperCase() ?? "");
 const recordedSince = (step: TranscriptStep, agentStartedAt: number) => {
@@ -1682,31 +1664,30 @@ const decodeInboxPriorityMessage = Schema.decodeUnknownOption(
   ),
 );
 
-/** Read all unread high-priority inbox message keys; `complete` is false if the inbox could not be read in full. */
-async function readUnreadWakingInboxMessageKeys(
+/** Whether a high-priority message waits unread; `undefined` when the inbox cannot be read in full. */
+async function readUnreadWakingInboxMessage(
   profileRoot: string,
   sessionId: string,
-): Promise<{ readonly keys: ReadonlyArray<string>; readonly complete: boolean }> {
+): Promise<boolean | undefined> {
   const directory = ["antigravity-acp", "brain", sessionId, ".system_generated", "messages"];
   const inbox = await antigravityManagedPath(profileRoot, directory, "directory");
-  if (inbox === undefined) return { keys: [], complete: true };
+  if (inbox === undefined) return false;
   const entries = await NodeFSP.readdir(inbox.path).catch(() => undefined);
-  if (entries === undefined) return { keys: [], complete: false };
+  if (entries === undefined) return undefined;
   const messageNames = entries.filter((name) => name.endsWith(".json") && name !== "read.json");
-  if (messageNames.length === 0) return { keys: [], complete: true };
-  if (messageNames.length > MAX_INBOX_DIRECTORY_FILES) return { keys: [], complete: false };
+  if (messageNames.length === 0) return false;
+  if (messageNames.length > MAX_INBOX_DIRECTORY_FILES) return undefined;
   let readReceipts: Readonly<Record<string, boolean>> = {};
   if (entries.includes("read.json")) {
     const rawReceipts = await readManagedChildFile(inbox.path, "read.json");
-    if (rawReceipts === undefined) return { keys: [], complete: false };
+    if (rawReceipts === undefined) return undefined;
     const decodedReceipts = decodeReadReceipts(rawReceipts);
-    if (Option.isNone(decodedReceipts)) return { keys: [], complete: false };
+    if (Option.isNone(decodedReceipts)) return undefined;
     readReceipts = decodedReceipts.value;
   }
   const unreadNames = messageNames.filter((name) => readReceipts[name.slice(0, -5)] !== true);
-  if (unreadNames.length === 0) return { keys: [], complete: true };
-  if (unreadNames.length > MAX_MESSAGE_FILES) return { keys: [], complete: false };
-  const keys: Array<string> = [];
+  if (unreadNames.length === 0) return false;
+  if (unreadNames.length > MAX_MESSAGE_FILES) return undefined;
   let unreadable = false;
   for (const name of unreadNames) {
     const raw = await readManagedChildFile(inbox.path, name);
@@ -1716,33 +1697,16 @@ async function readUnreadWakingInboxMessageKeys(
       continue;
     }
     if (decoded.value.id !== undefined && readReceipts[decoded.value.id] === true) continue;
-    if (decoded.value.priority === HIGH_PRIORITY_MESSAGE) {
-      keys.push(`${name}:${decoded.value.id ?? ""}`);
-    }
+    if (decoded.value.priority === HIGH_PRIORITY_MESSAGE) return true;
   }
-  keys.sort();
-  return { keys, complete: !unreadable };
+  return unreadable ? undefined : false;
 }
 
-/** Whether a high-priority message waits unread; `undefined` when the inbox cannot be read in full. */
-async function readUnreadWakingInboxMessage(
+async function hasUnreadWakingInboxMessage(
   profileRoot: string,
   sessionId: string,
-): Promise<boolean | undefined> {
-  const unread = await readUnreadWakingInboxMessageKeys(profileRoot, sessionId);
-  if (unread.keys.length > 0) return true;
-  return unread.complete ? false : undefined;
-}
-
-function isPendingTranscriptStep(lastStep: typeof TranscriptLine.Type): boolean {
-  if (lastStep.type === "SYSTEM_MESSAGE") {
-    return (
-      lastStep.content === undefined ||
-      lastStep.content.includes(`priority=${HIGH_PRIORITY_MESSAGE}`) ||
-      !lastStep.content.includes(`priority=${LOW_PRIORITY_MESSAGE}`)
-    );
-  }
-  return lastStep.type === "PLANNER_RESPONSE" && isRunningStep(lastStep);
+): Promise<boolean> {
+  return (await readUnreadWakingInboxMessage(profileRoot, sessionId)) === true;
 }
 
 async function readLastTranscriptLine(
@@ -1876,233 +1840,32 @@ export const readAntigravityExecutedModel = Effect.fn("readAntigravityExecutedMo
   },
 );
 
-interface AntigravityRetiredPendingReply {
-  readonly stepIndexUpTo?: number;
-  readonly unreadWakeIds?: ReadonlyArray<string>;
-  readonly ignoreUnindexedTranscriptStep?: boolean;
-}
-
 /**
- * Captures the specific unread inbox wakes and/or pending transcript step present at timeout so
- * later idle checks can ignore only that retired work while still protecting newly arrived wakes
- * or steps.
+ * True when `agy` has a high-priority wake queued in the session's inbox or already dequeued as
+ * the trailing `SYSTEM_MESSAGE` step in `transcript.jsonl` with no `PLANNER_RESPONSE` yet.
+ * Fails closed when records are missing, linked, or unreadable.
  */
-export const snapshotAntigravityPendingReply = Effect.fn("snapshotAntigravityPendingReply")(
+export const readAntigravityPendingReply = Effect.fn("readAntigravityPendingReply")(
   function* (input: { readonly profileDirectory: string; readonly sessionId: string }) {
-    if (!NATIVE_ID.test(input.sessionId)) return undefined;
-    const snapshot = async (): Promise<AntigravityRetiredPendingReply | undefined> => {
+    if (!NATIVE_ID.test(input.sessionId)) return false;
+    const read = async (): Promise<boolean> => {
       const profileRoot = await antigravityProfileRoot(input.profileDirectory);
-      if (profileRoot === undefined) return undefined;
-      const unread = await readUnreadWakingInboxMessageKeys(profileRoot, input.sessionId);
+      if (profileRoot === undefined) return false;
+      if (await hasUnreadWakingInboxMessage(profileRoot, input.sessionId)) return true;
       const lastStep = await readLastTranscriptLine(profileRoot, input.sessionId);
-      const pendingStep =
-        lastStep !== undefined && isPendingTranscriptStep(lastStep) ? lastStep : undefined;
-      if (!unread.complete && unread.keys.length === 0 && pendingStep === undefined) {
-        return undefined;
-      }
-      return {
-        unreadWakeIds: unread.keys,
-        ...(pendingStep?.step_index === undefined ? {} : { stepIndexUpTo: pendingStep.step_index }),
-        ...(pendingStep !== undefined && pendingStep.step_index === undefined
-          ? { ignoreUnindexedTranscriptStep: true }
-          : {}),
-      };
-    };
-    return yield* Effect.tryPromise({
-      try: snapshot,
-      catch: (cause) => new AntigravityChildWorkReadError({ cause }),
-    }).pipe(Effect.orElseSucceed(() => undefined));
-  },
-);
-
-export type AntigravityPendingReplyStatus = "yes" | "no" | "unknown";
-
-async function readTranscriptPendingStatus(
-  profileRoot: string,
-  sessionId: string,
-  ignoreRetired?: AntigravityRetiredPendingReply,
-): Promise<AntigravityPendingReplyStatus> {
-  const status = await antigravityManagedPathStatus(
-    profileRoot,
-    ["antigravity-acp", "brain", sessionId, ".system_generated", "logs", "transcript.jsonl"],
-    "file",
-  );
-  if (status._tag === "untrusted") return "unknown";
-  if (status._tag === "missing") return "no";
-  const handle = await NodeFSP.open(
-    status.path,
-    NodeFS.constants.O_RDONLY | (NodeFS.constants.O_NOFOLLOW ?? 0),
-  );
-  try {
-    const fileStat = await handle.stat();
-    if (!fileStat.isFile()) return "unknown";
-    if (fileStat.size === 0) return "no";
-    let decodedStep: typeof TranscriptLine.Type | undefined;
-    for (const byteCap of [PENDING_REPLY_TAIL_BYTES, TRANSCRIPT_BYTE_CAP]) {
-      const start = Math.max(0, fileStat.size - byteCap);
-      const buffer = Buffer.alloc(fileStat.size - start);
-      const { bytesRead } = await handle.read(buffer, 0, buffer.length, start);
-      let end = bytesRead;
-      while (end > 0 && (buffer[end - 1] === 0x0a || buffer[end - 1] === 0x0d)) {
-        end -= 1;
-      }
-      if (end === 0) {
-        if (start === 0) return "no";
-        continue;
-      }
-      const trimmed = buffer.subarray(0, end);
-      const lastNewline = trimmed.lastIndexOf(0x0a);
-      if (lastNewline === -1 && start > 0) continue;
-      const line = trimmed.toString("utf8", lastNewline + 1);
-      decodedStep = Option.getOrUndefined(decodeTranscriptLine(line));
-      break;
-    }
-    if (decodedStep === undefined) return "unknown";
-    if (!isPendingTranscriptStep(decodedStep)) return "no";
-    if (
-      ignoreRetired?.stepIndexUpTo !== undefined &&
-      decodedStep.step_index !== undefined &&
-      decodedStep.step_index <= ignoreRetired.stepIndexUpTo
-    ) {
-      return "no";
-    }
-    if (
-      decodedStep.step_index === undefined &&
-      ignoreRetired?.ignoreUnindexedTranscriptStep === true
-    ) {
-      return "no";
-    }
-    return "yes";
-  } finally {
-    await handle.close();
-  }
-}
-
-/**
- * Tri-state check for whether `agy` has a high-priority wake queued in inbox, dequeued in
- * `transcript.jsonl`, or actively running/pending. Returns `"unknown"` when records are unreadable
- * or untrusted so callers never treat uncertainty as idle.
- */
-export const readAntigravityPendingReplyStatus = Effect.fn("readAntigravityPendingReplyStatus")(
-  function* (input: {
-    readonly profileDirectory: string;
-    readonly sessionId: string;
-    readonly ignoreRetired?: AntigravityRetiredPendingReply;
-  }): Effect.fn.Return<AntigravityPendingReplyStatus> {
-    if (!NATIVE_ID.test(input.sessionId)) return "unknown";
-    const read = async (): Promise<AntigravityPendingReplyStatus> => {
-      const profileRoot = await antigravityProfileRoot(input.profileDirectory);
-      if (profileRoot === undefined) {
-        try {
-          await NodeFSP.lstat(input.profileDirectory);
-          return "unknown";
-        } catch (error) {
-          const code = (error as NodeJS.ErrnoException | undefined)?.code;
-          return code === "ENOENT" || code === "ENOTDIR" ? "no" : "unknown";
-        }
-      }
-      const unread = await readUnreadWakingInboxMessageKeys(profileRoot, input.sessionId);
-      const ignoredWakeIds =
-        input.ignoreRetired?.unreadWakeIds === undefined
-          ? undefined
-          : new Set(input.ignoreRetired.unreadWakeIds);
-      if (unread.keys.some((key) => ignoredWakeIds?.has(key) !== true)) {
-        return "yes";
-      }
-      if (!unread.complete) {
-        return "unknown";
-      }
-      return await readTranscriptPendingStatus(profileRoot, input.sessionId, input.ignoreRetired);
+      if (lastStep === undefined || lastStep.type !== "SYSTEM_MESSAGE") return false;
+      return (
+        lastStep.content === undefined ||
+        lastStep.content.includes(`priority=${HIGH_PRIORITY_MESSAGE}`) ||
+        !lastStep.content.includes(`priority=${LOW_PRIORITY_MESSAGE}`)
+      );
     };
     return yield* Effect.tryPromise({
       try: read,
       catch: (cause) => new AntigravityChildWorkReadError({ cause }),
-    }).pipe(Effect.orElseSucceed(() => "unknown" as const));
+    }).pipe(Effect.orElseSucceed(() => false));
   },
 );
-
-/**
- * True when `agy` has a high-priority wake queued in the session's inbox, already dequeued as
- * the trailing `SYSTEM_MESSAGE` step in `transcript.jsonl` with no `PLANNER_RESPONSE` yet, or
- * an actively running/pending `PLANNER_RESPONSE` step.
- * Fails closed when records are missing, linked, or unreadable.
- */
-export const readAntigravityPendingReply = Effect.fn("readAntigravityPendingReply")(
-  function* (input: {
-    readonly profileDirectory: string;
-    readonly sessionId: string;
-    readonly ignoreRetired?: AntigravityRetiredPendingReply;
-  }) {
-    return (yield* readAntigravityPendingReplyStatus(input)) === "yes";
-  },
-);
-
-/**
- * Checks whether detached subagents or swarm workers under `rootSessionId` remain active or
- * unreadable on disk so automatic recovery/restart never spawns a duplicate executor over them.
- */
-export const readAntigravityDetachedSideEffectRisk = Effect.fn(
-  "readAntigravityDetachedSideEffectRisk",
-)(function* (input: {
-  readonly profileDirectory: string;
-  readonly rootSessionId: string;
-}): Effect.fn.Return<"none" | "unconfirmed_or_present"> {
-  if (!NATIVE_ID.test(input.rootSessionId)) return "none";
-  const read = async (): Promise<"none" | "unconfirmed_or_present"> => {
-    const profileRoot = await antigravityProfileRoot(input.profileDirectory);
-    if (profileRoot === undefined) {
-      try {
-        await NodeFSP.lstat(input.profileDirectory);
-        return "unconfirmed_or_present";
-      } catch (error) {
-        const code = (error as NodeJS.ErrnoException | undefined)?.code;
-        return code === "ENOENT" || code === "ENOTDIR" ? "none" : "unconfirmed_or_present";
-      }
-    }
-    const subagentsStatus = await antigravityManagedPathStatus(
-      profileRoot,
-      ["antigravity-acp", "brain", input.rootSessionId, ".system_generated", "subagents"],
-      "directory",
-    );
-    if (subagentsStatus._tag === "untrusted") return "unconfirmed_or_present";
-    if (subagentsStatus._tag === "present") {
-      const entries = await NodeFSP.readdir(subagentsStatus.path).catch(() => undefined);
-      if (entries === undefined) return "unconfirmed_or_present";
-      const childIds = entries.flatMap((name) =>
-        name.endsWith(".json") && NATIVE_ID.test(name.slice(0, -5)) ? [name.slice(0, -5)] : [],
-      );
-      if (childIds.length > MAX_DETACHED_CHILDREN) return "unconfirmed_or_present";
-      let parent: ParentInbox | undefined;
-      for (const childId of childIds) {
-        const record = await readDetachedSubagent(profileRoot, input.rootSessionId, childId);
-        if (record === undefined) return "unconfirmed_or_present";
-        if (record.state === "SUBAGENT_STATE_KILLED") continue;
-        parent ??= await readParentInbox(profileRoot, input.rootSessionId);
-        const childInbox = await readInbox(profileRoot, childId).catch(() => undefined);
-        if (childInbox === undefined) return "unconfirmed_or_present";
-        if (!instructedSinceReport(parent.reported, childId, childInbox, input.rootSessionId)) {
-          continue;
-        }
-        if (await stoppedByNotice(profileRoot, childId, childInbox, parent.stoppedAt)) continue;
-        return "unconfirmed_or_present";
-      }
-    }
-    const swarmMembers = await readDiskSwarmMembersByConversationId(
-      profileRoot,
-      input.rootSessionId,
-    );
-    for (const member of swarmMembers.values()) {
-      if (!member.killed && !member.parked && !member.stopped) {
-        return "unconfirmed_or_present";
-      }
-    }
-    return "none";
-  };
-  return yield* Effect.tryPromise({
-    try: read,
-    catch: (cause) => new AntigravityChildWorkReadError({ cause }),
-  }).pipe(Effect.orElseSucceed(() => "unconfirmed_or_present" as const));
-});
 
 /**
  * agy 1.5 children outlive their `invoke_subagent` call and the agent reports no end for them:

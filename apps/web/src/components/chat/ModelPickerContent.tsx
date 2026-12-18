@@ -47,7 +47,7 @@ import {
   ComboboxItem,
   ComboboxListVirtualized,
 } from "../ui/combobox";
-import { getDisplayModelName, type ModelEsque } from "./providerIconUtils";
+import { ModelEsque } from "./providerIconUtils";
 import { isCommandPaletteOpen } from "../../commandPaletteBus";
 import { useOwnerWindow } from "../../lib/ownerWindow";
 import { registerModelPickerContent } from "../../modelPickerVisibility";
@@ -177,10 +177,8 @@ const EMPTY_MODEL_JUMP_LABELS = new Map<string, string>();
 const MODEL_LIST_ESTIMATED_ITEM_SIZE = 32;
 // Rendered heights in `--spacing` units. Chrome is the search box and list padding, plus a 1px border.
 const ROW_UNITS = 8;
-const SUB_PROVIDER_ROW_UNITS = 11.5;
 const ROW_SEPARATOR_UNITS = 0.5;
 const LIST_CHROME_UNITS = 15.5;
-const WIDE_MODEL_NAME_LENGTH = 24;
 
 function ModelListSeparator() {
   return <div className="h-0.5" />;
@@ -650,37 +648,30 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
   // Fit the tallest tab so switching tabs never resizes the popup and moves the rail under the cursor.
   const tallestTabUnits = (() => {
     const unitsByTab = new Map<ProviderInstanceId | "favorites", number>();
-    const addRow = (tab: ProviderInstanceId | "favorites", rowUnits = ROW_UNITS) => {
+    const addRow = (tab: ProviderInstanceId | "favorites") => {
       const previous = unitsByTab.get(tab);
       unitsByTab.set(
         tab,
-        previous === undefined ? rowUnits : previous + ROW_SEPARATOR_UNITS + rowUnits,
+        previous === undefined ? ROW_UNITS : previous + ROW_SEPARATOR_UNITS + ROW_UNITS,
       );
     };
     const tabsWithLegacyRow = new Set<ProviderInstanceId>();
     for (const model of flatModels) {
       if (!matchesLockedProvider(model)) continue;
       const isFavorite = favoritesSet.has(providerModelKey(model.instanceId, model.slug));
-      const rowUnits = model.subProvider ? SUB_PROVIDER_ROW_UNITS : ROW_UNITS;
-      if (isFavorite) addRow("favorites", rowUnits);
+      if (isFavorite) addRow("favorites");
       if (model.isLegacy && !isFavorite) {
         tabsWithLegacyRow.add(model.instanceId);
       } else {
-        addRow(model.instanceId, rowUnits);
+        addRow(model.instanceId);
       }
     }
     for (const instanceId of tabsWithLegacyRow) addRow(instanceId);
     for (const [instanceId, subProviders] of subProvidersByInstance) {
-      for (const _subProvider of subProviders) addRow(instanceId, SUB_PROVIDER_ROW_UNITS);
+      for (const _subProvider of subProviders) addRow(instanceId);
     }
     return Math.max(0, ...unitsByTab.values());
   })();
-  // Keep width stable across tabs; widen when sub-providers or long names would otherwise clip.
-  const needsWiderList = flatModels.some(
-    (model) =>
-      matchesLockedProvider(model) &&
-      (Boolean(model.subProvider) || getDisplayModelName(model).length > WIDE_MODEL_NAME_LENGTH),
-  );
   const lockedDisabledInstanceIds = (() => {
     if (!isLocked) {
       return undefined;
@@ -975,8 +966,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
       <div
         ref={pickerContentRef}
         className={cn(
-          "relative flex min-w-0 w-screen flex-row overflow-hidden",
-          needsWiderList ? "max-w-104" : "max-w-90",
+          "relative flex w-screen max-w-90 flex-row overflow-hidden",
           props.docked ? "max-sm:h-56 max-sm:w-full max-sm:max-w-none" : "max-h-86.5",
         )}
         // Docked, the popup sets the height; a minimum here would overflow short windows.

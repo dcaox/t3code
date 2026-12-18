@@ -41,6 +41,7 @@ type TestPrompt = Pick<ProviderAdapterV2SteerInput, "threadId" | "message"> & {
     ProviderAdapterV2TurnInput["providerThread"],
     "pendingBackgroundTasks"
   >;
+  readonly runOrdinal?: number;
   readonly appContext: TestAppContext;
   readonly inlineContextLength?: number;
   readonly resume?: boolean;
@@ -305,8 +306,19 @@ it.effect(
       const withdrawn = withCurrentTaskSnapshot(yield* on("pi", agentTurnInput));
       assert.include(withdrawn, "不再绑定原长任务");
       assert.notInclude(withdrawn, "已撤回");
-      // Once unbound invalidation is emitted, subsequent unbound turns stay silent.
-      assert.strictEqual(yield* on("pi", agentTurnInput), agentTurnInput);
+      // Once unbound invalidation is emitted, subsequent unbound turns emit no task anchor or
+      // task signal (only the hot-reloaded writer_revision runtime event for follow-up agent turns).
+      const unboundFollowup = yield* on("pi", agentTurnInput);
+      assert.deepEqual(
+        unboundFollowup.appContext.filter((n) => n.key !== "mcp_app_1"),
+        [
+          {
+            key: "t3_runtime_event",
+            text: BUILTIN_RUNTIME_PROMPTS.writer_revision,
+            delivery: "current",
+          },
+        ],
+      );
     }),
 );
 
@@ -331,7 +343,21 @@ it.effect("rejects remote origins, missing, ambiguous and unrelated bindings", (
     );
     for (const status of ["unavailable", "none"] as const) {
       const on = makeLongTaskContext(baseStore, enabled, async () => ({ status }));
-      assert.strictEqual(yield* on("opencode", agentTurnInput), agentTurnInput);
+      // Initial delegated turn (runOrdinal: 1) stays untouched when unbound (writer_init comes from taskPrompt).
+      const initialTurn = { ...agentTurnInput, runOrdinal: 1 };
+      assert.strictEqual(yield* on("opencode", initialTurn), initialTurn);
+      // Follow-up agent turn still receives hot-reloaded writer_revision even when unbound.
+      const followupOut = yield* on("opencode", agentTurnInput);
+      assert.deepEqual(
+        followupOut.appContext.filter((n) => n.key !== "mcp_app_1"),
+        [
+          {
+            key: "t3_runtime_event",
+            text: BUILTIN_RUNTIME_PROMPTS.writer_revision,
+            delivery: "current",
+          },
+        ],
+      );
     }
     const ambiguous = yield* makeLongTaskContext(baseStore, enabled, async () => ({
       status: "ambiguous",
@@ -345,7 +371,8 @@ it.effect("rejects remote origins, missing, ambiguous and unrelated bindings", (
     const failed = makeLongTaskContext(baseStore, enabled, () =>
       Promise.reject(new Error("private")),
     );
-    assert.strictEqual(yield* failed("codex", agentTurnInput), agentTurnInput);
+    const failedInitial = { ...agentTurnInput, runOrdinal: 1 };
+    assert.strictEqual(yield* failed("codex", failedInitial), failedInitial);
   }),
 );
 
@@ -904,10 +931,11 @@ it.effect(
 
       const reviewerTurn: TestPrompt = {
         threadId: reviewerId,
+        runOrdinal: 1,
         providerThread: { pendingBackgroundTasks: [] },
         message: {
           messageId: MessageId.make("author-brief-1"),
-          text: "Act as the review sub-agent for this task.\n\n作者 brief：请审阅 Stage 3 diff。",
+          text: `${BUILTIN_RUNTIME_PROMPTS.review_init}\n\n作者 brief：请审阅 Stage 3 diff。`,
           createdBy: "agent",
           creationSource: "mcp",
           senderThreadId: ownerId,
@@ -992,5 +1020,235 @@ it.effect(
           : { status: "none" },
       )("codex", reviewerTurn);
       assert.strictEqual(leakedCheck, reviewerTurn);
+    }),
+);
+
+it.effect(
+  "injects hot-reloaded callback_milestone, writer_revision, and review_followup BEFORE meta.md binding checks without clobbering anchors or signals",
+  () =>
+    Effect.gen(function* () {
+      const tmp = yield* Effect.promise(() =>
+        NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-ltc-event-slots-")),
+      );
+      const promptsPath = NodePath.join(tmp, "runtime-prompts.md");
+      try {
+        clearRuntimePromptsCacheForTests();
+        yield* Effect.promise(() =>
+          NodeFSP.writeFile(
+            promptsPath,
+            [
+              "## writer_revision",
+              "",
+              "热更新写者修订 V1。",
+              "",
+              "## review_followup",
+              "",
+              "热更新复审 V1。",
+              "",
+              "## callback_milestone",
+              "",
+              "热更新回调里程碑 V1。",
+              "",
+            ].join("\n"),
+            { mode: 0o644 },
+          ),
+        );
+        const envWithPrompts = {
+          ...enabled,
+          T3CODE_RUNTIME_PROMPTS_PATH: promptsPath,
+        };
+        const reviewThreadId = ThreadId.make("reviewer-unbound");
+        const store = {
+          ...baseStore,
+          getThread: (id: ThreadId) =>
+            Effect.succeed(
+              id === reviewThreadId
+                ? { id: reviewThreadId, lineage, delegatedRole: "review" as const }
+                : { id, lineage },
+            ),
+        };
+        const unbound = makeLongTaskContext(store, envWithPrompts, async () => ({
+          status: "none",
+        }));
+
+        // 1. Unbound delegatedCompletion -> callback_milestone fires without meta.md!
+        const callbackInput: TestPrompt = {
+          threadId: parent,
+          providerThread: { pendingBackgroundTasks: [] },
+          message: {
+            messageId: MessageId.make("cb-1"),
+            text: "Subagent finished with result.",
+            createdBy: "agent",
+            creationSource: "server",
+            delegatedCompletion: true,
+            attachments: [],
+          },
+          appContext: [],
+        };
+        const cbOut = yield* unbound("antigravity", callbackInput);
+        assert.deepEqual(cbOut.appContext, [
+          { key: "t3_runtime_event", text: "热更新回调里程碑 V1。", delivery: "current" },
+        ]);
+
+        // 2. Unbound non-review follow-up -> writer_revision fires; initial delegated turn (runOrdinal=1) skips it.
+        const initialWriterOut = yield* unbound("codex", { ...agentTurnInput, runOrdinal: 1 });
+        assert.strictEqual(initialWriterOut, initialWriterOut);
+        assert.deepEqual(initialWriterOut.appContext, agentTurnInput.appContext);
+        const followupWriterOut = yield* unbound("codex", { ...agentTurnInput, runOrdinal: 2 });
+        assert.deepEqual(followupWriterOut.appContext.slice(1), [
+          { key: "t3_runtime_event", text: "热更新写者修订 V1。", delivery: "current" },
+        ]);
+
+        // 3. Unbound formal review follow-up -> review_followup fires; initial review turn (runOrdinal=1) skips it.
+        const reviewBase: TestPrompt = {
+          threadId: reviewThreadId,
+          providerThread: { pendingBackgroundTasks: [] },
+          message: {
+            messageId: MessageId.make("rev-1"),
+            text: "Fixed R1 bug, please verify.",
+            createdBy: "agent",
+            creationSource: "mcp",
+            senderThreadId: parent,
+            attachments: [],
+          },
+          appContext: [],
+        };
+        const initialReviewCheck = { ...reviewBase, runOrdinal: 1 };
+        assert.strictEqual(yield* unbound("codex", initialReviewCheck), initialReviewCheck);
+        const followupReviewOut = yield* unbound("codex", { ...reviewBase, runOrdinal: 2 });
+        assert.deepEqual(followupReviewOut.appContext, [
+          { key: "t3_runtime_event", text: "热更新复审 V1。", delivery: "current" },
+        ]);
+
+        // 4. Bound thread keeps anchor, t3_runtime_event (current), AND t3_task_signal cleanly separated!
+        const boundCtx = makeLongTaskContext(store, envWithPrompts, async () => bound);
+        const boundFollowup = yield* boundCtx("codex", { ...agentTurnInput, runOrdinal: 2 });
+        const keys = boundFollowup.appContext.map((n) => n.key);
+        assert.include(keys, "t3_current_task_0");
+        assert.include(keys, "t3_runtime_event");
+        assert.include(keys, "t3_task_signal");
+        const eventEntry = boundFollowup.appContext.find((n) => n.key === "t3_runtime_event");
+        assert.deepEqual(eventEntry, {
+          key: "t3_runtime_event",
+          text: "热更新写者修订 V1。",
+          delivery: "current",
+        });
+
+        // 4b. Unbound formal role="review" thread (NO meta.md) still walks verified 1-2 hop local
+        // ancestors to attach unedited direct human messages in a separate read-only block.
+        const unboundCoordId = ThreadId.make("unbound-coord");
+        const unboundOwnerId = ThreadId.make("unbound-owner");
+        const unboundReviewerId = ThreadId.make("unbound-reviewer");
+        const unboundReviewStore = {
+          ...baseStore,
+          getThread: () =>
+            Effect.succeed({
+              id: unboundReviewerId,
+              lineage: {
+                parentThreadId: unboundOwnerId,
+                relationshipToParent: "subagent" as const,
+                rootThreadId: unboundCoordId,
+              },
+              delegatedRole: "review" as const,
+            }),
+          findThread: (id: ThreadId) => {
+            if (id === unboundReviewerId) {
+              return Effect.succeed({
+                id: unboundReviewerId,
+                lineage: {
+                  parentThreadId: unboundOwnerId,
+                  relationshipToParent: "subagent" as const,
+                  rootThreadId: unboundCoordId,
+                },
+                delegatedRole: "review" as const,
+              });
+            }
+            if (id === unboundOwnerId) {
+              return Effect.succeed({
+                id: unboundOwnerId,
+                lineage: {
+                  parentThreadId: unboundCoordId,
+                  relationshipToParent: "subagent" as const,
+                  rootThreadId: unboundCoordId,
+                },
+              });
+            }
+            if (id === unboundCoordId) {
+              return Effect.succeed({
+                id: unboundCoordId,
+                lineage: {
+                  parentThreadId: null,
+                  relationshipToParent: null,
+                  rootThreadId: unboundCoordId,
+                },
+              });
+            }
+            return Effect.succeed(null);
+          },
+          listDirectHumanMessages: (tid: ThreadId) =>
+            Effect.succeed(
+              tid === unboundCoordId
+                ? [
+                    {
+                      id: MessageId.make("u-orig"),
+                      text: "无 state.md 任务也要把用户原话自动传给审阅者。",
+                      createdAt: DateTime.makeUnsafe("2026-12-18T06:56:00.000Z"),
+                    },
+                  ]
+                : [],
+            ),
+        };
+        const unboundReviewCtx = makeLongTaskContext(
+          unboundReviewStore,
+          envWithPrompts,
+          async () => ({ status: "none" }),
+        );
+        const unboundReviewOut = yield* unboundReviewCtx("codex", {
+          threadId: unboundReviewerId,
+          runOrdinal: 2,
+          providerThread: { pendingBackgroundTasks: [] },
+          message: {
+            messageId: MessageId.make("rev-unbound-2"),
+            text: "作者 brief：复审。",
+            createdBy: "agent",
+            creationSource: "mcp",
+            senderThreadId: unboundOwnerId,
+            attachments: [],
+          },
+          appContext: [] as TestAppContext,
+        });
+        assert.isTrue(
+          unboundReviewOut.appContext.some(
+            (n) => n.key === "t3_runtime_event" && n.text === "热更新复审 V1。",
+          ),
+        );
+        const unboundParentUser = unboundReviewOut.appContext
+          .filter((n) => n.key.startsWith("t3_review_parent_user_"))
+          .map((n) => n.text)
+          .join("");
+        assert.include(unboundParentUser, "无 state.md 任务也要把用户原话自动传给审阅者。");
+        assert.include(unboundParentUser, `threadId=${unboundCoordId}`);
+
+        // 5. Empty slots cleanly disable injection on hot reload.
+        yield* Effect.promise(() =>
+          NodeFSP.writeFile(
+            promptsPath,
+            "## writer_revision\n\n\n## review_followup\n\n\n## callback_milestone\n\n",
+            { mode: 0o644 },
+          ),
+        );
+        assert.deepEqual((yield* unbound("antigravity", callbackInput)).appContext, []);
+        assert.deepEqual(
+          (yield* unbound("codex", { ...reviewBase, runOrdinal: 2 })).appContext,
+          [],
+        );
+        assert.deepEqual(
+          (yield* unbound("codex", { ...agentTurnInput, runOrdinal: 2 })).appContext,
+          agentTurnInput.appContext,
+        );
+      } finally {
+        clearRuntimePromptsCacheForTests();
+        yield* Effect.promise(() => NodeFSP.rm(tmp, { recursive: true, force: true }));
+      }
     }),
 );
