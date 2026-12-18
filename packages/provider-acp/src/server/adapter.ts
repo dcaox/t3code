@@ -13728,6 +13728,10 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               if (Cause.hasInterruptsOnly(sent.cause) || context.finalized || context.interrupted) {
                 return;
               }
+              if (context.autoRetryFiber !== undefined) {
+                return;
+              }
+              context.autoRetryFiber = self;
               const sendErr = Cause.squash(sent.cause);
               const { rawError, isAcpRequestError } = unwrapAcpRequestError(sendErr);
               currentFailure =
