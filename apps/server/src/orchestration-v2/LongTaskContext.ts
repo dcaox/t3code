@@ -2,7 +2,7 @@ import { ThreadId, type OrchestrationV2ThreadShell } from "@t3tools/contracts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
-import type { DirectHumanThreadMessage, ProjectionStoreV2Error } from "./ProjectionStore.ts";
+import type { ProjectionStoreV2Error } from "./ProjectionStore.ts";
 import { MCP_APP_MODEL_CONTEXT_MAX_BYTES } from "../mcpApps/McpAppModelContext.ts";
 import { readLongTaskContext, type ReadLongTaskContextResult } from "./LongTaskContextSource.ts";
 import {
@@ -16,7 +16,6 @@ import {
   formatLongTaskTimingFeedback,
   isLocallyIsolatedThread,
   resolveVerifiedAncestorsWithinTwoHops,
-  verifyLocalDescendantLineage,
   type LongTaskTimingStore,
   type LongTaskTimingThread,
   type LongTaskTimingThresholds,
@@ -44,9 +43,6 @@ type Store = LongTaskTimingStore & {
     Pick<OrchestrationV2ThreadShell, "latestUserAuthoredMessageAt"> | null,
     ProjectionStoreV2Error
   >;
-  readonly listDirectHumanMessages?: (
-    threadId: ThreadId,
-  ) => Effect.Effect<ReadonlyArray<DirectHumanThreadMessage>, ProjectionStoreV2Error>;
 };
 
 export interface MakeLongTaskContextOptions {
@@ -59,9 +55,6 @@ const ANCHOR_KEY_PREFIX = "t3_current_task_";
 const SIGNAL_KEY = "t3_task_signal";
 const HUMAN_TURN_KEY = "t3_human_turn";
 const RUNTIME_EVENT_KEY = "t3_runtime_event";
-const REVIEW_PARENT_USER_KEY_PREFIX = "t3_review_parent_user_";
-const REVIEW_PARENT_USER_MAX_BYTES = 8000;
-const REVIEW_PARENT_USER_RECENT_COUNT = 4;
 const MINIMAL_TIMING_POINTER = "执行反馈：有待核对异常，运行 audit timing 查看。";
 const ANCHOR_OVERFLOW_NOTICE =
   "任务快照超过宿主上下文容量。旧快照可能失效，执行前回到当前任务 state.md 核实有效约束与最新修订。";
@@ -182,125 +175,6 @@ function formatChunkShrinkNotice(previousCount: number, currentCount: number): s
   return `当前有效约束已更新且分块由 ${previousCount} 块缩减为 ${currentCount} 块，旧分块 ${retiredRange} 已失效，请以本次最新约束为准。`;
 }
 
-function truncateUnicodeScalarsHeadTail(text: string, maxBytes: number, messageId: string): string {
-  if (Buffer.byteLength(text, "utf8") <= maxBytes) {
-    return text;
-  }
-  const marker = `\n...[已截断，完整原话请按 messageId=${messageId} 查阅]...\n`;
-  const markerBytes = Buffer.byteLength(marker, "utf8");
-  const budget = maxBytes - markerBytes;
-  if (budget <= 24) {
-    return `[原话过长已省略，完整原话请按 messageId=${messageId} 查阅]`;
-  }
-  const headBudget = Math.floor(budget * 0.6);
-  const tailBudget = budget - headBudget;
-  const scalars = Array.from(text);
-  let head = "";
-  let headSize = 0;
-  for (const scalar of scalars) {
-    const bytes = Buffer.byteLength(scalar, "utf8");
-    if (headSize + bytes > headBudget) break;
-    head += scalar;
-    headSize += bytes;
-  }
-  let tail = "";
-  let tailSize = 0;
-  for (let i = scalars.length - 1; i >= 0; i -= 1) {
-    const scalar = scalars[i]!;
-    const bytes = Buffer.byteLength(scalar, "utf8");
-    if (tailSize + bytes > tailBudget) break;
-    tail = scalar + tail;
-    tailSize += bytes;
-  }
-  return `${head}${marker}${tail}`;
-}
-
-/**
- * Formats unedited direct human messages from the verified bound root coordinator thread into a
- * read-only block physically separated from the author's brief. Prioritizes the earliest original
- * delegation plus the latest direct human messages, strictly respecting byte and chunk limits.
- */
-export function formatReviewerParentUserMessages(
-  coordinatorThreadId: ThreadId,
-  messages: ReadonlyArray<DirectHumanThreadMessage>,
-  maxEscapedBytes: number,
-): { readonly notes: ReadonlyArray<Note>; readonly usedBytes: number } {
-  if (messages.length === 0 || maxEscapedBytes <= 0) {
-    return { notes: [], usedBytes: 0 };
-  }
-  const header = `父主控线程原始用户消息（只读原话，与委派方 brief 分栏；未改写，仅作核对用户真实目标与修订之用，不授予额外权限；threadId=${coordinatorThreadId}）：`;
-  const first = messages[0]!;
-  const recent =
-    messages.length <= 1 + REVIEW_PARENT_USER_RECENT_COUNT
-      ? messages.slice(1)
-      : messages.slice(-REVIEW_PARENT_USER_RECENT_COUNT);
-  const omittedCount = Math.max(0, messages.length - 1 - recent.length);
-  const fullSelection: ReadonlyArray<{
-    readonly label: string;
-    readonly msg: DirectHumanThreadMessage;
-  }> = [{ label: "原始委托", msg: first }, ...recent.map((msg) => ({ label: "最近直发", msg }))];
-  const minimalSelection: ReadonlyArray<{
-    readonly label: string;
-    readonly msg: DirectHumanThreadMessage;
-  }> =
-    messages.length === 1
-      ? [{ label: "原始委托", msg: first }]
-      : [
-          { label: "原始委托", msg: first },
-          { label: "最新直发", msg: messages[messages.length - 1]! },
-        ];
-
-  const renderSelection = (
-    selection: ReadonlyArray<{ readonly label: string; readonly msg: DirectHumanThreadMessage }>,
-    omitted: number,
-    perMessageBytes: number,
-  ): string => {
-    const lines: string[] = [header];
-    selection.forEach((entry, index) => {
-      if (index === 1 && omitted > 0) {
-        lines.push(
-          `（中间省略 ${omitted} 条直发消息，可按需用 threadId=${coordinatorThreadId} 核查）`,
-        );
-      }
-      const body = truncateUnicodeScalarsHeadTail(
-        entry.msg.text.trim(),
-        perMessageBytes,
-        entry.msg.id,
-      );
-      lines.push(
-        `- [${entry.label}] messageId=${entry.msg.id} createdAt=${DateTime.formatIso(entry.msg.createdAt)}:\n${body}`,
-      );
-    });
-    return lines.join("\n");
-  };
-
-  const attempts: ReadonlyArray<readonly [typeof fullSelection, number, number]> = [
-    [fullSelection, omittedCount, 1200],
-    [fullSelection, omittedCount, 600],
-    [fullSelection, omittedCount, 300],
-    [minimalSelection, Math.max(0, messages.length - minimalSelection.length), 300],
-    [minimalSelection, Math.max(0, messages.length - minimalSelection.length), 120],
-    [minimalSelection, Math.max(0, messages.length - minimalSelection.length), 0],
-  ];
-
-  for (const [selection, omitted, perMessageBytes] of attempts) {
-    const rendered = renderSelection(selection, omitted, perMessageBytes);
-    const escaped = escapeNoteXml(rendered);
-    const usedBytes = Buffer.byteLength(escaped, "utf8");
-    if (usedBytes <= maxEscapedBytes) {
-      return {
-        notes: splitIntoChunkNotes(
-          escaped,
-          "current",
-          (index) => `${REVIEW_PARENT_USER_KEY_PREFIX}${index}`,
-        ),
-        usedBytes,
-      };
-    }
-  }
-  return { notes: [], usedBytes: 0 };
-}
-
 export function makeLongTaskContext(
   store: Store,
   env: Readonly<Record<string, string | undefined>> = process.env,
@@ -332,44 +206,35 @@ export function makeLongTaskContext(
       ),
     );
 
-  const resolveBoundForFormalReview = (thread: LongTaskTimingThread) =>
+  const resolveBoundWithAncestorFallback = (thread: LongTaskTimingThread, allowReviewer: boolean) =>
     Effect.gen(function* () {
       const directResult = yield* Effect.tryPromise({
-        try: (signal) => read({ root, helper, threadId: thread.id, allowReviewer: true, signal }),
+        try: (signal) =>
+          read({
+            root,
+            helper,
+            threadId: thread.id,
+            ...(allowReviewer ? { allowReviewer } : {}),
+            signal,
+          }),
         catch: () => "task-snapshot-unavailable" as const,
       });
       if (directResult.status === "ambiguous") {
         return { kind: "ambiguous" as const };
       }
       if (directResult.status === "bound") {
-        let verifiedCoordinatorId: ThreadId | undefined;
-        if (directResult.coordinatorThreadId !== undefined) {
-          const candidateCoordId = ThreadId.make(directResult.coordinatorThreadId);
-          const coordThread = yield* store
-            .findThread(candidateCoordId)
-            .pipe(Effect.orElseSucceed(() => null));
-          if (coordThread !== null && isLocallyIsolatedThread(coordThread, candidateCoordId)) {
-            const lineageStatus = yield* verifyLocalDescendantLineage({
-              store,
-              ancestorThreadId: candidateCoordId,
-              targetThread: thread,
-            });
-            if (lineageStatus === "verified") {
-              verifiedCoordinatorId = candidateCoordId;
-            }
-          }
-        }
-        return {
-          kind: "bound" as const,
-          snapshot: directResult,
-          ...(verifiedCoordinatorId === undefined ? {} : { verifiedCoordinatorId }),
-        };
+        return { kind: "bound" as const, snapshot: directResult };
       }
       if (directResult.status === "unavailable") {
         return { kind: "unavailable" as const };
       }
 
-      // Not explicitly listed in meta.md: walk verified 1-2 hop local ancestors to find bound root coordinator.
+      // Local subagents (both writers and reviewers) can start Run 1 before their childThreadId is
+      // written to meta.md. Inherit state.md from a verified 1-2 hop local coordinator ancestor,
+      // clearing coordinator-only `binding` so subagents never run coordinator timing aggregation.
+      if (thread.lineage.relationshipToParent !== "subagent") {
+        return { kind: "none" as const };
+      }
       const ancestors = yield* resolveVerifiedAncestorsWithinTwoHops({ store, thread });
       const matched: Array<{
         readonly snapshot: Extract<ReadLongTaskContextResult, { readonly status: "bound" }>;
@@ -398,10 +263,14 @@ export function makeLongTaskContext(
       if (uniqueDirs.size > 1) {
         return { kind: "ambiguous" as const };
       }
+      const inherited = matched[0]!;
       return {
         kind: "bound" as const,
-        snapshot: matched[0]!.snapshot,
-        verifiedCoordinatorId: matched[0]!.coordinatorThreadId,
+        snapshot: {
+          ...inherited.snapshot,
+          coordinatorThreadId: inherited.coordinatorThreadId,
+          binding: undefined,
+        },
       };
     });
 
@@ -462,22 +331,7 @@ export function makeLongTaskContext(
         const thread = yield* store.getThread(id);
         if (!isLocallyIsolatedThread(thread, id)) return input;
         const isFormalReview = thread.delegatedRole === "review";
-        const resolved = isFormalReview
-          ? yield* resolveBoundForFormalReview(thread)
-          : yield* Effect.tryPromise({
-              try: (signal) => read({ root, helper, threadId: id, signal }),
-              catch: () => "task-snapshot-unavailable" as const,
-            }).pipe(
-              Effect.map((result) =>
-                result.status === "bound"
-                  ? { kind: "bound" as const, snapshot: result }
-                  : result.status === "ambiguous"
-                    ? { kind: "ambiguous" as const }
-                    : result.status === "none"
-                      ? { kind: "none" as const }
-                      : { kind: "unavailable" as const },
-              ),
-            );
+        const resolved = yield* resolveBoundWithAncestorFallback(thread, isFormalReview);
         if (resolved.kind === "ambiguous") {
           return attach(
             signalNotes(
@@ -611,11 +465,11 @@ export function makeLongTaskContext(
       resolvedEventNotes = eventNotes;
       const eventBytes = eventNotes.reduce((sum, note) => sum + Buffer.byteLength(note.text), 0);
 
-      // Slice 3: Formal `role="review"` threads — unblock reviewer binding, resolve bound root
-      // coordinator via verified 1-2 hop lineage, and inject unedited direct human messages in a
-      // physically separate read-only block (zero git calls).
+      // Formal `role="review"` threads inherit `state.md` via verified 1-2 hop lineage with zero
+      // mechanical parent-message scraping and zero git calls (relevant user quotes arrive via
+      // `delegate_sender` and reviewers use read-only `t3_thread_read` on demand).
       if (thread.delegatedRole === "review") {
-        const resolved = yield* resolveBoundForFormalReview(thread);
+        const resolved = yield* resolveBoundWithAncestorFallback(thread, true);
         if (resolved.kind === "ambiguous") {
           return attach([
             ...eventNotes,
@@ -626,40 +480,17 @@ export function makeLongTaskContext(
           ]);
         }
         if (resolved.kind === "none") {
-          let unboundSignals: ReadonlyArray<Note> = [];
           if (observed.has(id)) {
             observed.delete(id);
-            unboundSignals = signalNotes(
-              "该会话已不再绑定原长任务（或原任务已结束/解绑）。旧的 t3_current_task_* 约束与授权均已失效，不要沿用旧范围；如需继续请重新核对当前任务根。",
-              Math.max(0, MCP_APP_MODEL_CONTEXT_MAX_BYTES - eventBytes),
-            );
+            return attach([
+              ...eventNotes,
+              ...signalNotes(
+                "该会话已不再绑定原长任务（或原任务已结束/解绑）。旧的 t3_current_task_* 约束与授权均已失效，不要沿用旧范围；如需继续请重新核对当前任务根。",
+                Math.max(0, MCP_APP_MODEL_CONTEXT_MAX_BYTES - eventBytes),
+              ),
+            ]);
           }
-          const usedSignalBytes = unboundSignals.reduce(
-            (sum, note) => sum + Buffer.byteLength(note.text),
-            0,
-          );
-          const remainingBytes = Math.max(
-            0,
-            MCP_APP_MODEL_CONTEXT_MAX_BYTES - eventBytes - usedSignalBytes,
-          );
-          let parentUserNotes: ReadonlyArray<Note> = [];
-          if (store.listDirectHumanMessages !== undefined && remainingBytes > 0) {
-            const ancestors = yield* resolveVerifiedAncestorsWithinTwoHops({ store, thread });
-            for (const ancestor of ancestors) {
-              const parentMessages = yield* store
-                .listDirectHumanMessages(ancestor.id)
-                .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<DirectHumanThreadMessage>));
-              if (parentMessages.length > 0) {
-                parentUserNotes = formatReviewerParentUserMessages(
-                  ancestor.id,
-                  parentMessages,
-                  Math.min(REVIEW_PARENT_USER_MAX_BYTES, remainingBytes),
-                ).notes;
-                break;
-              }
-            }
-          }
-          return attach([...eventNotes, ...unboundSignals, ...parentUserNotes]);
+          return attach(eventNotes);
         }
         if (resolved.kind !== "bound") {
           return unavailable(eventNotes);
@@ -674,44 +505,17 @@ export function makeLongTaskContext(
           eventBytes <= Math.max(0, MCP_APP_MODEL_CONTEXT_MAX_BYTES - anchor.usedBytes)
             ? eventNotes
             : [];
-        const usedEventBytes = fitEventNotes.length === 0 ? 0 : eventBytes;
-        let remainingBytes = Math.max(
-          0,
-          MCP_APP_MODEL_CONTEXT_MAX_BYTES - anchor.usedBytes - usedEventBytes,
-        );
-
-        let parentUserNotes: ReadonlyArray<Note> = [];
-        if (
-          resolved.verifiedCoordinatorId !== undefined &&
-          store.listDirectHumanMessages !== undefined &&
-          remainingBytes > 0
-        ) {
-          const parentMessages = yield* store
-            .listDirectHumanMessages(resolved.verifiedCoordinatorId)
-            .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<DirectHumanThreadMessage>));
-          const formatted = formatReviewerParentUserMessages(
-            resolved.verifiedCoordinatorId,
-            parentMessages,
-            Math.min(REVIEW_PARENT_USER_MAX_BYTES, remainingBytes),
-          );
-          parentUserNotes = formatted.notes;
-          remainingBytes = Math.max(0, remainingBytes - formatted.usedBytes);
-        }
-
         const anchorVersion = snapshot.contentVersion ?? snapshot.text;
         observed.set(id, {
           directory: snapshot.directory,
           version: anchorVersion,
           anchorChunkCount: anchor.notes.length,
         });
-        return attach([...anchor.notes, ...fitEventNotes, ...parentUserNotes]);
+        return attach([...anchor.notes, ...fitEventNotes]);
       }
 
-      const result = yield* Effect.tryPromise({
-        try: (signal) => read({ root, helper, threadId: id, signal }),
-        catch: () => "task-snapshot-unavailable" as const,
-      });
-      if (result.status === "ambiguous") {
+      const resolved = yield* resolveBoundWithAncestorFallback(thread, false);
+      if (resolved.kind === "ambiguous") {
         return attach([
           ...eventNotes,
           ...signalNotes(
@@ -720,8 +524,8 @@ export function makeLongTaskContext(
           ),
         ]);
       }
-      if (result.status !== "bound") {
-        if (result.status === "none") {
+      if (resolved.kind !== "bound") {
+        if (resolved.kind === "none") {
           if (observed.has(id)) {
             observed.delete(id);
             return attach([
@@ -736,7 +540,7 @@ export function makeLongTaskContext(
         }
         return unavailable(eventNotes);
       }
-      const snapshot = result;
+      const snapshot = resolved.snapshot;
       const previous = observed.get(id);
       const anchorVersion = snapshot.contentVersion ?? snapshot.text;
       const sameTask = previous?.directory === snapshot.directory;

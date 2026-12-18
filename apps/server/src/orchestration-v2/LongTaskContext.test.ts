@@ -13,9 +13,9 @@ import * as Effect from "effect/Effect";
 import * as DateTime from "effect/DateTime";
 import { assert, it } from "@effect/vitest";
 import { MCP_APP_MODEL_CONTEXT_MAX_BYTES } from "../mcpApps/McpAppModelContext.ts";
-import { formatReviewerParentUserMessages, makeLongTaskContext } from "./LongTaskContext.ts";
+import { makeLongTaskContext } from "./LongTaskContext.ts";
 import type { ReadLongTaskContextResult } from "./LongTaskContextSource.ts";
-import type { DirectHumanThreadMessage, ProjectionCommandTiming } from "./ProjectionStore.ts";
+import type { ProjectionCommandTiming } from "./ProjectionStore.ts";
 import { BUILTIN_RUNTIME_PROMPTS, clearRuntimePromptsCacheForTests } from "./RuntimePrompts.ts";
 
 const threadId = ThreadId.make("executor");
@@ -89,7 +89,6 @@ const baseStore = {
   listAppOwnedChildThreadIds: () => Effect.succeed([] as ReadonlyArray<ThreadId>),
   listThreadCommandTimings: () => Effect.succeed([] as ReadonlyArray<ProjectionCommandTiming>),
   getLastCompletedDecisionBoundaryAt: () => Effect.succeed(null),
-  listDirectHumanMessages: () => Effect.succeed([] as ReadonlyArray<DirectHumanThreadMessage>),
 };
 
 function makeCommand(
@@ -799,52 +798,14 @@ it.effect(
 );
 
 it.effect(
-  "Slice 3: formal role=review thread gets physically separated unedited parent user messages via verified 3-gen lineage with scalar truncation, strict budget, and zero git diff",
+  "Slice 3: both local writers and formal reviewers inherit bound state.md via verified 1-2 hop lineage before meta.md registration, with zero mechanical parent-message scraping and fail-closed isolation",
   () =>
     Effect.gen(function* () {
       const coordId = ThreadId.make("coord-root");
       const ownerId = ThreadId.make("owner-mid");
       const reviewerId = ThreadId.make("reviewer-leaf");
 
-      const parentMessages: DirectHumanThreadMessage[] = [
-        {
-          id: MessageId.make("msg-orig"),
-          text: "原始委托：只做 3 个极简切片，严禁在 t3code 调用 git diff。",
-          createdAt: DateTime.makeUnsafe("2026-12-18T01:00:00.000Z"),
-        },
-        {
-          id: MessageId.make("msg-mid-1"),
-          text: "中间讨论 1（应被省略）",
-          createdAt: DateTime.makeUnsafe("2026-12-18T01:10:00.000Z"),
-        },
-        {
-          id: MessageId.make("msg-mid-2"),
-          text: "中间讨论 2（应被省略）",
-          createdAt: DateTime.makeUnsafe("2026-12-18T01:20:00.000Z"),
-        },
-        {
-          id: MessageId.make("msg-recent-1"),
-          text: "最近消息 1",
-          createdAt: DateTime.makeUnsafe("2026-12-18T01:30:00.000Z"),
-        },
-        {
-          id: MessageId.make("msg-recent-2"),
-          text: "最近消息 2",
-          createdAt: DateTime.makeUnsafe("2026-12-18T01:40:00.000Z"),
-        },
-        {
-          id: MessageId.make("msg-recent-3"),
-          text: "最近消息 3",
-          createdAt: DateTime.makeUnsafe("2026-12-18T01:50:00.000Z"),
-        },
-        {
-          id: MessageId.make("msg-recent-long"),
-          text: "头部要求😀" + "超长原话细节🚀".repeat(250) + "尾部硬红线✅",
-          createdAt: DateTime.makeUnsafe("2026-12-18T02:00:00.000Z"),
-        },
-      ];
-
-      const reviewStore = {
+      const lineageStore = {
         getThread: (id: ThreadId) =>
           Effect.succeed(
             id === reviewerId
@@ -857,7 +818,16 @@ it.effect(
                     rootThreadId: coordId,
                   },
                 }
-              : { id, lineage: rootLineage },
+              : id === ownerId
+                ? {
+                    id: ownerId,
+                    lineage: {
+                      parentThreadId: coordId,
+                      relationshipToParent: "subagent" as const,
+                      rootThreadId: coordId,
+                    },
+                  }
+                : { id, lineage: rootLineage },
           ),
         findThread: (id: ThreadId) => {
           if (id === coordId) {
@@ -893,7 +863,12 @@ it.effect(
           }
           return Effect.succeed(null);
         },
-        getThreadShell: () => Effect.succeed(null),
+        getThreadShell: (id: ThreadId) =>
+          Effect.succeed(
+            id === coordId
+              ? { latestUserAuthoredMessageAt: DateTime.makeUnsafe("2026-12-18T02:00:00.000Z") }
+              : null,
+          ),
         listAppOwnedChildThreadIds: (id: ThreadId) =>
           Effect.succeed(
             id === coordId
@@ -905,12 +880,10 @@ it.effect(
         listThreadCommandTimings: () =>
           Effect.succeed([] as ReadonlyArray<ProjectionCommandTiming>),
         getLastCompletedDecisionBoundaryAt: () => Effect.succeed(null),
-        listDirectHumanMessages: (id: ThreadId) =>
-          Effect.succeed(id === coordId ? parentMessages : []),
       };
 
-      // Reviewer is NOT in meta.md; coordinator IS bound in meta.md -> resolved via 3-gen lineage!
-      const on = makeLongTaskContext(reviewStore, enabled, async (req) => {
+      // Neither owner nor reviewer is in meta.md yet (Run 1 race); coordinator IS bound in meta.md.
+      const on = makeLongTaskContext(lineageStore, enabled, async (req) => {
         if (req.threadId === coordId) {
           return {
             status: "bound",
@@ -929,6 +902,35 @@ it.effect(
         return { status: "none" };
       });
 
+      // 1. Writer subagent Run 1 inherits state.md immediately before meta.md registration!
+      const writerRun1: TestPrompt = {
+        threadId: ownerId,
+        runOrdinal: 1,
+        providerThread: { pendingBackgroundTasks: [] },
+        message: {
+          messageId: MessageId.make("writer-init-1"),
+          text: `${BUILTIN_RUNTIME_PROMPTS.writer_init}\n\n主控交办：实现 Step 2。`,
+          createdBy: "agent",
+          creationSource: "mcp",
+          senderThreadId: coordId,
+          attachments: [],
+        },
+        appContext: [],
+      };
+      const writerOut = yield* on("antigravity", writerRun1);
+      assert.strictEqual(writerOut.message.text, writerRun1.message.text);
+      const writerAnchors = writerOut.appContext.filter((n) =>
+        n.key.startsWith("t3_current_task_"),
+      );
+      assert.equal(writerAnchors.length, 1);
+      assert.include(writerAnchors[0]!.text, "Plan A 核心边界");
+      assert.equal(
+        writerOut.appContext.filter((n) => n.key.startsWith("t3_review_parent_user_")).length,
+        0,
+      );
+      assert.equal(writerOut.appContext.filter((n) => n.key === "t3_runtime_event").length, 0);
+
+      // 2. Formal reviewer inherits state.md via 3-gen lineage with zero mechanical message scraping.
       const reviewerTurn: TestPrompt = {
         threadId: reviewerId,
         runOrdinal: 1,
@@ -943,18 +945,15 @@ it.effect(
         },
         appContext: [],
       };
-
       const out = yield* on("codex", reviewerTurn);
-      // Author brief stays completely untouched in message.text (physically separated).
       assert.strictEqual(out.message.text, reviewerTurn.message.text);
-
       const taskAnchors = out.appContext.filter((n) => n.key.startsWith("t3_current_task_"));
-      const parentUserBlocks = out.appContext.filter((n) =>
-        n.key.startsWith("t3_review_parent_user_"),
-      );
       assert.equal(taskAnchors.length, 1);
-      assert.isTrue(parentUserBlocks.length >= 1);
-      assert.isTrue(parentUserBlocks.every((n) => n.delivery === "current"));
+      assert.include(taskAnchors[0]!.text, "Plan A 核心边界");
+      assert.equal(
+        out.appContext.filter((n) => n.key.startsWith("t3_review_parent_user_")).length,
+        0,
+      );
       assert.isTrue(out.appContext.every((n) => Buffer.byteLength(n.text, "utf8") <= 4000));
       const totalBytes = out.appContext.reduce(
         (sum, n) => sum + Buffer.byteLength(n.text, "utf8"),
@@ -962,33 +961,9 @@ it.effect(
       );
       assert.isAtMost(totalBytes, MCP_APP_MODEL_CONTEXT_MAX_BYTES);
 
-      const parentUserText = parentUserBlocks.map((n) => n.text).join("");
-      assert.include(parentUserText, "与委派方 brief 分栏");
-      assert.include(parentUserText, "原始委托：只做 3 个极简切片");
-      assert.include(parentUserText, "messageId=msg-orig");
-      assert.include(parentUserText, "中间省略 2 条直发消息");
-      assert.notInclude(parentUserText, "中间讨论 1（应被省略）");
-      assert.include(parentUserText, "头部要求😀");
-      assert.include(parentUserText, "尾部硬红线✅");
-      assert.include(parentUserText, "完整原话请按 messageId=msg-recent-long 查阅");
-      // Ensure no broken surrogate pairs after truncation and zero git diff injection.
-      assert.isFalse(
-        /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(
-          parentUserText,
-        ),
-      );
-      assert.notInclude(parentUserText, "diff --git");
-
-      // Tight budget test for formatReviewerParentUserMessages directly.
-      const tight = formatReviewerParentUserMessages(coordId, parentMessages, 900);
-      assert.isAtMost(tight.usedBytes, 900);
-      assert.isTrue(tight.notes.length >= 1);
-      assert.include(tight.notes.map((n) => n.text).join(""), "msg-orig");
-      assert.include(tight.notes.map((n) => n.text).join(""), "msg-recent-long");
-
-      // Unverified lineage (reviewer pointing to a remote middle owner) fails closed -> zero leak!
+      // 3. Unverified lineage (remote middle owner) fails closed -> zero leak!
       const remoteMiddleStore = {
-        ...reviewStore,
+        ...lineageStore,
         findThread: (id: ThreadId) =>
           id === ownerId
             ? Effect.succeed({
@@ -1000,7 +975,7 @@ it.effect(
                 },
                 linkOrigin: { sessionId: "remote", label: "remote" },
               })
-            : reviewStore.findThread(id),
+            : lineageStore.findThread(id),
       };
       const leakedCheck = yield* makeLongTaskContext(remoteMiddleStore, enabled, async (req) =>
         req.threadId === coordId
@@ -1213,18 +1188,6 @@ it.effect(
             }
             return Effect.succeed(null);
           },
-          listDirectHumanMessages: (tid: ThreadId) =>
-            Effect.succeed(
-              tid === unboundCoordId
-                ? [
-                    {
-                      id: MessageId.make("u-orig"),
-                      text: "无 state.md 任务也要把用户原话自动传给审阅者。",
-                      createdAt: DateTime.makeUnsafe("2026-12-18T06:56:00.000Z"),
-                    },
-                  ]
-                : [],
-            ),
         };
         const unboundReviewCtx = makeLongTaskContext(
           unboundReviewStore,
@@ -1245,17 +1208,9 @@ it.effect(
           },
           appContext: [] as TestAppContext,
         });
-        assert.isTrue(
-          unboundReviewOut.appContext.some(
-            (n) => n.key === "t3_runtime_event" && n.text === "热更新复审 V1。",
-          ),
-        );
-        const unboundParentUser = unboundReviewOut.appContext
-          .filter((n) => n.key.startsWith("t3_review_parent_user_"))
-          .map((n) => n.text)
-          .join("");
-        assert.include(unboundParentUser, "无 state.md 任务也要把用户原话自动传给审阅者。");
-        assert.include(unboundParentUser, `threadId=${unboundCoordId}`);
+        assert.deepEqual(unboundReviewOut.appContext, [
+          { key: "t3_runtime_event", text: "热更新复审 V1。", delivery: "current" },
+        ]);
 
         // 5. Empty slots cleanly disable injection on hot reload.
         yield* Effect.promise(() =>
