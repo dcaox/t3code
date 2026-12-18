@@ -1090,10 +1090,38 @@ it.effect(
           { key: "t3_runtime_event", text: "热更新回调里程碑 V1。", delivery: "current" },
         ]);
 
-        // 2. Unbound non-review follow-up -> writer_revision fires; initial delegated turn (runOrdinal=1) skips it.
+        // 2. Unbound non-review follow-up -> writer_revision fires; initial turn (runOrdinal=1,
+        // both subagent and top-level t3_thread_launch) skips it.
         const initialWriterOut = yield* unbound("codex", { ...agentTurnInput, runOrdinal: 1 });
         assert.strictEqual(initialWriterOut, initialWriterOut);
         assert.deepEqual(initialWriterOut.appContext, agentTurnInput.appContext);
+        const launchedTopLevelId = ThreadId.make("launched-top-level");
+        const topLevelStore = {
+          ...store,
+          getThread: (id: ThreadId) =>
+            id === launchedTopLevelId
+              ? Effect.succeed({
+                  id: launchedTopLevelId,
+                  lineage: {
+                    parentThreadId: null,
+                    relationshipToParent: null,
+                    rootThreadId: launchedTopLevelId,
+                  },
+                })
+              : store.getThread(id),
+        };
+        const unboundTopLevel = makeLongTaskContext(topLevelStore, envWithPrompts, async () => ({
+          status: "none",
+        }));
+        const topLevelLaunchInput: TestPrompt = {
+          ...agentTurnInput,
+          threadId: launchedTopLevelId,
+          runOrdinal: 1,
+        };
+        assert.strictEqual(
+          yield* unboundTopLevel("antigravity", topLevelLaunchInput),
+          topLevelLaunchInput,
+        );
         const followupWriterOut = yield* unbound("codex", { ...agentTurnInput, runOrdinal: 2 });
         assert.deepEqual(followupWriterOut.appContext.slice(1), [
           { key: "t3_runtime_event", text: "热更新写者修订 V1。", delivery: "current" },

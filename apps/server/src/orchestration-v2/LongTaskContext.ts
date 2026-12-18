@@ -587,10 +587,9 @@ export function makeLongTaskContext(
       // Hot-reloaded collaboration event slots fire BEFORE meta.md binding checks so unbound
       // threads still receive callback_milestone / review_followup / writer_revision.
       const isCallbackMilestone = input.message.delegatedCompletion === true;
-      const isInitialDelegatedTurn =
-        thread.lineage.relationshipToParent === "subagent" && input.runOrdinal === 1;
+      const isInitialTurn = input.runOrdinal === 1;
       const isAgentFollowup =
-        !isCallbackMilestone && input.message.senderThreadId != null && !isInitialDelegatedTurn;
+        !isCallbackMilestone && input.message.senderThreadId != null && !isInitialTurn;
       const eventSlot: RuntimePromptSlot | undefined = isCallbackMilestone
         ? "callback_milestone"
         : isAgentFollowup
