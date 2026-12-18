@@ -33,6 +33,7 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   ProviderSessionId,
+  type ProviderTurnId,
   RunId,
   ThreadId,
   type OrchestrationV2ProviderThread,
@@ -12164,7 +12165,7 @@ describe("AcpAdapterV2", () => {
               readonly failure: {
                 readonly class: "provider_error" | "transport_error";
                 readonly message: string;
-                readonly code?: string;
+                readonly code: string;
                 readonly retryable: boolean;
               };
               readonly threadDisposition: "reusable" | "broken";
@@ -12213,6 +12214,7 @@ describe("AcpAdapterV2", () => {
                       return yield* Effect.fail(
                         new EffectAcpErrors.AcpTransportError({
                           detail: "reconnect transport EOF",
+                          cause: "EOF",
                         }),
                       );
                     }
@@ -12241,6 +12243,7 @@ describe("AcpAdapterV2", () => {
                       return yield* Effect.fail(
                         new EffectAcpErrors.AcpTransportError({
                           detail: "mid-turn transport EOF",
+                          cause: "EOF",
                         }),
                       );
                     }
@@ -12577,6 +12580,293 @@ describe("AcpAdapterV2", () => {
           loadCallsBeforeInvalid + 1,
           "permanent -32602 during reconnect must fail fast without burning attempt 2",
         );
+      }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect(
+    "handles Astra R2 concurrency regressions: Stop during recovery rewriteUserText prep finalizes immediately without timeout, and late usage_update or process exit during outer backoff preserves remaining retry budget",
+    () =>
+      Effect.gen(function* () {
+        const instanceId = ProviderInstanceId.make("acp-r2-concurrency");
+        const threadId = ThreadId.make("thread-acp-r2-concurrency");
+        let promptCalls = 0;
+        let loadCalls = 0;
+        let failFirstPreDispatch = true;
+        let delayRecoveryRewrite = true;
+        let nextOutcome:
+          | {
+              readonly failure: {
+                readonly class: "provider_error";
+                readonly message: string;
+                readonly code: string;
+                readonly retryable: boolean;
+              };
+              readonly threadDisposition: "reusable";
+            }
+          | "in_progress"
+          | undefined;
+        let emitUpdate:
+          | ((
+              notification: EffectAcpSchema.SessionNotification,
+            ) => Effect.Effect<void, EffectAcpErrors.AcpError>)
+          | undefined;
+        let triggerTermination:
+          | ((error: EffectAcpErrors.AcpTransportError) => Effect.Effect<void>)
+          | undefined;
+        const rewriteEntered = yield* Queue.unbounded<number>();
+        const promptDone = yield* Queue.unbounded<number>();
+        const loadDone = yield* Queue.unbounded<number>();
+        const deferredScheduled = yield* Queue.unbounded<Duration.Input>();
+        let rewriteCalls = 0;
+
+        const adapter = yield* makeAcpAdapterV2({
+          instanceId,
+          selfInvocation: yield* resolveSelfInvocation(),
+          testHooks: {
+            onDeferredFinalizeScheduled: (debounce) =>
+              Queue.offer(deferredScheduled, debounce).pipe(Effect.asVoid),
+          },
+          flavor: {
+            driver: ACP_TEST_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            steersWithPrompt: () => true,
+            deferFinalizeForBackgroundWork: true,
+            replyEndsWithUsageUpdate: true,
+            toolOutlivesPrompt: () => false,
+            autoRetryDelaysMs: [5_000, 15_000],
+            watchPromptOutcome: () => Effect.sync(() => () => Effect.succeed(nextOutcome)),
+            rewriteUserText: (text) =>
+              Effect.gen(function* () {
+                rewriteCalls += 1;
+                // Delay ONLY the recovery replay's rewriteUserText (after pre-dispatch crash).
+                if (delayRecoveryRewrite && rewriteCalls === 2) {
+                  yield* Queue.offer(rewriteEntered, rewriteCalls);
+                  yield* Effect.sleep("30 millis");
+                }
+                return text;
+              }),
+            makeRuntime: (runtimeInput) =>
+              Effect.gen(function* () {
+                triggerTermination = runtimeInput.onTermination;
+                const inner = yield* makeMockRuntime({
+                  childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
+                  mockAgentPath: yield* bundledMockAgentPath,
+                  wrapRuntime: (runtime) => ({
+                    ...runtime,
+                    handleSessionUpdate: (handler) => {
+                      emitUpdate = handler;
+                      return runtime.handleSessionUpdate(handler);
+                    },
+                    loadSession: (sessionId, opts) =>
+                      runtime.loadSession(sessionId, opts).pipe(
+                        Effect.tap(() => {
+                          loadCalls += 1;
+                          return Queue.offer(loadDone, loadCalls);
+                        }),
+                      ),
+                    prompt: (_payload, promptOptions) =>
+                      Effect.gen(function* () {
+                        promptCalls += 1;
+                        if (failFirstPreDispatch) {
+                          failFirstPreDispatch = false;
+                          return yield* Effect.fail(
+                            new EffectAcpErrors.AcpTransportError({
+                              detail: "closed before first dispatch",
+                              cause: "EOF",
+                            }),
+                          );
+                        }
+                        if (promptOptions?.dispatched !== undefined) {
+                          yield* Deferred.succeed(promptOptions.dispatched, undefined);
+                        }
+                        yield* Queue.offer(promptDone, promptCalls);
+                        return { stopReason: "end_turn" as const };
+                      }),
+                  }),
+                })(runtimeInput);
+                return inner;
+              }),
+          },
+        });
+
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: process.cwd(),
+        });
+        const modelSelection = { instanceId, model: "default" } as const;
+        const session = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("provider-session-r2-concurrency"),
+          modelSelection,
+          runtimePolicy,
+        });
+        const providerThread = yield* session.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const nativeSessionId = providerThread.nativeThreadRef!.nativeId!;
+
+        const retryEvents = yield* Queue.unbounded<number>();
+        const terminalEvents =
+          yield* Queue.unbounded<
+            Extract<ProviderAdapter.ProviderAdapterV2Event, { readonly type: "turn.terminal" }>
+          >();
+        const startedTurns = yield* Queue.unbounded<ProviderTurnId>();
+        yield* session.events.pipe(
+          Stream.runForEach((event) =>
+            event.type === "turn.terminal"
+              ? Queue.offer(terminalEvents, event)
+              : event.type === "provider_turn.updated" && event.providerTurn.status === "running"
+                ? Queue.offer(startedTurns, event.providerTurn.id)
+                : event.type === "turn_item.updated" &&
+                    event.turnItem.type === "error" &&
+                    event.turnItem.status === "running" &&
+                    event.turnItem.retry != null
+                  ? Queue.offer(retryEvents, event.turnItem.retry.attempt)
+                  : Effect.void,
+          ),
+          Effect.forkScoped,
+        );
+        yield* Effect.yieldNow;
+
+        // 1. Stop during 30ms rewriteUserText prep after pre-dispatch reconnect completes immediately and emits turn.terminal("interrupted").
+        yield* session.startTurn(
+          makeTurnInput({
+            threadId,
+            providerThread,
+            instanceId,
+            runtimePolicy,
+            now: yield* DateTime.now,
+            ordinal: 1,
+            messageText: "$skill original prompt before crash",
+          }),
+        );
+        const turn1Id = yield* Queue.take(startedTurns);
+        yield* Queue.take(retryEvents);
+        yield* TestClock.adjust("5 seconds");
+        yield* Queue.take(loadDone);
+        yield* Queue.take(rewriteEntered);
+        yield* TestClock.adjust("10 millis");
+        yield* session.interruptTurn({
+          providerThread,
+          providerTurnId: turn1Id,
+        });
+        const term1 = yield* Queue.take(terminalEvents);
+        assert.equal(term1.status, "interrupted");
+        yield* TestClock.adjust("100 millis");
+        assert.equal(
+          promptCalls,
+          1,
+          "Stop during recovery rewriteUserText prep must not dispatch a second prompt",
+        );
+
+        // 2a. Native in_progress exhausts with 503 -> 5s outer backoff -> late usage_update must NOT trigger 3s false completion.
+        delayRecoveryRewrite = false;
+        nextOutcome = "in_progress";
+        const callsBefore2a = promptCalls;
+        yield* Queue.clear(promptDone);
+        yield* Queue.clear(deferredScheduled);
+        yield* Queue.clear(retryEvents);
+        yield* Queue.clear(terminalEvents);
+        yield* session.startTurn(
+          makeTurnInput({
+            threadId,
+            providerThread,
+            instanceId,
+            runtimePolicy,
+            now: yield* DateTime.now,
+            ordinal: 2,
+            messageText: "native retry then late usage_update during 5s backoff",
+          }),
+        );
+        yield* Queue.take(promptDone);
+        yield* Queue.take(deferredScheduled);
+        nextOutcome = {
+          failure: {
+            class: "provider_error",
+            message: "HTTP 503",
+            code: "UNAVAILABLE",
+            retryable: true,
+          },
+          threadDisposition: "reusable",
+        };
+        yield* TestClock.adjust("120 seconds");
+        yield* Queue.take(retryEvents);
+        // Late usage_update arrives 500ms into the 5s outer backoff.
+        yield* TestClock.adjust("500 millis");
+        yield* emitUpdate!({
+          sessionId: nativeSessionId,
+          update: { sessionUpdate: "usage_update", used: 100, size: 1000 },
+        }).pipe(Effect.orDie);
+        // Advance past the 3s deferred finalize debounce while still inside the 5s backoff.
+        yield* TestClock.adjust("3500 millis");
+        assert.equal(promptCalls, callsBefore2a + 1, "still inside 5s outer backoff at t=4s");
+        assert.isUndefined(
+          Option.getOrUndefined(yield* Queue.poll(terminalEvents)),
+          "late usage_update during 5s outer backoff must NOT falsely complete after 3s",
+        );
+        nextOutcome = undefined;
+        yield* TestClock.adjust("1000 millis");
+        yield* Queue.take(promptDone);
+        const term2a = yield* Queue.take(terminalEvents);
+        assert.equal(promptCalls, callsBefore2a + 2, "outer retry must fire attempt 2 after 5s");
+        assert.equal(term2a.status, "completed");
+
+        // 2b. Native in_progress exhausts with 503 -> 5s outer backoff -> process exit must preserve retry budget & reconnect to same conversationId.
+        nextOutcome = "in_progress";
+        const callsBefore2b = promptCalls;
+        const loadsBefore2b = loadCalls;
+        yield* Queue.clear(promptDone);
+        yield* Queue.clear(deferredScheduled);
+        yield* Queue.clear(loadDone);
+        yield* Queue.clear(retryEvents);
+        yield* Queue.clear(terminalEvents);
+        yield* session.startTurn(
+          makeTurnInput({
+            threadId,
+            providerThread,
+            instanceId,
+            runtimePolicy,
+            now: yield* DateTime.now,
+            ordinal: 3,
+            messageText: "native retry then process exit during 5s backoff",
+          }),
+        );
+        yield* Queue.take(promptDone);
+        yield* Queue.take(deferredScheduled);
+        nextOutcome = {
+          failure: {
+            class: "provider_error",
+            message: "HTTP 503",
+            code: "UNAVAILABLE",
+            retryable: true,
+          },
+          threadDisposition: "reusable",
+        };
+        yield* TestClock.adjust("120 seconds");
+        yield* Queue.take(retryEvents);
+        // Process exits while outer retry fiber is sleeping in 5s backoff.
+        yield* triggerTermination!(
+          new EffectAcpErrors.AcpTransportError({
+            detail: "ACP child process exited during outer backoff",
+            cause: "EOF",
+          }),
+        );
+        yield* Effect.yieldNow;
+        assert.isUndefined(
+          Option.getOrUndefined(yield* Queue.poll(terminalEvents)),
+          "process exit during outer backoff must NOT prematurely fail the turn",
+        );
+        nextOutcome = undefined;
+        yield* TestClock.adjust("5 seconds");
+        yield* Queue.take(loadDone);
+        yield* Queue.take(promptDone);
+        const term2b = yield* Queue.take(terminalEvents);
+        assert.equal(loadCalls, loadsBefore2b + 1, "outer retry must reconnect fresh runtime");
+        assert.equal(promptCalls, callsBefore2b + 2, "outer retry must fire attempt 2 after exit");
+        assert.equal(term2b.status, "completed");
       }).pipe(Effect.provide(layerTest)),
   );
 });

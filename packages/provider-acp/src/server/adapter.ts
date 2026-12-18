@@ -4089,6 +4089,20 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 // An open prompt fails with its transport. A turn held open after the prompt
                 // settled (running tool, pending request, or open reply) has no prompt to fail it.
                 const held = yield* Ref.get(activeTurn);
+                if (held !== null && !held.finalized && held.autoRetryFiber !== undefined) {
+                  held.backgroundFinalizeGeneration += 1;
+                  yield* clearTerminatedBackgroundWork();
+                  for (const tool of held.tools.values()) {
+                    const status = toolStatus(tool.status);
+                    if (status === "pending" || status === "running" || status === "waiting") {
+                      yield* emitTool(held, tool, "failed");
+                    }
+                  }
+                  yield* terminalizeOpenSubagents(held, "failed");
+                  // `requireRuntimeRestart` was already set above; the active auto-retry fiber
+                  // will reconnect to the same conversationId once its backoff wakes.
+                  return;
+                }
                 const failHeldTurn =
                   held !== null &&
                   held.promptSettled &&
@@ -4144,6 +4158,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 if (!context.finalized && !context.interrupted) {
                   yield* terminalizeOpenForegroundTools(context, "failed");
                   yield* terminalizeOpenSubagents(context, "failed");
+                }
+                if (context.autoRetryFiber !== undefined) {
+                  return;
                 }
                 yield* finalizeTurn(
                   context,
@@ -8212,7 +8229,10 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               ) {
                 yield* Ref.update(wakeBuffer, (current) => [...current, notification]);
               }
-            } else if (context.nativeThreadId === notification.sessionId) {
+            } else if (
+              context.nativeThreadId === notification.sessionId &&
+              context.autoRetryFiber === undefined
+            ) {
               if (update.sessionUpdate === "usage_update") {
                 context.replyOpen = false;
                 yield* reconcileOutlivingSubagents(context);
@@ -11439,7 +11459,13 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
 
         scheduleDeferredFinalize = Effect.fn("scheduleDeferredFinalize")(function* (context) {
           if (!defersFinalizeForBackgroundWork) return;
-          if (!context.promptSettled || context.finalized || context.interrupted) return;
+          if (
+            !context.promptSettled ||
+            context.finalized ||
+            context.interrupted ||
+            context.autoRetryFiber !== undefined
+          )
+            return;
           if (hasDeferredBackgroundWork(context)) return;
           context.backgroundFinalizeGeneration += 1;
           const generation = context.backgroundFinalizeGeneration;
@@ -11672,6 +11698,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             context.finalized ||
             context.interrupted ||
             context.replyOpen ||
+            context.autoRetryFiber !== undefined ||
             context.pendingPromptSteers.length > 0 ||
             context.inactivityOutcomeCheck === undefined
           ) {
@@ -13177,6 +13204,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             readonly skipHumanTurnCue?: boolean;
             readonly isAutomaticRecovery?: boolean;
             readonly replayOriginalMessage?: boolean;
+            readonly releaseAutoRetryOwnership?: () => void;
           } = {},
         ) {
           const skillReadRoots = new Set<string>();
@@ -13432,6 +13460,11 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                         ),
                       );
                   });
+                  if (context.finalized || context.interrupted) return false;
+                  // Atomically release auto-retry fiber ownership right as followPrompt launches
+                  // so Stop sees autoRetryFiber throughout async prep, while immediate followPrompt
+                  // failures can still schedule attempt N+1.
+                  options.releaseAutoRetryOwnership?.();
                   yield* followPrompt(
                     context,
                     (superseded) =>
@@ -13584,6 +13617,13 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           if (!context.promptEverDispatched && (yield* Deferred.isDone(context.promptDispatched))) {
             context.promptEverDispatched = true;
           }
+          // Reset prior settled/deferred-finalize state so late usage_update or timers cannot
+          // complete the turn during backoff before outer recovery runs.
+          context.promptSettled = false;
+          context.promptSettledStatus = null;
+          context.replyOpen = false;
+          context.nativeRetryDeferred = false;
+          context.backgroundFinalizeGeneration += 1;
           yield* cancelUnsettledReplyVerification(context);
           const watchdog = context.inactivityWatchdog;
           context.inactivityWatchdog = undefined;
@@ -13692,10 +13732,6 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 needsReconnect = false;
               }
               if (context.finalized || context.interrupted) return;
-              // Clear autoRetryFiber before launching followPrompt so an immediate failure can schedule attempt N+1.
-              if (context.autoRetryFiber === self) {
-                context.autoRetryFiber = undefined;
-              }
               const replayOriginalMessage =
                 !context.promptEverDispatched && customPrompt === undefined;
               const sent = yield* steerWithPrompt(
@@ -13720,6 +13756,11 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   skipHumanTurnCue: !replayOriginalMessage,
                   isAutomaticRecovery: true,
                   replayOriginalMessage,
+                  releaseAutoRetryOwnership: () => {
+                    if (context.autoRetryFiber === self) {
+                      context.autoRetryFiber = undefined;
+                    }
+                  },
                 },
               ).pipe(Effect.exit);
               if (Exit.isSuccess(sent)) {
@@ -13728,7 +13769,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               if (Cause.hasInterruptsOnly(sent.cause) || context.finalized || context.interrupted) {
                 return;
               }
-              if (context.autoRetryFiber !== undefined) {
+              if (context.autoRetryFiber !== undefined && context.autoRetryFiber !== self) {
                 return;
               }
               context.autoRetryFiber = self;

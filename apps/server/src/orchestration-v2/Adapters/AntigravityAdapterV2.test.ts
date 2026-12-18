@@ -7417,7 +7417,7 @@ describe("AntigravityAdapterV2 native checkpoint compaction detection", () => {
           fileSystem: fs,
           path,
           host,
-          selfInvocation: { command: "node", args: [] },
+          selfInvocation: undefined as never,
           defaultModel: Effect.succeed("gemini-4-neon"),
           withProcess: (_close, effect) => effect,
           makeRuntime: (runtimeInput) =>
@@ -7439,6 +7439,7 @@ describe("AntigravityAdapterV2 native checkpoint compaction detection", () => {
           interruptPromptOnCancel: false,
           clientCapabilities: {},
           clientInfo: { name: "t3-code", version: "0.0.0" },
+          protocolLogging: {},
           onTermination: () => Effect.void,
         };
 
