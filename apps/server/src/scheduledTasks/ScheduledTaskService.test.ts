@@ -1,4 +1,8 @@
+import * as NodeFSP from "node:fs/promises";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
 import * as Scheduler from "../scheduling/Scheduler.ts";
+import { clearRuntimePromptsCacheForTests } from "../orchestration-v2/RuntimePrompts.ts";
 import * as NodeUtil from "node:util";
 
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
@@ -1178,4 +1182,129 @@ it.effect("a task paused while the scheduler checks for a queued run does not st
       assert.equal(after?.lastRunStatus, "never");
     }).pipe(Effect.provide(layer));
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect(
+  "Slice 2: resolves [slot:<name>] dynamically at wakeup time on hot-reloaded runtime-prompts.md, skips disabled empty slots, and keeps unmarked prompts untouched",
+  () =>
+    Effect.gen(function* () {
+      const tmp = yield* Effect.promise(() =>
+        NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-sched-prompts-")),
+      );
+      const promptsPath = NodePath.join(tmp, "runtime-prompts.md");
+      const previousEnv = process.env.T3CODE_RUNTIME_PROMPTS_PATH;
+      try {
+        clearRuntimePromptsCacheForTests();
+        process.env.T3CODE_RUNTIME_PROMPTS_PATH = promptsPath;
+        yield* Effect.promise(() =>
+          NodeFSP.writeFile(promptsPath, "## patrol\n\n热更新巡航 V1。\n", { mode: 0o644 }),
+        );
+
+        const dispatchedTexts: string[] = [];
+        const threadId = ThreadId.make("thread:sched-hot-slot");
+        const layer = ScheduledTaskService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              ManagedPolicy.layerTest(),
+              Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+              Layer.mock(ThreadManagementService.ThreadManagementService)({
+                getThreadShell: () => Effect.succeed(threadShell(ProjectId.make("project:test"))),
+                getThreadRecords: () =>
+                  Effect.succeed({ runs: [], providerThreads: [], messages: [] } as never),
+                sendToThread: (input) =>
+                  Effect.sync(() => {
+                    dispatchedTexts.push(input.text);
+                  }).pipe(Effect.as({} as never)),
+              }),
+              Layer.mock(SecretRequests.SecretRequests)({}),
+              Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+                namedProjectsRoot: "/projects",
+                isScratchProject: () => Effect.succeed(false),
+              }),
+              NodeCrypto.layer,
+              Layer.succeed(Scheduler.Scheduler, { register: () => Effect.void }),
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const service = yield* ScheduledTaskService.ScheduledTaskService;
+          const { task: patrolTask } = yield* service.upsert({
+            id: ScheduledTaskId.make("task:patrol-slot"),
+            title: "Patrol slot",
+            prompt: "[slot:patrol]\n任务目录：/work/task-1",
+            enabled: true,
+            schedule: { type: "interval", everyMs: 60_000 },
+            projectId: ProjectId.make("project:test"),
+            threadId,
+            workspaceStrategy: { type: "root" },
+            modelSelection: {
+              instanceId: ProviderInstanceId.make("codex"),
+              model: "gpt-6.3-astra",
+            },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+          });
+          const { task: bareSlotTask } = yield* service.upsert({
+            id: ScheduledTaskId.make("task:patrol-bare"),
+            title: "Patrol bare",
+            prompt: "[slot:patrol]",
+            enabled: true,
+            schedule: { type: "interval", everyMs: 60_000 },
+            projectId: ProjectId.make("project:test"),
+            threadId,
+            workspaceStrategy: { type: "root" },
+            modelSelection: {
+              instanceId: ProviderInstanceId.make("codex"),
+              model: "gpt-6.3-astra",
+            },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+          });
+          const { task: legacyTask } = yield* service.upsert({
+            id: ScheduledTaskId.make("task:legacy-unmarked"),
+            title: "Legacy task",
+            prompt: "旧固化巡航正文",
+            enabled: true,
+            schedule: { type: "interval", everyMs: 60_000 },
+            projectId: ProjectId.make("project:test"),
+            threadId,
+            workspaceStrategy: { type: "root" },
+            modelSelection: {
+              instanceId: ProviderInstanceId.make("codex"),
+              model: "gpt-6.3-astra",
+            },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+          });
+
+          // Wakeup 1: resolves V1 live.
+          yield* service.runNow({ id: patrolTask.id });
+          // Edit runtime-prompts.md before Wakeup 2 -> immediately resolves V2!
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(promptsPath, "## patrol\n\n热更新巡航 V2。\n", { mode: 0o644 }),
+          );
+          yield* service.runNow({ id: patrolTask.id });
+          // Empty slot disables BOTH bare [slot:patrol] and [slot:patrol] + trailing context (0 dispatch).
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(promptsPath, "## patrol\n\n", { mode: 0o644 }),
+          );
+          yield* service.runNow({ id: bareSlotTask.id });
+          yield* service.runNow({ id: patrolTask.id });
+          // Legacy unmarked prompt remains 100% unchanged.
+          yield* service.runNow({ id: legacyTask.id });
+
+          assert.deepEqual(dispatchedTexts, [
+            "热更新巡航 V1。\n\n任务目录：/work/task-1",
+            "热更新巡航 V2。\n\n任务目录：/work/task-1",
+            "旧固化巡航正文",
+          ]);
+        }).pipe(Effect.provide(layer));
+      } finally {
+        if (previousEnv === undefined) delete process.env.T3CODE_RUNTIME_PROMPTS_PATH;
+        else process.env.T3CODE_RUNTIME_PROMPTS_PATH = previousEnv;
+        clearRuntimePromptsCacheForTests();
+        yield* Effect.promise(() => NodeFSP.rm(tmp, { recursive: true, force: true }));
+      }
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );

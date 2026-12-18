@@ -2033,9 +2033,10 @@ const make = Effect.gen(function* () {
       });
     }
 
+    const canonicalModelSlug = advertised?.slug ?? model;
     const inheritsOptions =
       instanceId === inheritedSelection.instanceId &&
-      (advertised?.slug ?? model) ===
+      canonicalModelSlug ===
         (advertisedModel(provider, inheritedSelection.model)?.slug ?? inheritedSelection.model);
     let options = inheritsOptions
       ? knownOptions(
@@ -2043,6 +2044,20 @@ const make = Effect.gen(function* () {
           descriptors,
         )
       : undefined;
+    // Drop invalid inherited select values for Codex Astra so illegal inheritance falls back to personal default.
+    const isCodexAstra = provider.driver === "codex" && canonicalModelSlug === "gpt-6.3-astra";
+    if (isCodexAstra && options !== undefined && descriptors !== undefined) {
+      const reasoningDescriptor = descriptors.find(
+        (descriptor) => descriptor.id === "reasoningEffort" && descriptor.type === "select",
+      );
+      if (reasoningDescriptor !== undefined && reasoningDescriptor.type === "select") {
+        options = options.filter(
+          (selection) =>
+            selection.id !== "reasoningEffort" ||
+            reasoningDescriptor.options.some((choice) => choice.id === selection.value),
+        );
+      }
+    }
     if (requestedOptions !== undefined || antigravityTarget !== undefined) {
       const selections = new Map(
         (requestedOptions?.length === 0 ? [] : (options ?? [])).map((selection) => [
@@ -2057,6 +2072,24 @@ const make = Effect.gen(function* () {
         selections.set(selection.id, selection);
       }
       options = [...selections.values()];
+    }
+    // Personal default for Codex gpt-6.3-astra: explicit > valid inherited > personal default ("high") > provider default.
+    // Explicit clear (`options: []` / `{}`) or explicit `reasoningEffort` (including `"low"`) is never overridden.
+    if (
+      isCodexAstra &&
+      requestedOptions?.length !== 0 &&
+      !(options ?? []).some((selection) => selection.id === "reasoningEffort")
+    ) {
+      const reasoningDescriptor = descriptors?.find(
+        (descriptor) => descriptor.id === "reasoningEffort",
+      );
+      const supportsHigh =
+        descriptors === undefined ||
+        (reasoningDescriptor?.type === "select" &&
+          reasoningDescriptor.options.some((choice) => choice.id === "high"));
+      if (supportsHigh) {
+        options = [...(options ?? []), { id: "reasoningEffort", value: "high" }];
+      }
     }
     return {
       modelSelection: { instanceId, model, ...(options === undefined ? {} : { options }) },
@@ -3348,6 +3381,7 @@ const make = Effect.gen(function* () {
               parentNodeId,
               task: taskPrompt(input),
               ...(title === undefined ? {} : { title }),
+              ...(input.role === undefined ? {} : { role: input.role }),
               modelSelection: target.modelSelection,
               runtimeMode,
               interactionMode,

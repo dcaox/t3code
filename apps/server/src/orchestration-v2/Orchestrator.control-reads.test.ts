@@ -8,6 +8,8 @@ import {
   NodeId,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2Run,
+  isCompactionCommandMessage,
+  parseGoalCommand,
   PlanId,
   ProjectId,
   ProviderDriverKind,
@@ -40,12 +42,15 @@ import * as Quiescence from "@t3tools/shared/Quiescence";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
+import * as CommandPolicy from "./CommandPolicy.ts";
 import * as DelegatedTaskQuestionReactor from "./DelegatedTaskQuestionReactor.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
+import { isProviderCommand } from "./runOutput.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 
@@ -3292,5 +3297,335 @@ it.effect(
       yield* quiescence.awaitIdle;
       assert.deepEqual(warnings, []);
     }).pipe(Effect.provide(layer));
+  },
+);
+
+it("Slice 1: parseOneShotTaskCommand handles /task, /t3-task fallback, inspect vs prompt, and ignores paths/other words", () => {
+  assert.deepEqual(Orchestrator.parseOneShotTaskCommand("/task 检查进度", [], false), {
+    text: "检查进度",
+    taskContextRequest: { mode: "once", action: "prompt" },
+  });
+  assert.deepEqual(Orchestrator.parseOneShotTaskCommand("  /task  ", [], false), {
+    text: Orchestrator.ONE_SHOT_TASK_INSPECT_PROMPT,
+    taskContextRequest: { mode: "once", action: "inspect" },
+  });
+  assert.deepEqual(Orchestrator.parseOneShotTaskCommand("/task", [{ id: "att-1" }], false), {
+    text: "",
+    taskContextRequest: { mode: "once", action: "prompt" },
+  });
+  // When provider advertises native `/task`, `/task` passes through untouched and `/t3-task` takes over.
+  assert.isNull(Orchestrator.parseOneShotTaskCommand("/task native arg", [], true));
+  assert.deepEqual(Orchestrator.parseOneShotTaskCommand("/t3-task 核对边界", [], true), {
+    text: "核对边界",
+    taskContextRequest: { mode: "once", action: "prompt" },
+  });
+  // Paths, prefixes, and mid-sentence occurrences are never intercepted.
+  assert.isNull(Orchestrator.parseOneShotTaskCommand("/task/file.ts", [], false));
+  assert.isNull(Orchestrator.parseOneShotTaskCommand("/tasks list", [], false));
+  assert.isNull(Orchestrator.parseOneShotTaskCommand("请执行 /task", [], false));
+
+  // R1 B1 regression: stripped `/task` prompts never trigger native /goal, /compact, or /logout commands.
+  const taskReq = { mode: "once" as const, action: "prompt" as const };
+  assert.isNull(
+    parseGoalCommand({ text: "/goal clear", attachments: [], taskContextRequest: taskReq }),
+  );
+  assert.isFalse(
+    isCompactionCommandMessage({
+      role: "user",
+      text: "/compact",
+      attachments: [],
+      taskContextRequest: taskReq,
+    }),
+  );
+  assert.isFalse(
+    CommandPolicy.isNativeMaintenanceCommand({
+      text: "/compact",
+      attachments: [],
+      taskContextRequest: taskReq,
+    }),
+  );
+  assert.isFalse(
+    CommandPolicy.isProviderSignOutPrompt({
+      text: "/logout",
+      attachments: [],
+      taskContextRequest: taskReq,
+    }),
+  );
+  assert.isFalse(
+    isProviderCommand({ text: "/goal clear", attachments: [], taskContextRequest: taskReq }),
+  );
+  assert.isFalse(
+    isProviderCommand({ text: "/logout", attachments: [], taskContextRequest: taskReq }),
+  );
+});
+
+it.effect(
+  "Slice 1 & 3: Orchestrator strips direct human /task (with native /task fallback to /t3-task), ignores non-human /task, and persists delegatedRole=review on child threads",
+  () => {
+    const previousEnv = process.env.T3CODE_LONG_TASK_CONTEXT;
+    process.env.T3CODE_LONG_TASK_CONTEXT = "1";
+    let nativeCommands: ReadonlyArray<{ readonly name: string }> = [];
+    const providerRegistryLayer = Layer.mock(ProviderRegistry.ProviderRegistry)({
+      getProviders: Effect.sync(() => [
+        {
+          instanceId,
+          driver: ProviderDriverKind.make("codex"),
+          enabled: true,
+          installed: true,
+          status: "ready",
+          models: [],
+          slashCommands: nativeCommands,
+          skills: [],
+        } as never,
+      ]),
+    });
+    const layer = makeTestLayer().pipe(Layer.provide(providerRegistryLayer));
+    return Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const threadId = ThreadId.make("thread:oneshot-task-dispatch");
+
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create-oneshot-task"),
+        threadId,
+        projectId: ProjectId.make("project:oneshot-task"),
+        title: "One-shot /task test",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+
+      // 1. Direct human `/task` with body -> stripped + trusted taskContextRequest(once, prompt).
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("cmd-task-prompt"),
+        threadId,
+        messageId: MessageId.make("msg-task-prompt"),
+        text: "/task 核对当前差距",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      // 2. Direct human bare `/task` -> read-only inspect prompt + taskContextRequest(once, inspect).
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("cmd-task-inspect"),
+        threadId,
+        messageId: MessageId.make("msg-task-inspect"),
+        text: "/task",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "user",
+        creationSource: "mobile",
+      });
+      // 3. Non-human `/task` (agent/mcp) MUST NOT be intercepted.
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("cmd-task-agent"),
+        threadId,
+        messageId: MessageId.make("msg-task-agent"),
+        text: "/task agent text",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "agent",
+        creationSource: "mcp",
+      });
+      // 4. Provider advertises native `/task` -> `/task` passes through untouched, `/t3-task` intercepts.
+      nativeCommands = [{ name: "task" }];
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("cmd-task-native"),
+        threadId,
+        messageId: MessageId.make("msg-task-native"),
+        text: "/task native-arg",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("cmd-t3-task-fallback"),
+        threadId,
+        messageId: MessageId.make("msg-t3-task-fallback"),
+        text: "/t3-task 用回退命令查任务",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+
+      const { messages, runs } = yield* projections.getThreadRecords(threadId, [
+        "messages",
+        "runs",
+      ]);
+      const byId = new Map(messages.map((m) => [m.id, m]));
+      assert.equal(byId.get(MessageId.make("msg-task-prompt"))?.text, "核对当前差距");
+      assert.deepEqual(byId.get(MessageId.make("msg-task-prompt"))?.taskContextRequest, {
+        mode: "once",
+        action: "prompt",
+      });
+      assert.equal(
+        byId.get(MessageId.make("msg-task-inspect"))?.text,
+        Orchestrator.ONE_SHOT_TASK_INSPECT_PROMPT,
+      );
+      assert.deepEqual(byId.get(MessageId.make("msg-task-inspect"))?.taskContextRequest, {
+        mode: "once",
+        action: "inspect",
+      });
+      assert.equal(byId.get(MessageId.make("msg-task-agent"))?.text, "/task agent text");
+      assert.isUndefined(byId.get(MessageId.make("msg-task-agent"))?.taskContextRequest);
+      assert.equal(byId.get(MessageId.make("msg-task-native"))?.text, "/task native-arg");
+      assert.isUndefined(byId.get(MessageId.make("msg-task-native"))?.taskContextRequest);
+      assert.equal(byId.get(MessageId.make("msg-t3-task-fallback"))?.text, "用回退命令查任务");
+      assert.deepEqual(byId.get(MessageId.make("msg-t3-task-fallback"))?.taskContextRequest, {
+        mode: "once",
+        action: "prompt",
+      });
+
+      // R1 B1: `/task /goal clear` does not execute or validate as a native goal command.
+      nativeCommands = [];
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("cmd-task-goal-text"),
+        threadId,
+        messageId: MessageId.make("msg-task-goal-text"),
+        text: "/task /goal clear",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      // R1 M3: editing a queued `/task` inspect run to normal text clears stale `taskContextRequest`,
+      // and editing a normal queued run to `/task ...` parses and attaches `taskContextRequest`.
+      const inspectRun = runs.find(
+        (candidate) => candidate.userMessageId === MessageId.make("msg-task-inspect"),
+      )!;
+      yield* orchestrator.dispatch({
+        type: "queued-run.edit",
+        commandId: CommandId.make("cmd-edit-clear-task"),
+        threadId,
+        runId: inspectRun.id,
+        text: "改成普通业务消息",
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("cmd-normal-for-edit"),
+        threadId,
+        messageId: MessageId.make("msg-normal-for-edit"),
+        text: "普通排队消息",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const afterNormal = yield* projections.getThreadRecords(threadId, ["runs"]);
+      const normalQueuedRun = afterNormal.runs.find(
+        (candidate) => candidate.userMessageId === MessageId.make("msg-normal-for-edit"),
+      )!;
+      yield* orchestrator.dispatch({
+        type: "queued-run.edit",
+        commandId: CommandId.make("cmd-edit-add-task"),
+        threadId,
+        runId: normalQueuedRun.id,
+        text: "/task 改成一次性长任务检查",
+      });
+
+      // R1 M2: unread steer requeue (`steerFollowUpOfRunId`) restores verified `taskContextRequest`.
+      const activeRun = runs[0]!;
+      const steerMessageId = MessageId.make("msg-unread-task-steer");
+      yield* projections.apply({
+        id: EventId.make("ev-unread-task-steer"),
+        type: "message.updated",
+        threadId,
+        runId: activeRun.id,
+        occurredAt: DateTime.makeUnsafe("2026-12-18T05:10:00.000Z"),
+        payload: {
+          id: steerMessageId,
+          threadId,
+          runId: activeRun.id,
+          nodeId: activeRun.rootNodeId,
+          createdBy: "user",
+          creationSource: "web",
+          role: "user",
+          text: "/abs/file.ts 核对边界",
+          attachments: [],
+          taskContextRequest: { mode: "once", action: "prompt" },
+          streaming: false,
+          createdAt: DateTime.makeUnsafe("2026-12-18T05:10:00.000Z"),
+          updatedAt: DateTime.makeUnsafe("2026-12-18T05:10:00.000Z"),
+        },
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("cmd-requeue-unread-task-steer"),
+        threadId,
+        messageId: steerMessageId,
+        steerFollowUpOfRunId: activeRun.id,
+        steerFollowUpAfterRunOrdinal: activeRun.ordinal,
+        text: "/abs/file.ts 核对边界",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+
+      const afterR1 = yield* projections.getThreadRecords(threadId, ["messages"]);
+      const afterById = new Map(afterR1.messages.map((m) => [m.id, m]));
+      assert.equal(afterById.get(MessageId.make("msg-task-goal-text"))?.text, "/goal clear");
+      assert.deepEqual(afterById.get(MessageId.make("msg-task-goal-text"))?.taskContextRequest, {
+        mode: "once",
+        action: "prompt",
+      });
+      assert.equal(afterById.get(MessageId.make("msg-task-inspect"))?.text, "改成普通业务消息");
+      assert.isUndefined(afterById.get(MessageId.make("msg-task-inspect"))?.taskContextRequest);
+      assert.equal(
+        afterById.get(MessageId.make("msg-normal-for-edit"))?.text,
+        "改成一次性长任务检查",
+      );
+      assert.deepEqual(afterById.get(MessageId.make("msg-normal-for-edit"))?.taskContextRequest, {
+        mode: "once",
+        action: "prompt",
+      });
+      assert.equal(afterById.get(steerMessageId)?.text, "/abs/file.ts 核对边界");
+      assert.deepEqual(afterById.get(steerMessageId)?.taskContextRequest, {
+        mode: "once",
+        action: "prompt",
+      });
+
+      // 5. Slice 3: delegated_task.request with role="review" persists delegatedRole="review" on child thread.
+      yield* orchestrator.dispatch({
+        type: "delegated_task.request",
+        commandId: CommandId.make("cmd-delegate-review-role"),
+        parentThreadId: threadId,
+        parentRunId: activeRun.id,
+        parentNodeId: activeRun.rootNodeId!,
+        task: "Review Stage 3 diff.",
+        role: "review",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        createdBy: "agent",
+        creationSource: "mcp",
+      });
+      const { subagents } = yield* projections.getThreadRecords(threadId, ["subagents"]);
+      assert.equal(subagents[0]?.role, "review");
+      const childThread = yield* projections.getThread(subagents[0]!.childThreadId!);
+      assert.equal(childThread.delegatedRole, "review");
+    }).pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          if (previousEnv === undefined) delete process.env.T3CODE_LONG_TASK_CONTEXT;
+          else process.env.T3CODE_LONG_TASK_CONTEXT = previousEnv;
+        }),
+      ),
+      Effect.provide(layer),
+    );
   },
 );

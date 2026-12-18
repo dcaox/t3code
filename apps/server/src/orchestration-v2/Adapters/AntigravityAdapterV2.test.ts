@@ -68,6 +68,7 @@ import * as ProviderEventIngestor from "../ProviderEventIngestor.ts";
 import * as ThreadCommandExecutor from "../ThreadCommandExecutor.ts";
 import { makeTurnInput } from "./AcpAdapterV2.testkit.ts";
 import type * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
+import { BUILTIN_RUNTIME_PROMPTS } from "../RuntimePrompts.ts";
 import {
   ANTIGRAVITY_HUMAN_TURN_CUE,
   DEFAULT_ANTIGRAVITY_IDLE_TIMEOUT_MS,
@@ -188,19 +189,20 @@ describe("AntigravityAdapterV2 flavor", () => {
     }
   });
 
-  it("gates and filters the two-line human-turn cue by structured message metadata", () => {
-    assert.equal(
-      ANTIGRAVITY_HUMAN_TURN_CUE,
-      [
-        "按本轮问题选用个人技能，任务转向时重新判断。只查会影响决定的细则，已核实的内容按需复用。",
-        "用一手证据核对关键假设，已有做法可以改进。简单事实直接答。",
-      ].join("\n"),
-    );
+  it("gates and filters the unified human-turn cue by structured message metadata and deduplicates against LongTaskContext", () => {
+    assert.equal(ANTIGRAVITY_HUMAN_TURN_CUE, BUILTIN_RUNTIME_PROMPTS.human_turn);
     assert.isFalse(antigravityHumanTurnCueEnabled({}));
     assert.isFalse(antigravityHumanTurnCueEnabled({ T3CODE_ANTIGRAVITY_HUMAN_TURN_CUE: "0" }));
     assert.isFalse(antigravityHumanTurnCueEnabled({ T3CODE_ANTIGRAVITY_HUMAN_TURN_CUE: "true" }));
     assert.isTrue(antigravityHumanTurnCueEnabled({ T3CODE_ANTIGRAVITY_HUMAN_TURN_CUE: "1" }));
     assert.isTrue(antigravityHumanTurnCueEnabled({ T3CODE_ANTIGRAVITY_HUMAN_TURN_CUE: " 1 " }));
+    // When LongTaskContext is enabled, it owns the unified single human_turn cue (never double-send).
+    assert.isFalse(
+      antigravityHumanTurnCueEnabled({
+        T3CODE_ANTIGRAVITY_HUMAN_TURN_CUE: "1",
+        T3CODE_LONG_TASK_CONTEXT: "1",
+      }),
+    );
     const message = {
       messageId: MessageId.make("message-cue-test"),
       text: "hello",
@@ -208,10 +210,21 @@ describe("AntigravityAdapterV2 flavor", () => {
       createdBy: "user" as const,
       creationSource: "web" as const,
     };
-    assert.equal(antigravityHumanTurnCue(message), ANTIGRAVITY_HUMAN_TURN_CUE);
+    const isolatedEnv = { HOME: "/home/nonexistent-test-home" };
     assert.equal(
-      antigravityHumanTurnCue({ ...message, creationSource: "mobile" }),
+      antigravityHumanTurnCue(message, { env: isolatedEnv }),
       ANTIGRAVITY_HUMAN_TURN_CUE,
+    );
+    assert.equal(
+      antigravityHumanTurnCue({ ...message, creationSource: "mobile" }, { env: isolatedEnv }),
+      ANTIGRAVITY_HUMAN_TURN_CUE,
+    );
+    assert.isUndefined(
+      antigravityHumanTurnCue(
+        { ...message, taskContextRequest: { mode: "once", action: "prompt" } },
+        { env: isolatedEnv },
+      ),
+      "one-shot /task turns must not duplicate human_turn cue",
     );
     assert.isUndefined(
       antigravityHumanTurnCue({ ...message, createdBy: "agent" }),
@@ -7296,5 +7309,136 @@ describe("AntigravityAdapterV2 native checkpoint compaction detection", () => {
       assertReinjected(yield* harness.runTurn({ text: "Legacy schema turn 1" }));
       assertNotReinjected(yield* harness.runTurn({ text: "Legacy schema turn 2" }));
     }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.live(
+    "Slice 1 upgrade/compaction compat: ordinary OFF turn retires old persistent anchor, one-shot /task allows leading slash and never replays after compaction, and t3_human_turn suppresses duplicate flavor cue",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makeCheckpointHarness({ humanTurnCueEnabled: true });
+
+        // Turn 1 (pre-upgrade / agent turn): persistent anchor t3_current_task_0 is delivered.
+        yield* harness.session.startTurn({
+          ...makeTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            instanceId: harness.instanceId,
+            runtimePolicy: harness.runtimePolicy,
+            modelSelection: harness.modelSelection,
+            now: yield* DateTime.now,
+            ordinal: 1,
+            messageText: "Agent callback turn with persistent anchor",
+          }),
+          appContext: [
+            { key: "t3_current_task_0", text: "OLD_PERSISTENT_ANCHOR", delivery: "anchor" },
+          ],
+        });
+        yield* harness.nextTerminal();
+        assert.include(harness.prompts[0] ?? "", "OLD_PERSISTENT_ANCHOR");
+
+        // Turn 2 (ordinary human chat -> OFF): only unified t3_human_turn (delivery: "current").
+        // Must NOT include OLD_PERSISTENT_ANCHOR, must retire it, and must NOT double-send flavor humanTurnCue!
+        yield* harness.session.startTurn({
+          ...makeTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            instanceId: harness.instanceId,
+            runtimePolicy: harness.runtimePolicy,
+            modelSelection: harness.modelSelection,
+            now: yield* DateTime.now,
+            ordinal: 2,
+            messageText: "普通闲聊一下",
+          }),
+          appContext: [
+            { key: "t3_human_turn", text: ANTIGRAVITY_HUMAN_TURN_CUE, delivery: "current" },
+          ],
+        });
+        yield* harness.nextTerminal();
+        const turn2 = harness.prompts[1] ?? "";
+        assert.notInclude(turn2, "OLD_PERSISTENT_ANCHOR");
+        assert.equal(turn2.split(ANTIGRAVITY_HUMAN_TURN_CUE).length - 1, 1);
+
+        // Compaction lands! Next ordinary human chat MUST NOT replay OLD_PERSISTENT_ANCHOR!
+        appendNativeSteps(harness.dbPath, [
+          [0, USER_INPUT_STEP, STATUS_DONE],
+          [1, PLANNER_RESPONSE_STEP, STATUS_DONE],
+          [2, CHECKPOINT_STEP, STATUS_DONE],
+          [3, PLANNER_RESPONSE_STEP, STATUS_DONE],
+        ]);
+        yield* harness.session.startTurn({
+          ...makeTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            instanceId: harness.instanceId,
+            runtimePolicy: harness.runtimePolicy,
+            modelSelection: harness.modelSelection,
+            now: yield* DateTime.now,
+            ordinal: 3,
+            messageText: "压缩后的普通聊天",
+          }),
+          appContext: [
+            { key: "t3_human_turn", text: ANTIGRAVITY_HUMAN_TURN_CUE, delivery: "current" },
+          ],
+        });
+        yield* harness.nextTerminal();
+        const turn3 = harness.prompts[2] ?? "";
+        assert.notInclude(turn3, "OLD_PERSISTENT_ANCHOR");
+        assert.equal(turn3.split(ANTIGRAVITY_HUMAN_TURN_CUE).length - 1, 1);
+
+        // Turn 4 (one-shot /task with leading-slash path): delivers state.md + task_resume once
+        // even though text starts with `/`, and suppresses duplicate flavor humanTurnCue.
+        const turn4Input = makeTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          instanceId: harness.instanceId,
+          runtimePolicy: harness.runtimePolicy,
+          modelSelection: harness.modelSelection,
+          now: yield* DateTime.now,
+          ordinal: 4,
+          messageText: "/abs/file.ts 检查",
+        });
+        yield* harness.session.startTurn({
+          ...turn4Input,
+          message: {
+            ...turn4Input.message,
+            taskContextRequest: { mode: "once", action: "prompt" },
+          },
+          appContext: [
+            { key: "t3_current_task_0", text: "ONESHOT_TASK_STATE", delivery: "current" },
+            { key: "t3_task_signal", text: "ONESHOT_TASK_RESUME", delivery: "current" },
+          ],
+        });
+        yield* harness.nextTerminal();
+        const turn4 = harness.prompts[3] ?? "";
+        assert.include(turn4, "ONESHOT_TASK_STATE");
+        assert.include(turn4, "ONESHOT_TASK_RESUME");
+        assert.notInclude(turn4, ANTIGRAVITY_HUMAN_TURN_CUE);
+
+        // Another compaction + Turn 5 (ordinary human chat): one-shot /task state NEVER replays!
+        appendNativeSteps(harness.dbPath, [
+          [5, CHECKPOINT_STEP, STATUS_DONE],
+          [6, PLANNER_RESPONSE_STEP, STATUS_DONE],
+        ]);
+        yield* harness.session.startTurn({
+          ...makeTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            instanceId: harness.instanceId,
+            runtimePolicy: harness.runtimePolicy,
+            modelSelection: harness.modelSelection,
+            now: yield* DateTime.now,
+            ordinal: 5,
+            messageText: "再次普通聊天",
+          }),
+          appContext: [
+            { key: "t3_human_turn", text: ANTIGRAVITY_HUMAN_TURN_CUE, delivery: "current" },
+          ],
+        });
+        yield* harness.nextTerminal();
+        const turn5 = harness.prompts[4] ?? "";
+        assert.notInclude(turn5, "ONESHOT_TASK_STATE");
+        assert.notInclude(turn5, "ONESHOT_TASK_RESUME");
+        assert.notInclude(turn5, "OLD_PERSISTENT_ANCHOR");
+      }).pipe(Effect.provide(layerSession)),
   );
 });

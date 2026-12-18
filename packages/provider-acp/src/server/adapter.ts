@@ -1514,12 +1514,20 @@ function forkFromTurnMetaFor(input: {
 }
 
 function isCompactionMessage(message: ProviderAdapter.ProviderAdapterV2TurnMessage): boolean {
-  return message.text.trim() === "/compact" && message.attachments.length === 0;
+  return (
+    message.taskContextRequest === undefined &&
+    message.text.trim() === "/compact" &&
+    message.attachments.length === 0
+  );
 }
 
 /** `/compact`, optionally followed by preservation instructions that some agents accept. */
 function isCompactCommand(message: ProviderAdapter.ProviderAdapterV2TurnMessage): boolean {
-  return /^\/compact(?:\s|$)/.test(message.text.trim()) && message.attachments.length === 0;
+  return (
+    message.taskContextRequest === undefined &&
+    /^\/compact(?:\s|$)/.test(message.text.trim()) &&
+    message.attachments.length === 0
+  );
 }
 
 function negotiatedCapabilities(
@@ -13876,7 +13884,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             resolveAttachmentPath: host.resolveAttachmentPath,
             resolveExtractedTextPath: host.resolveExtractedTextPath,
           });
-          const isNativeSlashCommand = userText.trimStart().startsWith("/");
+          const isNativeSlashCommand =
+            turnInput.message.taskContextRequest === undefined &&
+            userText.trimStart().startsWith("/");
           const attachmentBlocks = yield* promptAttachmentBlocks(
             messageText,
             turnInput.message.attachments,
@@ -13935,11 +13945,15 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             turnInput.inlineContextLength !== undefined &&
             turnInput.message.text.slice(turnInput.inlineContextLength).trim().length === 0 &&
             turnInput.message.attachments.length === 0;
-          const humanTurnCue = hasOnlyInlineContextHistory
-            ? undefined
-            : flavor.humanTurnCue?.(turnInput.message, {
-                isNativeSlashCommand,
-              });
+          const hasUnifiedHumanTurnOrTaskContext =
+            turnInput.message.taskContextRequest !== undefined ||
+            (turnInput.appContext?.some((entry) => entry.key === "t3_human_turn") ?? false);
+          const humanTurnCue =
+            hasOnlyInlineContextHistory || hasUnifiedHumanTurnOrTaskContext
+              ? undefined
+              : flavor.humanTurnCue?.(turnInput.message, {
+                  isNativeSlashCommand,
+                });
           if (humanTurnCue !== undefined && humanTurnCue.length > 0) {
             prompt.push({ type: "text", text: humanTurnCue });
           }
@@ -15111,9 +15125,14 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       childProcessSpawner,
                     ),
                   );
-          const isNativeSlashCommand = steerUserText.trimStart().startsWith("/");
+          const isNativeSlashCommand =
+            turnInput.message.taskContextRequest === undefined &&
+            steerUserText.trimStart().startsWith("/");
+          const hasUnifiedHumanTurnOrTaskContext =
+            turnInput.message.taskContextRequest !== undefined ||
+            (turnInput.appContext?.some((entry) => entry.key === "t3_human_turn") ?? false);
           const humanTurnCue =
-            options.skipHumanTurnCue === true
+            options.skipHumanTurnCue === true || hasUnifiedHumanTurnOrTaskContext
               ? undefined
               : flavor.humanTurnCue?.(turnInput.message, {
                   isNativeSlashCommand,
@@ -16908,7 +16927,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 resolveExtractedTextPath: host.resolveExtractedTextPath,
               });
               const images = yield* imageAttachmentBlocks(turnInput.message.attachments);
-              const isNativeSlashCommand = turnInput.message.text.trimStart().startsWith("/");
+              const isNativeSlashCommand =
+                turnInput.message.taskContextRequest === undefined &&
+                turnInput.message.text.trimStart().startsWith("/");
               context.latestAppContext = persistentAcpAppContext(turnInput.appContext);
               yield* syncNativeContextVersion(context.nativeThreadId);
               const compactionMarker = (yield* Ref.get(compactionMarkers)).get(

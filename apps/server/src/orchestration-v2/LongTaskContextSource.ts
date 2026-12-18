@@ -14,6 +14,8 @@ export interface ReadLongTaskContextInput {
   readonly helper: string;
   readonly threadId: string;
   readonly signal: AbortSignal;
+  /** True only for verified formal `role="review"` threads allowed to read bound reviewer context. */
+  readonly allowReviewer?: boolean;
 }
 
 export interface LongTaskBoundOwner {
@@ -22,11 +24,13 @@ export interface LongTaskBoundOwner {
 }
 
 export interface LongTaskMetaBinding {
-  readonly role: "coordinator" | "owner";
+  readonly role: "coordinator" | "owner" | "reviewer";
   readonly leadIdentityConflict: boolean;
   readonly hasCorruptOwnerSlots: boolean;
   /** Active registered owner slots in this task (excluding self and role/cross-task conflicts). */
   readonly owners: ReadonlyArray<LongTaskBoundOwner>;
+  /** Active registered reviewer slots in this task (excluding self and role/cross-task conflicts). */
+  readonly reviewers?: ReadonlyArray<LongTaskBoundOwner>;
   /** True when one or more registered owner slots were excluded due to role conflict or cross-task reuse. */
   readonly hasExcludedOwners: boolean;
 }
@@ -121,25 +125,30 @@ type MetaBindingResult =
   | { readonly kind: "active-unmatched"; readonly activeThreadIds: ReadonlySet<string> }
   | { readonly kind: "role-conflict" | "inactive" | "corrupt" };
 
-function sameMetaBinding(a: LongTaskMetaBinding, b: LongTaskMetaBinding): boolean {
-  if (
-    a.role !== b.role ||
-    a.leadIdentityConflict !== b.leadIdentityConflict ||
-    a.hasCorruptOwnerSlots !== b.hasCorruptOwnerSlots ||
-    a.hasExcludedOwners !== b.hasExcludedOwners ||
-    a.owners.length !== b.owners.length
-  ) {
-    return false;
-  }
-  for (let i = 0; i < a.owners.length; i += 1) {
-    if (
-      a.owners[i]?.track !== b.owners[i]?.track ||
-      a.owners[i]?.threadId !== b.owners[i]?.threadId
-    ) {
+function sameBoundList(
+  a: ReadonlyArray<LongTaskBoundOwner> | undefined,
+  b: ReadonlyArray<LongTaskBoundOwner> | undefined,
+): boolean {
+  const left = a ?? [];
+  const right = b ?? [];
+  if (left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i += 1) {
+    if (left[i]?.track !== right[i]?.track || left[i]?.threadId !== right[i]?.threadId) {
       return false;
     }
   }
   return true;
+}
+
+function sameMetaBinding(a: LongTaskMetaBinding, b: LongTaskMetaBinding): boolean {
+  return (
+    a.role === b.role &&
+    a.leadIdentityConflict === b.leadIdentityConflict &&
+    a.hasCorruptOwnerSlots === b.hasCorruptOwnerSlots &&
+    a.hasExcludedOwners === b.hasExcludedOwners &&
+    sameBoundList(a.owners, b.owners) &&
+    sameBoundList(a.reviewers, b.reviewers)
+  );
 }
 
 function isErrno(error: unknown, code: string): boolean {
@@ -375,7 +384,11 @@ function extractOwnerSlotPrefix(line: string): string | null {
   return isValidTrackName(track) ? `owner/${track}` : null;
 }
 
-function parseMetaBinding(content: string, targetThreadId: string): MetaBindingResult {
+function parseMetaBinding(
+  content: string,
+  targetThreadId: string,
+  allowReviewer = false,
+): MetaBindingResult {
   const lines = splitPhysicalLines(content);
 
   let sawActiveStatus = false;
@@ -388,7 +401,8 @@ function parseMetaBinding(content: string, targetThreadId: string): MetaBindingR
   const activeOwnerSlots = new Map<string, string>();
   const priorOwnerHolders = new Map<string, Set<string>>();
   const corruptOwnerSlots = new Set<string>();
-  const activeNonBoundSlots = new Map<string, string>();
+  const activeReviewerSlots = new Map<string, string>();
+  const activeReaderSlots = new Map<string, string>();
 
   const markMalformedSessionLine = (line: string) => {
     if (isLeadSessionPrefix(line)) {
@@ -465,13 +479,19 @@ function parseMetaBinding(content: string, targetThreadId: string): MetaBindingR
           activeOwnerSlots.set(slot, sessionId);
         }
       }
-    } else if (role === "reviewer" || role === "reader") {
-      activeNonBoundSlots.set(role, sessionId);
-    } else if (role.startsWith("reviewer/") || role.startsWith("reader/")) {
-      const slash = role.indexOf("/");
-      const track = role.slice(slash + 1);
+    } else if (role === "reviewer") {
+      activeReviewerSlots.set(role, sessionId);
+    } else if (role === "reader") {
+      activeReaderSlots.set(role, sessionId);
+    } else if (role.startsWith("reviewer/")) {
+      const track = role.slice("reviewer/".length);
       if (isValidTrackName(track)) {
-        activeNonBoundSlots.set(role, sessionId);
+        activeReviewerSlots.set(role, sessionId);
+      }
+    } else if (role.startsWith("reader/")) {
+      const track = role.slice("reader/".length);
+      if (isValidTrackName(track)) {
+        activeReaderSlots.set(role, sessionId);
       }
     }
   }
@@ -484,19 +504,16 @@ function parseMetaBinding(content: string, targetThreadId: string): MetaBindingR
   }
 
   const holdsLeadSlot = !leadLineCorrupt && latestLead === targetThreadId;
-  let holdsOwnerSlot = false;
-  for (const holder of activeOwnerSlots.values()) {
-    if (holder === targetThreadId) {
-      holdsOwnerSlot = true;
-      break;
-    }
-  }
-
-  const activeNonBoundHolders = new Set<string>(activeNonBoundSlots.values());
+  const activeOwnerHolders = new Set<string>(activeOwnerSlots.values());
+  const holdsOwnerSlot = activeOwnerHolders.has(targetThreadId);
+  const activeReviewerHolders = new Set<string>(activeReviewerSlots.values());
+  const holdsReviewerSlot = activeReviewerHolders.has(targetThreadId);
+  const activeReaderHolders = new Set<string>(activeReaderSlots.values());
+  const activeNonBoundHolders = new Set<string>([...activeReviewerHolders, ...activeReaderHolders]);
   const allActiveThreadIds = new Set<string>();
   if (latestCoordinator !== null) allActiveThreadIds.add(latestCoordinator);
   if (latestMain !== null) allActiveThreadIds.add(latestMain);
-  for (const holder of activeOwnerSlots.values()) {
+  for (const holder of activeOwnerHolders) {
     allActiveThreadIds.add(holder);
   }
   for (const holder of activeNonBoundHolders) {
@@ -506,7 +523,8 @@ function parseMetaBinding(content: string, targetThreadId: string): MetaBindingR
   if (leadLineCorrupt && latestLead === targetThreadId && !holdsOwnerSlot) {
     return { kind: "corrupt" };
   }
-  if (!holdsLeadSlot && !holdsOwnerSlot) {
+  const canBindAsReviewer = allowReviewer && holdsReviewerSlot;
+  if (!holdsLeadSlot && !holdsOwnerSlot && !canBindAsReviewer) {
     for (const slot of corruptOwnerSlots) {
       if (priorOwnerHolders.get(slot)?.has(targetThreadId) === true) {
         return { kind: "corrupt" };
@@ -515,15 +533,23 @@ function parseMetaBinding(content: string, targetThreadId: string): MetaBindingR
     return { kind: "active-unmatched", activeThreadIds: allActiveThreadIds };
   }
 
-  if (activeNonBoundHolders.has(targetThreadId)) {
+  if (
+    activeReaderHolders.has(targetThreadId) ||
+    ((holdsLeadSlot || holdsOwnerSlot) && holdsReviewerSlot)
+  ) {
     return { kind: "role-conflict" };
   }
 
   const leadIdentityConflict =
     latestCoordinator !== null && latestMain !== null && latestCoordinator !== latestMain;
-  const role: LongTaskMetaBinding["role"] = holdsLeadSlot ? "coordinator" : "owner";
+  const role: LongTaskMetaBinding["role"] = holdsLeadSlot
+    ? "coordinator"
+    : holdsOwnerSlot
+      ? "owner"
+      : "reviewer";
   const hasCorruptOwnerSlots = corruptOwnerSlots.size > 0;
   const owners: LongTaskBoundOwner[] = [];
+  const reviewers: LongTaskBoundOwner[] = [];
   let hasExcludedOwners = false;
 
   if (role === "coordinator" && !leadIdentityConflict && !leadLineCorrupt) {
@@ -538,6 +564,21 @@ function parseMetaBinding(content: string, targetThreadId: string): MetaBindingR
       owners.push({ track: slot.slice("owner/".length), threadId: sessionId });
     }
     owners.sort((a, b) => a.track.localeCompare(b.track) || a.threadId.localeCompare(b.threadId));
+
+    for (const [slot, sessionId] of activeReviewerSlots.entries()) {
+      if (sessionId === targetThreadId) {
+        continue;
+      }
+      if (activeReaderHolders.has(sessionId) || activeOwnerHolders.has(sessionId)) {
+        hasExcludedOwners = true;
+        continue;
+      }
+      const track = slot === "reviewer" ? "reviewer" : slot.slice("reviewer/".length);
+      reviewers.push({ track, threadId: sessionId });
+    }
+    reviewers.sort(
+      (a, b) => a.track.localeCompare(b.track) || a.threadId.localeCompare(b.threadId),
+    );
   }
 
   const binding: LongTaskMetaBinding = {
@@ -545,10 +586,11 @@ function parseMetaBinding(content: string, targetThreadId: string): MetaBindingR
     leadIdentityConflict,
     hasCorruptOwnerSlots,
     owners,
+    ...(reviewers.length > 0 ? { reviewers } : {}),
     hasExcludedOwners,
   };
 
-  if (holdsOwnerSlot && !holdsLeadSlot && !leadLineCorrupt) {
+  if ((holdsOwnerSlot || canBindAsReviewer) && !holdsLeadSlot && !leadLineCorrupt) {
     const reliableLead =
       latestCoordinator !== null && latestMain !== null
         ? latestCoordinator === latestMain
@@ -882,6 +924,7 @@ async function verifyPostRunConsistency(
   helperPath: string,
   preHelper: FileIdentity,
   threadId: string,
+  allowReviewer: boolean,
   signal: AbortSignal,
 ): Promise<boolean> {
   const postHelper = await readTrustedHelper(helperPath, signal);
@@ -903,7 +946,7 @@ async function verifyPostRunConsistency(
   if (meta.kind !== "ok" || meta.path !== candidate.metaPath || meta.bytes.includes(0)) {
     return false;
   }
-  const postBinding = parseMetaBinding(meta.bytes.toString("utf8"), threadId);
+  const postBinding = parseMetaBinding(meta.bytes.toString("utf8"), threadId, allowReviewer);
   if (
     postBinding.kind !== "active-bound" ||
     postBinding.coordinatorThreadId !== candidate.coordinatorThreadId ||
@@ -1028,7 +1071,11 @@ export async function readLongTaskContextWithOptions(
       continue;
     }
 
-    const binding = parseMetaBinding(meta.bytes.toString("utf8"), input.threadId);
+    const binding = parseMetaBinding(
+      meta.bytes.toString("utf8"),
+      input.threadId,
+      input.allowReviewer === true,
+    );
     if (binding.kind === "active-bound") {
       const candidate: BoundCandidate =
         binding.coordinatorThreadId !== undefined
@@ -1113,6 +1160,7 @@ export async function readLongTaskContextWithOptions(
       input.helper,
       helper.identity,
       input.threadId,
+      input.allowReviewer === true,
       input.signal,
     );
     if (!consistent) {
@@ -1129,15 +1177,38 @@ export async function readLongTaskContextWithOptions(
   const updatedAt = DateTime.formatIso(updatedAtOption.value);
 
   let resolvedBinding = bound.binding;
-  if (resolvedBinding.owners.length > 0 && otherActiveWorkspaceThreads.size > 0) {
-    const filteredOwners = resolvedBinding.owners.filter(
-      (owner) => !otherActiveWorkspaceThreads.has(owner.threadId),
-    );
-    if (filteredOwners.length !== resolvedBinding.owners.length) {
+  if (otherActiveWorkspaceThreads.size > 0) {
+    let excluded = resolvedBinding.hasExcludedOwners;
+    let filteredOwners = resolvedBinding.owners;
+    if (resolvedBinding.owners.length > 0) {
+      filteredOwners = resolvedBinding.owners.filter(
+        (owner) => !otherActiveWorkspaceThreads.has(owner.threadId),
+      );
+      if (filteredOwners.length !== resolvedBinding.owners.length) {
+        excluded = true;
+      }
+    }
+    let filteredReviewers = resolvedBinding.reviewers;
+    if (filteredReviewers !== undefined && filteredReviewers.length > 0) {
+      const nextReviewers = filteredReviewers.filter(
+        (reviewer) => !otherActiveWorkspaceThreads.has(reviewer.threadId),
+      );
+      if (nextReviewers.length !== filteredReviewers.length) {
+        excluded = true;
+      }
+      filteredReviewers = nextReviewers.length > 0 ? nextReviewers : undefined;
+    }
+    if (
+      excluded !== resolvedBinding.hasExcludedOwners ||
+      filteredOwners !== resolvedBinding.owners ||
+      filteredReviewers !== resolvedBinding.reviewers
+    ) {
+      const { reviewers: _prevReviewers, ...baseBinding } = resolvedBinding;
       resolvedBinding = {
-        ...resolvedBinding,
+        ...baseBinding,
         owners: filteredOwners,
-        hasExcludedOwners: true,
+        ...(filteredReviewers === undefined ? {} : { reviewers: filteredReviewers }),
+        hasExcludedOwners: excluded,
       };
     }
   }

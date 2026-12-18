@@ -715,6 +715,12 @@ export interface OlderSettledThreadsListing {
   readonly counts: ReadonlyArray<OrchestrationV2OlderSettledCount>;
 }
 
+export interface DirectHumanThreadMessage {
+  readonly id: MessageId;
+  readonly text: string;
+  readonly createdAt: DateTime.Utc;
+}
+
 export interface ProjectionStoreV2Shape {
   readonly searchThreadStream: (
     input: OrchestrationV2SearchThreadInput,
@@ -771,6 +777,10 @@ export interface ProjectionStoreV2Shape {
     readonly threadId: ThreadId;
     readonly itemId: TurnItemId;
   }) => Effect.Effect<OrchestrationV2TurnItem | null, ProjectionStoreV2Error>;
+  /** Read-only direct human-authored messages for a thread, ordered chronologically. */
+  readonly listDirectHumanMessages: (
+    threadId: ThreadId,
+  ) => Effect.Effect<ReadonlyArray<DirectHumanThreadMessage>, ProjectionStoreV2Error>;
   /** Read-only command timing metadata for a thread; never reads command text or stdout/stderr. */
   readonly listThreadCommandTimings: (
     threadId: ThreadId,
@@ -8315,6 +8325,45 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         Effect.mapError(controlReadError(threadId)),
       );
 
+    const listDirectHumanMessages: ProjectionStoreV2Shape["listDirectHumanMessages"] = (threadId) =>
+      sql<{
+        readonly message_id: string;
+        readonly created_at: string;
+        readonly text: string | null;
+      }>`SELECT
+          message_id,
+          created_at,
+          json_extract(payload_json, '$.text') AS text
+        FROM orchestration_v2_projection_messages
+        WHERE thread_id = ${threadId}
+          AND role = 'user'
+          AND streaming = 0
+          AND json_valid(payload_json)
+          AND json_extract(payload_json, '$.createdBy') = 'user'
+          AND json_extract(payload_json, '$.creationSource') IN ('web', 'mobile')
+          AND json_extract(payload_json, '$.scheduledTaskId') IS NULL
+          AND json_extract(payload_json, '$.senderThreadId') IS NULL
+          AND json_extract(payload_json, '$.delegatedCompletion') IS NULL
+          AND json_extract(payload_json, '$.context.guest') IS NULL
+          AND coalesce(json_extract(payload_json, '$.taskContextRequest.action'), '') <> 'inspect'
+        ORDER BY created_at ASC, message_id ASC`.pipe(
+        Effect.map((rows) => {
+          const messages: DirectHumanThreadMessage[] = [];
+          for (const row of rows) {
+            if (typeof row.text !== "string" || row.text.trim().length === 0) continue;
+            const createdAt = DateTime.make(row.created_at);
+            if (Option.isNone(createdAt)) continue;
+            messages.push({
+              id: MessageId.make(row.message_id),
+              text: row.text,
+              createdAt: createdAt.value,
+            });
+          }
+          return messages;
+        }),
+        Effect.mapError(controlReadError(threadId)),
+      );
+
     const listThreadCommandTimings: ProjectionStoreV2Shape["listThreadCommandTimings"] = (
       threadId,
       options,
@@ -12575,6 +12624,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       hasPendingDelegatedCompletion: readOnReader(hasPendingDelegatedCompletion),
       getNextTurnItemOrdinal: readOnReader(getNextTurnItemOrdinal),
       getTurnItem: readOnReader(getTurnItem),
+      listDirectHumanMessages: readOnReader(listDirectHumanMessages),
       listThreadCommandTimings: readOnReader(listThreadCommandTimings),
       getLastCompletedDecisionBoundaryAt: readOnReader(getLastCompletedDecisionBoundaryAt),
       getMessagesById: readOnReader(getMessagesById),

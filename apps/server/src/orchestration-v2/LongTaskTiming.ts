@@ -13,7 +13,7 @@ import type { ProjectionCommandTiming, ProjectionStoreV2Error } from "./Projecti
 
 export type LongTaskTimingThread = Pick<
   OrchestrationV2AppThread,
-  "id" | "lineage" | "guestShare" | "linkOrigin" | "workflowRun" | "delegatedFrom"
+  "id" | "lineage" | "guestShare" | "linkOrigin" | "workflowRun" | "delegatedFrom" | "delegatedRole"
 >;
 
 export interface LongTaskTimingStore {
@@ -189,6 +189,195 @@ export function isLocallyIsolatedThread(
     thread.delegatedFrom == null &&
     !(thread.linkOrigin && !thread.linkOrigin.adopted)
   );
+}
+
+export type LocalDescendantVerificationResult = "verified" | "unverified" | "read-failed";
+
+function isDirectLocalChildEdge(
+  parentId: ThreadId,
+  childThread: LongTaskTimingThread,
+  parentAppOwnedIds: ReadonlySet<ThreadId>,
+): boolean {
+  return (
+    (childThread.lineage.parentThreadId === parentId &&
+      childThread.lineage.relationshipToParent === "subagent") ||
+    parentAppOwnedIds.has(childThread.id)
+  );
+}
+
+/**
+ * Verifies that `targetThread` is a locally isolated descendant of `ancestorThreadId` within 1 or 2
+ * hops (`coordinator -> owner` or `coordinator -> owner -> reviewer`), checking every edge against
+ * `Pthreads.lineage` and `Psubagents.origin = 'app_owned'`.
+ */
+export function verifyLocalDescendantLineage(input: {
+  readonly store: Pick<LongTaskTimingStore, "findThread" | "listAppOwnedChildThreadIds">;
+  readonly ancestorThreadId: ThreadId;
+  readonly targetThread: LongTaskTimingThread;
+  readonly ancestorAppOwnedIds?: ReadonlySet<ThreadId>;
+  readonly ancestorAppOwnedReadFailed?: boolean;
+  readonly candidateMiddleIds?: ReadonlyArray<ThreadId>;
+  readonly threadCache?: Map<ThreadId, LongTaskTimingThread | null>;
+  readonly childIdsCache?: Map<ThreadId, ReadonlySet<ThreadId>>;
+}): Effect.Effect<LocalDescendantVerificationResult> {
+  return Effect.gen(function* () {
+    const { ancestorThreadId, targetThread } = input;
+    if (
+      targetThread.id === ancestorThreadId ||
+      !isLocallyIsolatedThread(targetThread, targetThread.id)
+    ) {
+      return "unverified" as const;
+    }
+
+    const threadCache = input.threadCache ?? new Map<ThreadId, LongTaskTimingThread | null>();
+    const childIdsCache = input.childIdsCache ?? new Map<ThreadId, ReadonlySet<ThreadId>>();
+    let sawReadError = input.ancestorAppOwnedReadFailed === true;
+
+    const loadThread = (
+      id: ThreadId,
+    ): Effect.Effect<{ readonly ok: boolean; readonly thread: LongTaskTimingThread | null }> => {
+      if (threadCache.has(id)) {
+        return Effect.succeed({ ok: true, thread: threadCache.get(id) ?? null });
+      }
+      return input.store.findThread(id).pipe(
+        Effect.map((thread) => {
+          threadCache.set(id, thread);
+          return { ok: true, thread };
+        }),
+        Effect.orElseSucceed(() => ({ ok: false, thread: null })),
+      );
+    };
+
+    const loadAppOwnedChildren = (
+      id: ThreadId,
+    ): Effect.Effect<{ readonly ok: boolean; readonly ids: ReadonlySet<ThreadId> }> => {
+      const cached = childIdsCache.get(id);
+      if (cached !== undefined) {
+        return Effect.succeed({ ok: true, ids: cached });
+      }
+      return input.store.listAppOwnedChildThreadIds(id).pipe(
+        Effect.map((ids) => {
+          const set = new Set<ThreadId>(ids);
+          childIdsCache.set(id, set);
+          return { ok: true, ids: set };
+        }),
+        Effect.orElseSucceed(() => ({ ok: false, ids: new Set<ThreadId>() })),
+      );
+    };
+
+    let ancestorAppOwnedIds = input.ancestorAppOwnedIds;
+    if (ancestorAppOwnedIds === undefined) {
+      const loaded = yield* loadAppOwnedChildren(ancestorThreadId);
+      if (!loaded.ok) sawReadError = true;
+      ancestorAppOwnedIds = loaded.ids;
+    } else if (!childIdsCache.has(ancestorThreadId)) {
+      childIdsCache.set(ancestorThreadId, ancestorAppOwnedIds);
+    }
+
+    // Hop 1: coordinator -> direct child
+    if (isDirectLocalChildEdge(ancestorThreadId, targetThread, ancestorAppOwnedIds)) {
+      return "verified" as const;
+    }
+
+    // Hop 2a: lineage-linked middle node (coordinator -> owner -> reviewer)
+    const lineageParentId =
+      targetThread.lineage.relationshipToParent === "subagent"
+        ? targetThread.lineage.parentThreadId
+        : null;
+    if (
+      lineageParentId !== null &&
+      lineageParentId !== ancestorThreadId &&
+      lineageParentId !== targetThread.id
+    ) {
+      const middleResult = yield* loadThread(lineageParentId);
+      if (!middleResult.ok) {
+        sawReadError = true;
+      } else if (
+        middleResult.thread !== null &&
+        isLocallyIsolatedThread(middleResult.thread, lineageParentId) &&
+        isDirectLocalChildEdge(ancestorThreadId, middleResult.thread, ancestorAppOwnedIds)
+      ) {
+        return "verified" as const;
+      }
+    }
+
+    // Hop 2b: app_owned-linked middle node (Psubagents.origin = 'app_owned')
+    const candidateMiddles = new Set<ThreadId>();
+    for (const id of ancestorAppOwnedIds) {
+      if (id !== ancestorThreadId && id !== targetThread.id) candidateMiddles.add(id);
+    }
+    for (const id of input.candidateMiddleIds ?? []) {
+      if (id !== ancestorThreadId && id !== targetThread.id) candidateMiddles.add(id);
+    }
+    for (const middleId of candidateMiddles) {
+      const middleResult = yield* loadThread(middleId);
+      if (!middleResult.ok) {
+        sawReadError = true;
+        continue;
+      }
+      const middleThread = middleResult.thread;
+      if (
+        middleThread === null ||
+        !isLocallyIsolatedThread(middleThread, middleId) ||
+        !isDirectLocalChildEdge(ancestorThreadId, middleThread, ancestorAppOwnedIds)
+      ) {
+        continue;
+      }
+      const middleChildren = yield* loadAppOwnedChildren(middleId);
+      if (!middleChildren.ok) {
+        sawReadError = true;
+        continue;
+      }
+      if (isDirectLocalChildEdge(middleId, targetThread, middleChildren.ids)) {
+        return "verified" as const;
+      }
+    }
+
+    return sawReadError ? ("read-failed" as const) : ("unverified" as const);
+  });
+}
+
+/**
+ * Walks up to 2 verified local subagent hops from `thread` (`reviewer -> owner -> coordinator`),
+ * returning locally isolated ancestors ordered root-most first.
+ */
+export function resolveVerifiedAncestorsWithinTwoHops(input: {
+  readonly store: Pick<LongTaskTimingStore, "findThread">;
+  readonly thread: LongTaskTimingThread;
+}): Effect.Effect<ReadonlyArray<LongTaskTimingThread>> {
+  return Effect.gen(function* () {
+    const { thread } = input;
+    if (!isLocallyIsolatedThread(thread, thread.id)) return [];
+    if (
+      thread.lineage.relationshipToParent !== "subagent" ||
+      thread.lineage.parentThreadId === null ||
+      thread.lineage.parentThreadId === thread.id
+    ) {
+      return [];
+    }
+    const parentId = thread.lineage.parentThreadId;
+    const parentThread = yield* input.store
+      .findThread(parentId)
+      .pipe(Effect.orElseSucceed(() => null));
+    if (parentThread === null || !isLocallyIsolatedThread(parentThread, parentId)) {
+      return [];
+    }
+    if (
+      parentThread.lineage.relationshipToParent === "subagent" &&
+      parentThread.lineage.parentThreadId !== null &&
+      parentThread.lineage.parentThreadId !== parentId &&
+      parentThread.lineage.parentThreadId !== thread.id
+    ) {
+      const grandparentId = parentThread.lineage.parentThreadId;
+      const grandparentThread = yield* input.store
+        .findThread(grandparentId)
+        .pipe(Effect.orElseSucceed(() => null));
+      if (grandparentThread !== null && isLocallyIsolatedThread(grandparentThread, grandparentId)) {
+        return [grandparentThread, parentThread];
+      }
+    }
+    return [parentThread];
+  });
 }
 
 /** Deduplicated wall-clock union of possibly overlapping `[startMs, endMs]` intervals. */
@@ -590,15 +779,29 @@ export function evaluateLongTaskTiming(
     }
 
     const ownersByThreadId = new Map<string, string[]>();
+    const candidateMiddleIds: ThreadId[] = [];
     for (const owner of input.binding.owners) {
       if (owner.threadId === input.coordinatorThreadId) {
         continue;
       }
+      candidateMiddleIds.push(ThreadId.make(owner.threadId));
       const tracks = ownersByThreadId.get(owner.threadId);
       if (tracks === undefined) {
         ownersByThreadId.set(owner.threadId, [owner.track]);
       } else if (!tracks.includes(owner.track)) {
         tracks.push(owner.track);
+      }
+    }
+    for (const reviewer of input.binding.reviewers ?? []) {
+      if (reviewer.threadId === input.coordinatorThreadId) {
+        continue;
+      }
+      const label = reviewer.track === "reviewer" ? "reviewer" : `reviewer/${reviewer.track}`;
+      const tracks = ownersByThreadId.get(reviewer.threadId);
+      if (tracks === undefined) {
+        ownersByThreadId.set(reviewer.threadId, [label]);
+      } else if (!tracks.includes(label)) {
+        tracks.push(label);
       }
     }
 
@@ -613,13 +816,24 @@ export function evaluateLongTaskTiming(
       if (!appOwnedChildResult.ok) {
         incompleteReasons.add("timing-read-failed");
       }
+      const threadCache = new Map<ThreadId, LongTaskTimingThread | null>([
+        [input.coordinatorThreadId, input.coordinatorThread],
+      ]);
+      const childIdsCache = new Map<ThreadId, ReadonlySet<ThreadId>>([
+        [input.coordinatorThreadId, appOwnedChildResult.ids],
+      ]);
 
       for (const [rawOwnerId, tracks] of ownersByThreadId.entries()) {
         const ownerThreadId = ThreadId.make(rawOwnerId);
-        const ownerThreadResult = yield* input.store.findThread(ownerThreadId).pipe(
-          Effect.map((thread) => ({ ok: true as const, thread })),
-          Effect.orElseSucceed(() => ({ ok: false as const, thread: null })),
-        );
+        const ownerThreadResult = threadCache.has(ownerThreadId)
+          ? { ok: true as const, thread: threadCache.get(ownerThreadId) ?? null }
+          : yield* input.store.findThread(ownerThreadId).pipe(
+              Effect.map((thread) => {
+                threadCache.set(ownerThreadId, thread);
+                return { ok: true as const, thread };
+              }),
+              Effect.orElseSucceed(() => ({ ok: false as const, thread: null })),
+            );
         if (!ownerThreadResult.ok) {
           incompleteReasons.add("timing-read-failed");
           continue;
@@ -633,11 +847,21 @@ export function evaluateLongTaskTiming(
           incompleteReasons.add("owner-isolation-violation");
           continue;
         }
-        const verifiedLocalBinding =
-          (ownerThread.lineage.parentThreadId === input.coordinatorThreadId &&
-            ownerThread.lineage.relationshipToParent === "subagent") ||
-          appOwnedChildResult.ids.has(ownerThreadId);
-        if (!verifiedLocalBinding) {
+        const lineageStatus = yield* verifyLocalDescendantLineage({
+          store: input.store,
+          ancestorThreadId: input.coordinatorThreadId,
+          targetThread: ownerThread,
+          ancestorAppOwnedIds: appOwnedChildResult.ids,
+          ancestorAppOwnedReadFailed: !appOwnedChildResult.ok,
+          candidateMiddleIds,
+          threadCache,
+          childIdsCache,
+        });
+        if (lineageStatus === "read-failed") {
+          incompleteReasons.add("timing-read-failed");
+          continue;
+        }
+        if (lineageStatus !== "verified") {
           incompleteReasons.add("owner-lineage-unverified");
           continue;
         }

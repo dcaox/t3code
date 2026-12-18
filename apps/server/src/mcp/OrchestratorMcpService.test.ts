@@ -8,9 +8,11 @@ import {
   GitCommandError,
   isLiveSubagentShell,
   MessageId,
+  type ModelSelection,
   NodeId,
   ORCHESTRATOR_MCP_RUNNING_TASK_NEXT,
   type OrchestratorMcpCapabilitiesResult,
+  type OrchestratorMcpDelegateTaskInput,
   type Project,
   OrchestratorMcpTarget,
   type OrchestrationV2ThreadShell,
@@ -4209,6 +4211,247 @@ describe("OrchestratorMcpService provider resolution", () => {
         );
       }
     }),
+  );
+
+  it.effect(
+    "Slice 3: defaults Codex gpt-6.3-astra reasoningEffort to high when omitted without valid inheritance, preserves explicit low / empty clear / valid inherited effort, and forwards role=review",
+    () =>
+      Effect.gen(function* () {
+        const agyInstanceId = ProviderInstanceId.make("antigravity");
+        const codexDriver = ProviderDriverKind.make("codex");
+        const agyDriver = ProviderDriverKind.make("antigravity");
+        const astraDescriptors = [
+          {
+            id: "reasoningEffort",
+            label: "Reasoning",
+            type: "select" as const,
+            role: "reasoning" as const,
+            options: [
+              { id: "low", label: "Low" },
+              { id: "medium", label: "Medium" },
+              { id: "high", label: "High" },
+              { id: "xhigh", label: "Extra High" },
+            ],
+          },
+          {
+            id: "serviceTier",
+            label: "Service tier",
+            type: "select" as const,
+            options: [{ id: "fast", label: "Fast" }],
+          },
+        ];
+        const codexProvider: ServerProvider = {
+          ...providerSnapshot({
+            instanceId: codexInstanceId,
+            driver: codexDriver,
+            model: "gpt-6.3-astra",
+          }),
+          models: [
+            {
+              slug: "gpt-6.3-astra",
+              name: "GPT-6.3 Astra",
+              isCustom: false,
+              capabilities: { optionDescriptors: astraDescriptors },
+            },
+            {
+              slug: "gpt-5.4",
+              name: "GPT-5.4",
+              isCustom: false,
+              capabilities: { optionDescriptors: astraDescriptors },
+            },
+          ],
+        };
+        const agyProvider = providerSnapshot({
+          instanceId: agyInstanceId,
+          driver: agyDriver,
+          model: "gemini-4-neon",
+        });
+
+        const runDelegation = (input: {
+          readonly parentSelection: ModelSelection;
+          readonly target: OrchestratorMcpDelegateTaskInput["target"];
+          readonly role?: OrchestratorMcpDelegateTaskInput["role"];
+        }) =>
+          Effect.gen(function* () {
+            const dispatched = yield* Ref.make<ReadonlyArray<unknown>>([]);
+            let delegated = false;
+            const task = {
+              id: taskId,
+              threadId: parentThreadId,
+              runId: parentRunId,
+              parentNodeId,
+              origin: "app_owned",
+              createdBy: "agent",
+              driver: codexDriver,
+              providerInstanceId: codexInstanceId,
+              providerThreadId: null,
+              childThreadId,
+              nativeTaskRef: null,
+              prompt: "Review diff.",
+              title: null,
+              model: "gpt-6.3-astra",
+              status: "running",
+              result: null,
+              startedAt: null,
+              completedAt: null,
+            };
+            const layerDependencies = Layer.mergeAll(
+              NodeServices.layer,
+              NodeCrypto.layer,
+              Layer.mock(ThreadManagementService.ThreadManagementService)({
+                hasReceipt: () => Effect.succeed(false),
+                assertProviderInstanceEnabled: () => Effect.void,
+                isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+                getThreadRecords: (id) => {
+                  if (id !== parentThreadId) return Effect.succeed(childProjection);
+                  const base = parentProjection(delegated ? [task] : [], input.parentSelection);
+                  return Effect.succeed({
+                    ...base,
+                    runs: base.runs.map((run) => ({
+                      ...run,
+                      providerInstanceId: input.parentSelection.instanceId,
+                    })),
+                  });
+                },
+                dispatch: (command) =>
+                  Ref.update(dispatched, (commands) => [...commands, command]).pipe(
+                    Effect.andThen(
+                      Effect.sync(() => {
+                        delegated = true;
+                      }),
+                    ),
+                    Effect.as({
+                      sequence: 1,
+                      storedEvents: [
+                        {
+                          sequence: 1,
+                          commandId: null,
+                          event: { type: "subagent.updated", payload: task },
+                        },
+                      ],
+                    } as never),
+                  ),
+              }),
+              ServerSettings.layerTest(),
+              providerRegistryLayer([codexProvider, agyProvider]),
+              adapterRegistryLayer([codexInstanceId, agyInstanceId]),
+              Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedNone }),
+              Layer.mock(SecretRequests.SecretRequests)({}),
+              Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+              Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+            );
+            return yield* Effect.gen(function* () {
+              const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+              const callerScope: McpInvocationScope = {
+                ...scope,
+                thread: {
+                  ...scope.thread!,
+                  providerInstanceId: input.parentSelection.instanceId,
+                },
+              };
+              yield* service.delegateTask(callerScope, {
+                task: "Review diff.",
+                target: input.target,
+                ...(input.role === undefined ? {} : { role: input.role }),
+                mode: "async",
+                clientRequestId: `astra-default-${Math.random()}`,
+              });
+              const commands = yield* Ref.get(dispatched);
+              return commands[0] as {
+                readonly modelSelection: ModelSelection;
+                readonly role?: string;
+              };
+            }).pipe(
+              Effect.provide(layerOrchestratorService.pipe(Layer.provide(layerDependencies))),
+            );
+          });
+
+        // 1. Cross-driver (Antigravity -> Codex Astra) omitting options -> auto reasoningEffort: "high" + role="review" forwarded.
+        const crossDriverDefault = yield* runDelegation({
+          parentSelection: { instanceId: agyInstanceId, model: "gemini-4-neon" },
+          target: { providerInstanceId: codexInstanceId, model: "gpt-6.3-astra" },
+          role: "review",
+        });
+        assert.deepEqual(crossDriverDefault.modelSelection.options, [
+          { id: "reasoningEffort", value: "high" },
+        ]);
+        assert.equal(crossDriverDefault.role, "review");
+
+        // 2. Explicit reasoningEffort: "low" MUST be preserved (never silently upgraded to high!).
+        const explicitLow = yield* runDelegation({
+          parentSelection: { instanceId: agyInstanceId, model: "gemini-4-neon" },
+          target: {
+            providerInstanceId: codexInstanceId,
+            model: "gpt-6.3-astra",
+            options: [{ id: "reasoningEffort", value: "low" }],
+          },
+        });
+        assert.deepEqual(explicitLow.modelSelection.options, [
+          { id: "reasoningEffort", value: "low" },
+        ]);
+
+        // 3. Explicit empty clear (`options: []`) clears options and does NOT inject high.
+        const explicitClear = yield* runDelegation({
+          parentSelection: {
+            instanceId: codexInstanceId,
+            model: "gpt-6.3-astra",
+            options: [{ id: "reasoningEffort", value: "medium" }],
+          },
+          target: {
+            providerInstanceId: codexInstanceId,
+            model: "gpt-6.3-astra",
+            options: [],
+          },
+        });
+        assert.deepEqual(explicitClear.modelSelection.options, []);
+
+        // 4. Explicit non-reasoning option preserves it AND fills personal default reasoningEffort: "high".
+        const otherOptionOnly = yield* runDelegation({
+          parentSelection: { instanceId: agyInstanceId, model: "gemini-4-neon" },
+          target: {
+            providerInstanceId: codexInstanceId,
+            model: "gpt-6.3-astra",
+            options: [{ id: "serviceTier", value: "fast" }],
+          },
+        });
+        assert.deepEqual(otherOptionOnly.modelSelection.options, [
+          { id: "serviceTier", value: "fast" },
+          { id: "reasoningEffort", value: "high" },
+        ]);
+
+        // 5. Valid inherited reasoningEffort ("medium") from Astra parent takes precedence over personal default.
+        const validInherited = yield* runDelegation({
+          parentSelection: {
+            instanceId: codexInstanceId,
+            model: "gpt-6.3-astra",
+            options: [{ id: "reasoningEffort", value: "medium" }],
+          },
+          target: { providerInstanceId: codexInstanceId, model: "gpt-6.3-astra" },
+        });
+        assert.deepEqual(validInherited.modelSelection.options, [
+          { id: "reasoningEffort", value: "medium" },
+        ]);
+
+        // 6. Invalid inherited reasoningEffort falls back to personal default "high".
+        const invalidInherited = yield* runDelegation({
+          parentSelection: {
+            instanceId: codexInstanceId,
+            model: "gpt-6.3-astra",
+            options: [{ id: "reasoningEffort", value: "obsolete_effort" }],
+          },
+          target: { providerInstanceId: codexInstanceId, model: "gpt-6.3-astra" },
+        });
+        assert.deepEqual(invalidInherited.modelSelection.options, [
+          { id: "reasoningEffort", value: "high" },
+        ]);
+
+        // 7. Non-Astra Codex model (gpt-5.4) without options is untouched.
+        const nonAstra = yield* runDelegation({
+          parentSelection: { instanceId: agyInstanceId, model: "gemini-4-neon" },
+          target: { providerInstanceId: codexInstanceId, model: "gpt-5.4" },
+        });
+        assert.isUndefined(nonAstra.modelSelection.options);
+      }),
   );
 
   describe("resolveRuntimeMode", () => {

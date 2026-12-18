@@ -2359,6 +2359,7 @@ export const layer: Layer.Layer<
         }
 
         const compact =
+          input.message.taskContextRequest === undefined &&
           input.message.attachments.length === 0 &&
           input.message.text.trim().toLowerCase() === "/compact";
         const { message: _message, ...resumeInput } = turnInput;

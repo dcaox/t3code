@@ -86,6 +86,7 @@ export const ProviderAdapterV2TurnMessage = Schema.Struct({
   scheduledTaskId: OrchestrationV2ConversationMessage.fields.scheduledTaskId,
   senderThreadId: OrchestrationV2ConversationMessage.fields.senderThreadId,
   delegatedCompletion: Schema.optional(Schema.Boolean),
+  taskContextRequest: OrchestrationV2ConversationMessage.fields.taskContextRequest,
 });
 export type ProviderAdapterV2TurnMessage = typeof ProviderAdapterV2TurnMessage.Type;
 
@@ -655,7 +656,9 @@ export function withCurrentTaskSnapshot(
   input: Pick<ProviderAdapterV2SteerInput, "message" | "appContext">,
 ): string {
   const text = input.message.text;
-  if (text.trimStart().startsWith("/")) return text;
+  if (input.message.taskContextRequest === undefined && text.trimStart().startsWith("/")) {
+    return text;
+  }
   const notes = input.appContext?.filter(
     (entry) => entry.delivery === "anchor" || entry.delivery === "current",
   );

@@ -1339,4 +1339,96 @@ describe("LongTaskContextSource", () => {
     expect(third.contentVersion).not.toBe(first.contentVersion);
     expect(third.text).toContain("16 KiB 锚点优先保证");
   });
+
+  it("allows verified formal reviewer threads via allowReviewer while keeping reader excluded and owner+reviewer conflicted", async () => {
+    const tmp = await makeTempDir();
+    const root = NodePath.join(tmp, "long-tasks-review");
+    const signal = new AbortController().signal;
+
+    await createTaskFixture({
+      root,
+      workspace: "ws-review",
+      taskId: "20261218-100000-review",
+      meta: activeMetaDoc([
+        "session: coordinator · agy · host:/repo · thread-coord-r",
+        "session: owner/s3 · agy · host:/repo · thread-owner-r",
+        "session: reviewer/s3 · codex · host:/repo · thread-reviewer-r",
+        "session: reader · codex · host:/repo · thread-reader-r",
+        "session: owner/bad · agy · host:/repo · thread-both-r",
+        "session: reviewer/bad · codex · host:/repo · thread-both-r",
+      ]),
+      state: validStateDoc(),
+    });
+
+    // Without allowReviewer (default), reviewer stays unmatched.
+    expect(
+      await readLongTaskContext({
+        root,
+        helper: helperFixture,
+        threadId: "thread-reviewer-r",
+        signal,
+      }),
+    ).toEqual({ status: "none" });
+
+    // With allowReviewer: true, clean formal reviewer binds with coordinatorThreadId.
+    const reviewerBound = await readLongTaskContext({
+      root,
+      helper: helperFixture,
+      threadId: "thread-reviewer-r",
+      allowReviewer: true,
+      signal,
+    });
+    expect(reviewerBound.status).toBe("bound");
+    if (reviewerBound.status === "bound") {
+      expect(reviewerBound.coordinatorThreadId).toBe("thread-coord-r");
+      expect(reviewerBound.binding).toEqual({
+        role: "reviewer",
+        leadIdentityConflict: false,
+        hasCorruptOwnerSlots: false,
+        owners: [],
+        hasExcludedOwners: false,
+      });
+    }
+
+    // Reader remains excluded even with allowReviewer: true.
+    expect(
+      await readLongTaskContext({
+        root,
+        helper: helperFixture,
+        threadId: "thread-reader-r",
+        allowReviewer: true,
+        signal,
+      }),
+    ).toEqual({ status: "none" });
+
+    // Owner+reviewer role conflict still fails closed as ambiguous.
+    expect(
+      await readLongTaskContext({
+        root,
+        helper: helperFixture,
+        threadId: "thread-both-r",
+        allowReviewer: true,
+        signal,
+      }),
+    ).toEqual({ status: "ambiguous" });
+
+    // Coordinator binding exposes clean reviewers while excluding conflicted owner+reviewer.
+    const coordBound = await readLongTaskContext({
+      root,
+      helper: helperFixture,
+      threadId: "thread-coord-r",
+      signal,
+    });
+    expect(coordBound.status).toBe("bound");
+    if (coordBound.status === "bound") {
+      expect(coordBound.binding).toEqual({
+        role: "coordinator",
+        leadIdentityConflict: false,
+        hasCorruptOwnerSlots: false,
+        owners: [{ track: "s3", threadId: "thread-owner-r" }],
+        reviewers: [{ track: "s3", threadId: "thread-reviewer-r" }],
+        hasExcludedOwners: true,
+      });
+    }
+  });
 });

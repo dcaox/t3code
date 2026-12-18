@@ -3,6 +3,7 @@ import { assert, it } from "@effect/vitest";
 import {
   EnvironmentId,
   EventId,
+  GuestMessageId,
   GuestShareId,
   MessageId,
   NodeId,
@@ -46,7 +47,7 @@ const childLineage = {
 } as const;
 
 function makeTiming(
-  overrides: Partial<ProjectionStore.ProjectionCommandTiming> & {
+  overrides: Omit<Partial<ProjectionStore.ProjectionCommandTiming>, "itemId" | "updatedAt"> & {
     readonly threadId: ThreadId;
     readonly itemId: string;
     readonly updatedAt: string;
@@ -1123,5 +1124,332 @@ it.effect(
       assert.notInclude(serialized, "SECRET_");
       assert.notInclude(serialized, "bazel");
       assert.notInclude(serialized, "API_TOKEN");
+    }).pipe(Effect.provide(projectionTestLayer)),
+);
+
+it.effect(
+  "verifies 3-generation coordinator -> owner -> reviewer lineage across Pthreads.lineage and Psubagents.origin=app_owned while rejecting non-isolated intermediates and 4th-gen chains",
+  () =>
+    Effect.gen(function* () {
+      const nowMs = Date.parse("2026-12-18T06:00:00.000Z");
+      const ownerA = ThreadId.make("owner-a");
+      const reviewerViaLineage = ThreadId.make("reviewer-via-lineage");
+      const ownerAppOwned = ThreadId.make("owner-app-owned");
+      const reviewerViaAppOwned = ThreadId.make("reviewer-via-app-owned");
+      const remoteMiddle = ThreadId.make("owner-remote-middle");
+      const reviewerUnderRemote = ThreadId.make("reviewer-under-remote");
+      const fourthGen = ThreadId.make("fourth-gen-child");
+
+      const threads = new Map<ThreadId, LongTaskTimingThread>([
+        [coordinatorId, { id: coordinatorId, lineage: rootLineage }],
+        [ownerA, { id: ownerA, lineage: childLineage }],
+        [
+          reviewerViaLineage,
+          {
+            id: reviewerViaLineage,
+            delegatedRole: "review",
+            lineage: {
+              parentThreadId: ownerA,
+              relationshipToParent: "subagent",
+              rootThreadId: coordinatorId,
+            },
+          },
+        ],
+        [
+          ownerAppOwned,
+          {
+            id: ownerAppOwned,
+            lineage: {
+              parentThreadId: null,
+              relationshipToParent: null,
+              rootThreadId: ownerAppOwned,
+            },
+          },
+        ],
+        [
+          reviewerViaAppOwned,
+          {
+            id: reviewerViaAppOwned,
+            delegatedRole: "review",
+            lineage: {
+              parentThreadId: null,
+              relationshipToParent: null,
+              rootThreadId: reviewerViaAppOwned,
+            },
+          },
+        ],
+        [
+          remoteMiddle,
+          {
+            id: remoteMiddle,
+            lineage: childLineage,
+            linkOrigin: { sessionId: "remote-sess", label: "remote" },
+          },
+        ],
+        [
+          reviewerUnderRemote,
+          {
+            id: reviewerUnderRemote,
+            delegatedRole: "review",
+            lineage: {
+              parentThreadId: remoteMiddle,
+              relationshipToParent: "subagent",
+              rootThreadId: coordinatorId,
+            },
+          },
+        ],
+        [
+          fourthGen,
+          {
+            id: fourthGen,
+            lineage: {
+              parentThreadId: reviewerViaLineage,
+              relationshipToParent: "subagent",
+              rootThreadId: coordinatorId,
+            },
+          },
+        ],
+      ]);
+
+      const appOwnedMap = new Map<ThreadId, ReadonlyArray<ThreadId>>([
+        [coordinatorId, [ownerAppOwned]],
+        [ownerAppOwned, [reviewerViaAppOwned]],
+      ]);
+
+      const store: LongTaskTimingStore = {
+        findThread: (id) => Effect.succeed(threads.get(id) ?? null),
+        listAppOwnedChildThreadIds: (id) => Effect.succeed(appOwnedMap.get(id) ?? []),
+        listThreadCommandTimings: (id) =>
+          Effect.succeed(
+            id === reviewerViaLineage || id === reviewerViaAppOwned
+              ? [
+                  makeTiming({
+                    threadId: id,
+                    itemId: `cmd-${id}`,
+                    ordinal: 3,
+                    status: "running",
+                    exitCode: null,
+                    startedAt: DateTime.makeUnsafe("2026-12-18T05:50:00.000Z"),
+                    completedAt: null,
+                    updatedAt: "2026-12-18T05:50:00.000Z",
+                  }),
+                ]
+              : [],
+          ),
+        getLastCompletedDecisionBoundaryAt: () => Effect.succeed(null),
+      };
+
+      // 1. Clean 3-gen chain via BOTH lineage and app_owned -> coverage MUST be "complete" (no 覆盖不完整).
+      const cleanReport = yield* evaluateLongTaskTiming({
+        store,
+        coordinatorThreadId: coordinatorId,
+        coordinatorThread: threads.get(coordinatorId)!,
+        binding: {
+          role: "coordinator",
+          leadIdentityConflict: false,
+          hasCorruptOwnerSlots: false,
+          owners: [
+            { track: "impl-a", threadId: ownerA },
+            { track: "impl-b", threadId: ownerAppOwned },
+          ],
+          reviewers: [
+            { track: "lineage-rev", threadId: reviewerViaLineage },
+            { track: "subagent-rev", threadId: reviewerViaAppOwned },
+          ],
+          hasExcludedOwners: false,
+        },
+        nowMs,
+      });
+      assert.isNotNull(cleanReport);
+      assert.equal(cleanReport!.coverage, "complete");
+      assert.deepEqual(cleanReport!.incompleteReasons, []);
+      assert.deepEqual(
+        cleanReport!.owners.map((entry) => entry.label),
+        ["impl-a", "impl-b", "reviewer/lineage-rev", "reviewer/subagent-rev"],
+      );
+      const feedback = formatLongTaskTimingFeedback(cleanReport, "scheduled-patrol");
+      assert.isDefined(feedback);
+      assert.include(feedback!, "reviewer/lineage-rev");
+      assert.include(feedback!, "reviewer/subagent-rev");
+      assert.notInclude(feedback!, "覆盖不完整");
+
+      // 2. Non-isolated middle owner or 4th-gen grandchild MUST still fail closed as unverified.
+      const rejectedReport = yield* evaluateLongTaskTiming({
+        store,
+        coordinatorThreadId: coordinatorId,
+        coordinatorThread: threads.get(coordinatorId)!,
+        binding: {
+          role: "coordinator",
+          leadIdentityConflict: false,
+          hasCorruptOwnerSlots: false,
+          owners: [{ track: "too-deep", threadId: fourthGen }],
+          reviewers: [{ track: "remote-parent", threadId: reviewerUnderRemote }],
+          hasExcludedOwners: false,
+        },
+        nowMs,
+      });
+      assert.isNotNull(rejectedReport);
+      assert.equal(rejectedReport!.coverage, "incomplete");
+      assert.include(rejectedReport!.incompleteReasons, "owner-lineage-unverified");
+      assert.equal(rejectedReport!.owners.length, 0);
+    }),
+);
+
+it.effect(
+  "ProjectionStore.listDirectHumanMessages returns only completed web/mobile direct user messages in chronological order",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const projectId = ProjectId.make("proj-direct-msg");
+      const thread = ThreadId.make("thread-direct-msg");
+      const driver = ProviderDriverKind.make("codex");
+      const modelSelection = {
+        instanceId: ProviderInstanceId.make("codex"),
+        model: "gpt-6.3-astra",
+      } satisfies ModelSelection;
+
+      yield* store.apply({
+        id: EventId.make("ev-dm-thread"),
+        threadId: thread,
+        occurredAt: DateTime.makeUnsafe("2026-12-18T05:00:00.000Z"),
+        type: "thread.created",
+        payload: {
+          id: thread,
+          projectId,
+          title: "Direct message query test",
+          providerInstanceId: modelSelection.instanceId,
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          activeProviderThreadId: null,
+          lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: thread },
+          forkedFrom: null,
+          createdAt: DateTime.makeUnsafe("2026-12-18T05:00:00.000Z"),
+          updatedAt: DateTime.makeUnsafe("2026-12-18T05:00:00.000Z"),
+          archivedAt: null,
+          deletedAt: null,
+          lastVisitedAt: null,
+          settledOverride: null,
+          settledAt: null,
+          createdBy: "user",
+          creationSource: "web",
+        },
+      });
+
+      const addMsg = (
+        id: string,
+        occurredAt: string,
+        overrides: Partial<{
+          role: "user" | "assistant" | "system";
+          streaming: boolean;
+          createdBy: "user" | "agent" | "system";
+          creationSource: "web" | "mobile" | "mcp" | "server" | "provider";
+          text: string;
+          scheduledTaskId: ScheduledTaskId;
+          senderThreadId: ThreadId;
+          delegatedCompletion: { parentRunId: RunId; generation: number; taskIds: NodeId[] };
+          guest: boolean;
+          taskContextRequest: { readonly mode: "once"; readonly action: "inspect" | "prompt" };
+        }>,
+      ) =>
+        store.apply({
+          id: EventId.make(`ev-${id}`),
+          threadId: thread,
+          driver,
+          occurredAt: DateTime.makeUnsafe(occurredAt),
+          type: "message.updated",
+          payload: {
+            id: MessageId.make(id),
+            threadId: thread,
+            runId: null,
+            nodeId: null,
+            role: overrides.role ?? "user",
+            text: overrides.text ?? `msg-${id}`,
+            attachments: [],
+            streaming: overrides.streaming ?? false,
+            createdBy: overrides.createdBy ?? "user",
+            creationSource: overrides.creationSource ?? "web",
+            ...(overrides.scheduledTaskId ? { scheduledTaskId: overrides.scheduledTaskId } : {}),
+            ...(overrides.senderThreadId ? { senderThreadId: overrides.senderThreadId } : {}),
+            ...(overrides.delegatedCompletion
+              ? {
+                  delegatedCompletion: overrides.delegatedCompletion as never,
+                }
+              : {}),
+            ...(overrides.taskContextRequest
+              ? { taskContextRequest: overrides.taskContextRequest }
+              : {}),
+            ...(overrides.guest
+              ? {
+                  context: {
+                    version: 1 as const,
+                    records: [],
+                    guest: {
+                      guestMessageId: GuestMessageId.make("guest-msg-1"),
+                      name: "Guest User",
+                      text: "Guest message",
+                      shareId: GuestShareId.make("share-1"),
+                    },
+                  },
+                }
+              : {}),
+            createdAt: DateTime.makeUnsafe(occurredAt),
+            updatedAt: DateTime.makeUnsafe(occurredAt),
+          },
+        });
+
+      // Included: direct web and mobile user messages.
+      yield* addMsg("m-web-1", "2026-12-18T05:01:00.000Z", {
+        text: "原始委托：只做 3 个切片",
+        creationSource: "web",
+      });
+      yield* addMsg("m-mobile-2", "2026-12-18T05:05:00.000Z", {
+        text: "补充要求：严禁 git diff 注入",
+        creationSource: "mobile",
+      });
+      yield* addMsg("m-task-prompt", "2026-12-18T05:06:00.000Z", {
+        text: "只核对第 3 个切片",
+        creationSource: "web",
+        taskContextRequest: { mode: "once", action: "prompt" },
+      });
+
+      // Excluded: streaming, assistant, agent, mcp/server, scheduled, senderThreadId, delegatedCompletion, guest, blank, synthetic bare /task inspect.
+      yield* addMsg("m-task-inspect", "2026-12-18T05:00:30.000Z", {
+        text: "仅只读说明当前绑定长任务的目标、剩余差距与已验证入口，不要启动或修改任何业务工作。",
+        creationSource: "web",
+        taskContextRequest: { mode: "once", action: "inspect" },
+      });
+      yield* addMsg("m-streaming", "2026-12-18T05:02:00.000Z", { streaming: true });
+      yield* addMsg("m-assistant", "2026-12-18T05:02:30.000Z", { role: "assistant" });
+      yield* addMsg("m-agent", "2026-12-18T05:03:00.000Z", { createdBy: "agent" });
+      yield* addMsg("m-mcp", "2026-12-18T05:03:10.000Z", { creationSource: "mcp" });
+      yield* addMsg("m-server", "2026-12-18T05:03:20.000Z", { creationSource: "server" });
+      yield* addMsg("m-sched", "2026-12-18T05:03:30.000Z", {
+        scheduledTaskId: ScheduledTaskId.make("sched-1"),
+      });
+      yield* addMsg("m-peer", "2026-12-18T05:03:40.000Z", {
+        senderThreadId: ThreadId.make("other-thread"),
+      });
+      yield* addMsg("m-callback", "2026-12-18T05:03:50.000Z", {
+        delegatedCompletion: {
+          parentRunId: RunId.make("run-1"),
+          generation: 1,
+          taskIds: [NodeId.make("node-1")],
+        },
+      });
+      yield* addMsg("m-guest", "2026-12-18T05:04:00.000Z", { guest: true });
+      yield* addMsg("m-blank", "2026-12-18T05:04:10.000Z", { text: "   " });
+
+      const direct = yield* store.listDirectHumanMessages(thread);
+      assert.deepEqual(
+        direct.map((m) => ({ id: m.id, text: m.text })),
+        [
+          { id: MessageId.make("m-web-1"), text: "原始委托：只做 3 个切片" },
+          { id: MessageId.make("m-mobile-2"), text: "补充要求：严禁 git diff 注入" },
+          { id: MessageId.make("m-task-prompt"), text: "只核对第 3 个切片" },
+        ],
+      );
     }).pipe(Effect.provide(projectionTestLayer)),
 );

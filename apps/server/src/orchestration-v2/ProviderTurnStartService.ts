@@ -1196,6 +1196,7 @@ export const layer: Layer.Layer<
         return;
       }
       if (
+        providerMessage.taskContextRequest === undefined &&
         providerMessage.attachments.length === 0 &&
         providerMessage.text.trimStart().startsWith("/")
       ) {
@@ -1545,6 +1546,7 @@ export const layer: Layer.Layer<
       // session holds none of the conversation: compacting it would summarize nothing.
       if (
         session.injectHistory === undefined &&
+        providerMessage.taskContextRequest === undefined &&
         providerMessage.attachments.length === 0 &&
         providerMessage.text.trim().toLowerCase() === "/compact" &&
         handoffs.some(
@@ -3308,6 +3310,9 @@ export const layer: Layer.Layer<
             ? {}
             : { senderThreadId: message.senderThreadId }),
           ...(message.delegatedCompletion === undefined ? {} : { delegatedCompletion: true }),
+          ...(message.taskContextRequest === undefined
+            ? {}
+            : { taskContextRequest: message.taskContextRequest }),
         },
         modelSelection: run.modelSelection,
         runtimePolicy: resolvedRuntimePolicy,

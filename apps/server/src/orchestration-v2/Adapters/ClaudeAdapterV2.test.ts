@@ -6896,6 +6896,40 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           "<external_t3_current_task_0>Anchor 0 v1</external_t3_current_task_0>",
         );
         assert.notInclude(turn7, "external_t3_task_signal");
+
+        // R1 M1 regression: active-turn steer with `/task /abs/file.ts ...` (stripped text starting with `/`)
+        // preserves one-shot task appContext blocks instead of dropping them as a native slash command.
+        yield* harness.runtime.steerTurn({
+          threadId: harness.threadId,
+          runId: RunId.make("run-task-anchor-7"),
+          providerThread: harness.providerThread,
+          providerTurnId: (yield* IdAllocator.IdAllocatorV2).derive.providerTurn({
+            driver: ClaudeAdapterV2.CLAUDE_PROVIDER,
+            nativeTurnId: "turn:task-anchor-7",
+          }),
+          message: {
+            createdBy: "user",
+            creationSource: "web",
+            messageId: MessageId.make("steer-task-anchor-7-leading-slash"),
+            text: "/abs/file.ts 检查",
+            attachments: [],
+            taskContextRequest: { mode: "once", action: "prompt" },
+          },
+          appContext: [
+            { key: "t3_current_task_0", text: "One-shot task snapshot", delivery: "current" },
+            { key: "t3_task_signal", text: "Task resume cue", delivery: "current" },
+          ],
+        });
+        const steerLeadingSlash = lastOffered();
+        assert.include(
+          steerLeadingSlash,
+          "<external_t3_current_task_0>One-shot task snapshot</external_t3_current_task_0>",
+        );
+        assert.include(
+          steerLeadingSlash,
+          "<external_t3_task_signal>Task resume cue</external_t3_task_signal>",
+        );
+        assert.include(steerLeadingSlash, "/abs/file.ts 检查");
       }).pipe(Effect.provide(layerAdapterTest)),
   );
 

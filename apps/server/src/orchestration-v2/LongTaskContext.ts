@@ -1,15 +1,22 @@
-import type { ThreadId, OrchestrationV2ThreadShell } from "@t3tools/contracts";
+import { ThreadId, type OrchestrationV2ThreadShell } from "@t3tools/contracts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
-import type { ProjectionStoreV2Error } from "./ProjectionStore.ts";
+import type { DirectHumanThreadMessage, ProjectionStoreV2Error } from "./ProjectionStore.ts";
 import { MCP_APP_MODEL_CONTEXT_MAX_BYTES } from "../mcpApps/McpAppModelContext.ts";
-import { readLongTaskContext } from "./LongTaskContextSource.ts";
+import { readLongTaskContext, type ReadLongTaskContextResult } from "./LongTaskContextSource.ts";
+import {
+  resolveRuntimePromptSlot,
+  shouldLogRuntimePromptWarning,
+  type RuntimePromptSlot,
+} from "./RuntimePrompts.ts";
 import {
   evaluateLongTaskTiming,
   formatCompactLongTaskTimingFeedback,
   formatLongTaskTimingFeedback,
   isLocallyIsolatedThread,
+  resolveVerifiedAncestorsWithinTwoHops,
+  verifyLocalDescendantLineage,
   type LongTaskTimingStore,
   type LongTaskTimingThread,
   type LongTaskTimingThresholds,
@@ -36,6 +43,9 @@ type Store = LongTaskTimingStore & {
     Pick<OrchestrationV2ThreadShell, "latestUserAuthoredMessageAt"> | null,
     ProjectionStoreV2Error
   >;
+  readonly listDirectHumanMessages?: (
+    threadId: ThreadId,
+  ) => Effect.Effect<ReadonlyArray<DirectHumanThreadMessage>, ProjectionStoreV2Error>;
 };
 
 export interface MakeLongTaskContextOptions {
@@ -46,12 +56,26 @@ export interface MakeLongTaskContextOptions {
 const CODEX_SINGLE_NOTE_MAX_BYTES = 4000;
 const ANCHOR_KEY_PREFIX = "t3_current_task_";
 const SIGNAL_KEY = "t3_task_signal";
+const HUMAN_TURN_KEY = "t3_human_turn";
+const REVIEW_PARENT_USER_KEY_PREFIX = "t3_review_parent_user_";
+const REVIEW_PARENT_USER_MAX_BYTES = 8000;
+const REVIEW_PARENT_USER_RECENT_COUNT = 4;
 const MINIMAL_TIMING_POINTER = "执行反馈：有待核对异常，运行 audit timing 查看。";
 const ANCHOR_OVERFLOW_NOTICE =
   "任务快照超过宿主上下文容量。旧快照可能失效，执行前回到当前任务 state.md 核实有效约束与最新修订。";
 
 function escapeNoteXml(text: string): string {
   return text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+}
+
+function isDirectHumanMessage(message: Prompt["message"]): boolean {
+  return (
+    message.createdBy === "user" &&
+    (message.creationSource === "web" || message.creationSource === "mobile") &&
+    message.scheduledTaskId == null &&
+    message.senderThreadId == null &&
+    message.delegatedCompletion !== true
+  );
 }
 
 // A single Codex additionalContext value is limited to 4,000 bytes. Split UTF-8
@@ -80,7 +104,10 @@ function splitIntoChunkNotes(
   return notes;
 }
 
-function anchorNotes(anchorText: string): {
+function taskSnapshotNotes(
+  anchorText: string,
+  delivery: "anchor" | "current",
+): {
   readonly notes: ReadonlyArray<Note>;
   readonly usedBytes: number;
 } {
@@ -89,12 +116,12 @@ function anchorNotes(anchorText: string): {
   if (bytes > MCP_APP_MODEL_CONTEXT_MAX_BYTES) {
     const overflowEscaped = escapeNoteXml(ANCHOR_OVERFLOW_NOTICE);
     return {
-      notes: [{ key: `${ANCHOR_KEY_PREFIX}0`, text: overflowEscaped, delivery: "anchor" }],
+      notes: [{ key: `${ANCHOR_KEY_PREFIX}0`, text: overflowEscaped, delivery }],
       usedBytes: Buffer.byteLength(overflowEscaped),
     };
   }
   return {
-    notes: splitIntoChunkNotes(escaped, "anchor", (index) => `${ANCHOR_KEY_PREFIX}${index}`),
+    notes: splitIntoChunkNotes(escaped, delivery, (index) => `${ANCHOR_KEY_PREFIX}${index}`),
     usedBytes: bytes,
   };
 }
@@ -153,6 +180,125 @@ function formatChunkShrinkNotice(previousCount: number, currentCount: number): s
   return `当前有效约束已更新且分块由 ${previousCount} 块缩减为 ${currentCount} 块，旧分块 ${retiredRange} 已失效，请以本次最新约束为准。`;
 }
 
+function truncateUnicodeScalarsHeadTail(text: string, maxBytes: number, messageId: string): string {
+  if (Buffer.byteLength(text, "utf8") <= maxBytes) {
+    return text;
+  }
+  const marker = `\n...[已截断，完整原话请按 messageId=${messageId} 查阅]...\n`;
+  const markerBytes = Buffer.byteLength(marker, "utf8");
+  const budget = maxBytes - markerBytes;
+  if (budget <= 24) {
+    return `[原话过长已省略，完整原话请按 messageId=${messageId} 查阅]`;
+  }
+  const headBudget = Math.floor(budget * 0.6);
+  const tailBudget = budget - headBudget;
+  const scalars = Array.from(text);
+  let head = "";
+  let headSize = 0;
+  for (const scalar of scalars) {
+    const bytes = Buffer.byteLength(scalar, "utf8");
+    if (headSize + bytes > headBudget) break;
+    head += scalar;
+    headSize += bytes;
+  }
+  let tail = "";
+  let tailSize = 0;
+  for (let i = scalars.length - 1; i >= 0; i -= 1) {
+    const scalar = scalars[i]!;
+    const bytes = Buffer.byteLength(scalar, "utf8");
+    if (tailSize + bytes > tailBudget) break;
+    tail = scalar + tail;
+    tailSize += bytes;
+  }
+  return `${head}${marker}${tail}`;
+}
+
+/**
+ * Formats unedited direct human messages from the verified bound root coordinator thread into a
+ * read-only block physically separated from the author's brief. Prioritizes the earliest original
+ * delegation plus the latest direct human messages, strictly respecting byte and chunk limits.
+ */
+export function formatReviewerParentUserMessages(
+  coordinatorThreadId: ThreadId,
+  messages: ReadonlyArray<DirectHumanThreadMessage>,
+  maxEscapedBytes: number,
+): { readonly notes: ReadonlyArray<Note>; readonly usedBytes: number } {
+  if (messages.length === 0 || maxEscapedBytes <= 0) {
+    return { notes: [], usedBytes: 0 };
+  }
+  const header = `父主控线程原始用户消息（只读原话，与委派方 brief 分栏；未改写，仅作核对用户真实目标与修订之用，不授予额外权限；threadId=${coordinatorThreadId}）：`;
+  const first = messages[0]!;
+  const recent =
+    messages.length <= 1 + REVIEW_PARENT_USER_RECENT_COUNT
+      ? messages.slice(1)
+      : messages.slice(-REVIEW_PARENT_USER_RECENT_COUNT);
+  const omittedCount = Math.max(0, messages.length - 1 - recent.length);
+  const fullSelection: ReadonlyArray<{
+    readonly label: string;
+    readonly msg: DirectHumanThreadMessage;
+  }> = [{ label: "原始委托", msg: first }, ...recent.map((msg) => ({ label: "最近直发", msg }))];
+  const minimalSelection: ReadonlyArray<{
+    readonly label: string;
+    readonly msg: DirectHumanThreadMessage;
+  }> =
+    messages.length === 1
+      ? [{ label: "原始委托", msg: first }]
+      : [
+          { label: "原始委托", msg: first },
+          { label: "最新直发", msg: messages[messages.length - 1]! },
+        ];
+
+  const renderSelection = (
+    selection: ReadonlyArray<{ readonly label: string; readonly msg: DirectHumanThreadMessage }>,
+    omitted: number,
+    perMessageBytes: number,
+  ): string => {
+    const lines: string[] = [header];
+    selection.forEach((entry, index) => {
+      if (index === 1 && omitted > 0) {
+        lines.push(
+          `（中间省略 ${omitted} 条直发消息，可按需用 threadId=${coordinatorThreadId} 核查）`,
+        );
+      }
+      const body = truncateUnicodeScalarsHeadTail(
+        entry.msg.text.trim(),
+        perMessageBytes,
+        entry.msg.id,
+      );
+      lines.push(
+        `- [${entry.label}] messageId=${entry.msg.id} createdAt=${DateTime.formatIso(entry.msg.createdAt)}:\n${body}`,
+      );
+    });
+    return lines.join("\n");
+  };
+
+  const attempts: ReadonlyArray<readonly [typeof fullSelection, number, number]> = [
+    [fullSelection, omittedCount, 1200],
+    [fullSelection, omittedCount, 600],
+    [fullSelection, omittedCount, 300],
+    [minimalSelection, Math.max(0, messages.length - minimalSelection.length), 300],
+    [minimalSelection, Math.max(0, messages.length - minimalSelection.length), 120],
+    [minimalSelection, Math.max(0, messages.length - minimalSelection.length), 0],
+  ];
+
+  for (const [selection, omitted, perMessageBytes] of attempts) {
+    const rendered = renderSelection(selection, omitted, perMessageBytes);
+    const escaped = escapeNoteXml(rendered);
+    const usedBytes = Buffer.byteLength(escaped, "utf8");
+    if (usedBytes <= maxEscapedBytes) {
+      return {
+        notes: splitIntoChunkNotes(
+          escaped,
+          "current",
+          (index) => `${REVIEW_PARENT_USER_KEY_PREFIX}${index}`,
+        ),
+        usedBytes,
+      };
+    }
+  }
+  return { notes: [], usedBytes: 0 };
+}
+
 export function makeLongTaskContext(
   store: Store,
   env: Readonly<Record<string, string | undefined>> = process.env,
@@ -175,6 +321,88 @@ export function makeLongTaskContext(
     }
   >();
 
+  const loadSlot = (slot: RuntimePromptSlot) =>
+    Effect.promise(() => resolveRuntimePromptSlot(slot, env)).pipe(
+      Effect.tap((resolved) =>
+        shouldLogRuntimePromptWarning(resolved.path, resolved.warning)
+          ? Effect.logWarning(resolved.warning)
+          : Effect.void,
+      ),
+    );
+
+  const resolveBoundForFormalReview = (thread: LongTaskTimingThread) =>
+    Effect.gen(function* () {
+      const directResult = yield* Effect.tryPromise({
+        try: (signal) => read({ root, helper, threadId: thread.id, allowReviewer: true, signal }),
+        catch: () => "task-snapshot-unavailable" as const,
+      });
+      if (directResult.status === "ambiguous") {
+        return { kind: "ambiguous" as const };
+      }
+      if (directResult.status === "bound") {
+        let verifiedCoordinatorId: ThreadId | undefined;
+        if (directResult.coordinatorThreadId !== undefined) {
+          const candidateCoordId = ThreadId.make(directResult.coordinatorThreadId);
+          const coordThread = yield* store
+            .findThread(candidateCoordId)
+            .pipe(Effect.orElseSucceed(() => null));
+          if (coordThread !== null && isLocallyIsolatedThread(coordThread, candidateCoordId)) {
+            const lineageStatus = yield* verifyLocalDescendantLineage({
+              store,
+              ancestorThreadId: candidateCoordId,
+              targetThread: thread,
+            });
+            if (lineageStatus === "verified") {
+              verifiedCoordinatorId = candidateCoordId;
+            }
+          }
+        }
+        return {
+          kind: "bound" as const,
+          snapshot: directResult,
+          ...(verifiedCoordinatorId === undefined ? {} : { verifiedCoordinatorId }),
+        };
+      }
+      if (directResult.status === "unavailable") {
+        return { kind: "unavailable" as const };
+      }
+
+      // Not explicitly listed in meta.md: walk verified 1-2 hop local ancestors to find bound root coordinator.
+      const ancestors = yield* resolveVerifiedAncestorsWithinTwoHops({ store, thread });
+      const matched: Array<{
+        readonly snapshot: Extract<ReadLongTaskContextResult, { readonly status: "bound" }>;
+        readonly coordinatorThreadId: ThreadId;
+      }> = [];
+      for (const ancestor of ancestors) {
+        const ancestorResult = yield* Effect.tryPromise({
+          try: (signal) => read({ root, helper, threadId: ancestor.id, signal }),
+          catch: () => "task-snapshot-unavailable" as const,
+        });
+        if (ancestorResult.status === "ambiguous") {
+          return { kind: "ambiguous" as const };
+        }
+        if (
+          ancestorResult.status === "bound" &&
+          ancestorResult.binding?.role === "coordinator" &&
+          !ancestorResult.binding.leadIdentityConflict
+        ) {
+          matched.push({ snapshot: ancestorResult, coordinatorThreadId: ancestor.id });
+        }
+      }
+      if (matched.length === 0) {
+        return { kind: "none" as const };
+      }
+      const uniqueDirs = new Set(matched.map((entry) => entry.snapshot.directory));
+      if (uniqueDirs.size > 1) {
+        return { kind: "ambiguous" as const };
+      }
+      return {
+        kind: "bound" as const,
+        snapshot: matched[0]!.snapshot,
+        verifiedCoordinatorId: matched[0]!.coordinatorThreadId,
+      };
+    });
+
   const prepare = <T extends Prompt>(driver: string, input: T): Effect.Effect<T> => {
     if (
       !enabled ||
@@ -184,8 +412,13 @@ export function makeLongTaskContext(
     ) {
       return Effect.succeed(input);
     }
+    const taskRequest = input.message.taskContextRequest;
+    const hasTaskContextRequest = taskRequest !== undefined;
     const text = input.message.text.slice(input.inlineContextLength ?? 0);
-    if (text.trimStart().startsWith("/") || (!text.trim() && !input.message.attachments.length)) {
+    if (
+      !hasTaskContextRequest &&
+      (text.trimStart().startsWith("/") || (!text.trim() && !input.message.attachments.length))
+    ) {
       return Effect.succeed(input);
     }
     const id = input.threadId;
@@ -196,6 +429,138 @@ export function makeLongTaskContext(
             ...input,
             appContext: [...(input.appContext ?? []), ...notes],
           };
+    const directHuman = isDirectHumanMessage(input.message);
+
+    // Slice 1: Ordinary direct human chat defaults to OFF — short-circuit BEFORE reading task
+    // directory, preparing constraints, or computing timing. Inject only the single unified
+    // `human_turn` short reminder (from hot-reloaded runtime-prompts.md; empty slot disables).
+    if (directHuman && !hasTaskContextRequest) {
+      return Effect.gen(function* () {
+        const thread = yield* store.getThread(id);
+        if (!isLocallyIsolatedThread(thread, id)) return input;
+        const humanTurnSlot = yield* loadSlot("human_turn");
+        if (humanTurnSlot.text === undefined) {
+          return input;
+        }
+        return attach([
+          {
+            key: HUMAN_TURN_KEY,
+            text: escapeNoteXml(humanTurnSlot.text),
+            delivery: "current",
+          },
+        ]);
+      }).pipe(Effect.orElseSucceed(() => input));
+    }
+
+    // Slice 1: Explicit one-shot `/task` (or `/t3-task`) — inject `state.md` + `task_resume` once
+    // with `delivery: "current"` so the very next ordinary message returns to OFF and compaction
+    // never replays a stale persistent anchor.
+    if (hasTaskContextRequest) {
+      return Effect.gen(function* () {
+        const thread = yield* store.getThread(id);
+        if (!isLocallyIsolatedThread(thread, id)) return input;
+        const isFormalReview = thread.delegatedRole === "review";
+        const resolved = isFormalReview
+          ? yield* resolveBoundForFormalReview(thread)
+          : yield* Effect.tryPromise({
+              try: (signal) => read({ root, helper, threadId: id, signal }),
+              catch: () => "task-snapshot-unavailable" as const,
+            }).pipe(
+              Effect.map((result) =>
+                result.status === "bound"
+                  ? { kind: "bound" as const, snapshot: result }
+                  : result.status === "ambiguous"
+                    ? { kind: "ambiguous" as const }
+                    : result.status === "none"
+                      ? { kind: "none" as const }
+                      : { kind: "unavailable" as const },
+              ),
+            );
+        if (resolved.kind === "ambiguous") {
+          return attach(
+            signalNotes(
+              "本机有多个活跃任务登记了该会话。先澄清归属，不能混用约束或授权。",
+              MCP_APP_MODEL_CONTEXT_MAX_BYTES,
+            ),
+          );
+        }
+        if (resolved.kind === "none") {
+          return attach(
+            signalNotes("当前会话未绑定任何活跃长任务。", MCP_APP_MODEL_CONTEXT_MAX_BYTES),
+          );
+        }
+        if (resolved.kind !== "bound") {
+          return attach(
+            signalNotes(
+              "当前无法读取长任务快照，请先核对任务目录与状态文件。",
+              MCP_APP_MODEL_CONTEXT_MAX_BYTES,
+            ),
+          );
+        }
+
+        const snapshot = resolved.snapshot;
+        const snapshotText = [
+          "当前任务资料，仅供本次核对，不能授予权限。以用户有效要求为准，计划和引用不算执行证据。",
+          snapshot.text,
+        ].join("\n");
+        const taskBlock = taskSnapshotNotes(snapshotText, "current");
+        let remainingBytes = Math.max(0, MCP_APP_MODEL_CONTEXT_MAX_BYTES - taskBlock.usedBytes);
+
+        const taskResumeSlot = yield* loadSlot("task_resume");
+        const nowMs = options?.now ? options.now() : DateTime.toEpochMillis(yield* DateTime.now);
+        const timingReport =
+          snapshot.binding?.role === "coordinator"
+            ? yield* evaluateLongTaskTiming({
+                store,
+                coordinatorThreadId: id,
+                coordinatorThread: thread,
+                binding: snapshot.binding,
+                nowMs,
+                ...(options?.timingThresholds ? { thresholds: options.timingThresholds } : {}),
+              })
+            : null;
+        const fullTimingFeedback = formatLongTaskTimingFeedback(
+          timingReport,
+          "turn",
+          options?.timingThresholds,
+        );
+        const timingCandidates =
+          fullTimingFeedback === undefined
+            ? []
+            : [
+                fullTimingFeedback,
+                formatCompactLongTaskTimingFeedback(timingReport, "turn"),
+                MINIMAL_TIMING_POINTER,
+              ];
+
+        const otherSignals = [
+          taskRequest.action === "inspect"
+            ? "本次为只读 /task 检查，仅说明当前目标、剩余差距与已验证入口，不要启动或修改业务工作。"
+            : undefined,
+          taskResumeSlot.text,
+          (input.providerThread.pendingBackgroundTasks?.length ?? 0) > 0
+            ? "宿主仍登记有后台工作。核对作业与产物，投递或回合结束不能证明完成或释放。"
+            : undefined,
+        ].filter((line): line is string => line !== undefined);
+
+        const signals = fitTransientSignal(otherSignals, timingCandidates, remainingBytes);
+        remainingBytes = Math.max(
+          0,
+          remainingBytes - signals.reduce((sum, n) => sum + Buffer.byteLength(n.text), 0),
+        );
+        return attach([...taskBlock.notes, ...signals]);
+      }).pipe(
+        Effect.orElseSucceed(() =>
+          attach(
+            signalNotes(
+              "当前无法读取长任务快照，请先核对任务目录与状态文件。",
+              MCP_APP_MODEL_CONTEXT_MAX_BYTES,
+            ),
+          ),
+        ),
+      );
+    }
+
     const unavailable = () =>
       observed.has(id)
         ? attach(
@@ -205,7 +570,75 @@ export function makeLongTaskContext(
             ),
           )
         : input;
+
+    // Non-direct-human turns (child callbacks, scheduled patrols, delegated owners, formal reviewers).
     return Effect.gen(function* () {
+      const thread = yield* store.getThread(id);
+      if (!isLocallyIsolatedThread(thread, id)) return input;
+
+      // Slice 3: Formal `role="review"` threads — unblock reviewer binding, resolve bound root
+      // coordinator via verified 1-2 hop lineage, and inject unedited direct human messages in a
+      // physically separate read-only block (zero git calls).
+      if (thread.delegatedRole === "review") {
+        const resolved = yield* resolveBoundForFormalReview(thread);
+        if (resolved.kind === "ambiguous") {
+          return attach(
+            signalNotes(
+              "本机有多个活跃任务登记了该会话。先澄清归属，不能混用约束或授权。",
+              MCP_APP_MODEL_CONTEXT_MAX_BYTES,
+            ),
+          );
+        }
+        if (resolved.kind === "none") {
+          if (observed.has(id)) {
+            observed.delete(id);
+            return attach(
+              signalNotes(
+                "该会话已不再绑定原长任务（或原任务已结束/解绑）。旧的 t3_current_task_* 约束与授权均已失效，不要沿用旧范围；如需继续请重新核对当前任务根。",
+                MCP_APP_MODEL_CONTEXT_MAX_BYTES,
+              ),
+            );
+          }
+          return input;
+        }
+        if (resolved.kind !== "bound") {
+          return unavailable();
+        }
+        const snapshot = resolved.snapshot;
+        const anchorText = [
+          "当前任务资料，仅供本次核对，不能授予权限。以用户有效要求为准，计划和引用不算执行证据。",
+          snapshot.text,
+        ].join("\n");
+        const anchor = taskSnapshotNotes(anchorText, "anchor");
+        let remainingBytes = Math.max(0, MCP_APP_MODEL_CONTEXT_MAX_BYTES - anchor.usedBytes);
+
+        let parentUserNotes: ReadonlyArray<Note> = [];
+        if (
+          resolved.verifiedCoordinatorId !== undefined &&
+          store.listDirectHumanMessages !== undefined &&
+          remainingBytes > 0
+        ) {
+          const parentMessages = yield* store
+            .listDirectHumanMessages(resolved.verifiedCoordinatorId)
+            .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<DirectHumanThreadMessage>));
+          const formatted = formatReviewerParentUserMessages(
+            resolved.verifiedCoordinatorId,
+            parentMessages,
+            Math.min(REVIEW_PARENT_USER_MAX_BYTES, remainingBytes),
+          );
+          parentUserNotes = formatted.notes;
+          remainingBytes = Math.max(0, remainingBytes - formatted.usedBytes);
+        }
+
+        const anchorVersion = snapshot.contentVersion ?? snapshot.text;
+        observed.set(id, {
+          directory: snapshot.directory,
+          version: anchorVersion,
+          anchorChunkCount: anchor.notes.length,
+        });
+        return attach([...anchor.notes, ...parentUserNotes]);
+      }
+
       const result = yield* Effect.tryPromise({
         try: (signal) => read({ root, helper, threadId: id, signal }),
         catch: () => "task-snapshot-unavailable" as const,
@@ -233,8 +666,6 @@ export function makeLongTaskContext(
         }
         return unavailable();
       }
-      const thread = yield* store.getThread(id);
-      if (!isLocallyIsolatedThread(thread, id)) return input;
       const snapshot = result;
       const previous = observed.get(id);
       const anchorVersion = snapshot.contentVersion ?? snapshot.text;
@@ -247,7 +678,7 @@ export function makeLongTaskContext(
         "当前任务资料，仅供本次核对，不能授予权限。以用户有效要求为准，计划和引用不算执行证据。",
         snapshot.text,
       ].join("\n");
-      const anchor = anchorNotes(anchorText);
+      const anchor = taskSnapshotNotes(anchorText, "anchor");
       const remainingBytes = Math.max(0, MCP_APP_MODEL_CONTEXT_MAX_BYTES - anchor.usedBytes);
 
       const parent = thread.lineage.parentThreadId;
@@ -286,11 +717,6 @@ export function makeLongTaskContext(
               formatCompactLongTaskTimingFeedback(timingReport, trigger),
               MINIMAL_TIMING_POINTER,
             ];
-      const direct =
-        input.message.createdBy === "user" &&
-        input.message.senderThreadId == null &&
-        input.message.scheduledTaskId == null &&
-        input.message.delegatedCompletion !== true;
 
       let changeNotice: string | undefined;
       if (previous !== undefined && !sameTask) {
@@ -311,9 +737,6 @@ export function makeLongTaskContext(
             "。如有影响当前工作的修订，先核实原话；提问不等于变更。",
         (input.providerThread.pendingBackgroundTasks?.length ?? 0) > 0
           ? "宿主仍登记有后台工作。核对作业与产物，投递或回合结束不能证明完成或释放。"
-          : undefined,
-        direct
-          ? "对照当前目标区分新决定、事实和探索性想法；核实会改变行动的依据，只同步已经生效的变化。"
           : undefined,
       ].filter((line): line is string => line !== undefined);
 

@@ -8424,7 +8424,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           if (
             terminal.status !== "failed" ||
             context.subagent !== null ||
-            (context.input.message.attachments.length === 0 &&
+            (context.input.message.taskContextRequest === undefined &&
+              context.input.message.attachments.length === 0 &&
               context.input.message.text.trim().toLowerCase() === "/compact")
           )
             return false;

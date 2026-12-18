@@ -80,6 +80,7 @@ import {
   type AcpAdapterV2Flavor,
   type AcpAdapterV2RuntimeInput,
 } from "@t3tools/provider-acp/server/adapter";
+import { BUILTIN_RUNTIME_PROMPTS, resolveRuntimePromptSlotSync } from "../RuntimePrompts.ts";
 
 const ANTIGRAVITY_PROVIDER = ProviderDriverKind.make("antigravity");
 
@@ -141,16 +142,18 @@ export interface AntigravityAdapterV2Options {
   readonly humanTurnCueEnabled?: boolean;
 }
 
-/** Experimental two-line cue appended only to real human turns when explicitly enabled. */
-export const ANTIGRAVITY_HUMAN_TURN_CUE = [
-  "按本轮问题选用个人技能，任务转向时重新判断。只查会影响决定的细则，已核实的内容按需复用。",
-  "用一手证据核对关键假设，已有做法可以改进。简单事实直接答。",
-].join("\n");
+/** Unified human-turn cue default (matches the `human_turn` slot in runtime-prompts.md). */
+export const ANTIGRAVITY_HUMAN_TURN_CUE = BUILTIN_RUNTIME_PROMPTS.human_turn;
 
 export function antigravityHumanTurnCueEnabled(
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): boolean {
-  return env.T3CODE_ANTIGRAVITY_HUMAN_TURN_CUE?.trim() === "1";
+  // When LongTaskContext is enabled, it owns the unified single human_turn cue for all drivers
+  // (including Antigravity), preventing duplicate human-turn reminders.
+  return (
+    env.T3CODE_ANTIGRAVITY_HUMAN_TURN_CUE?.trim() === "1" &&
+    env.T3CODE_LONG_TASK_CONTEXT?.trim() !== "1"
+  );
 }
 
 // A peer can discuss a $skill without invoking it or granting a new read root.
@@ -159,16 +162,28 @@ function isDirectHumanMessage(message: ProviderAdapterV2TurnMessage): boolean {
     message.createdBy === "user" &&
     (message.creationSource === "web" || message.creationSource === "mobile") &&
     message.scheduledTaskId == null &&
-    message.senderThreadId == null
+    message.senderThreadId == null &&
+    message.delegatedCompletion !== true
   );
 }
 
 export function antigravityHumanTurnCue(
   message: ProviderAdapterV2TurnMessage,
-  options: { readonly isNativeSlashCommand?: boolean; readonly enabled?: boolean } = {},
+  options: {
+    readonly isNativeSlashCommand?: boolean;
+    readonly enabled?: boolean;
+    readonly env?: Readonly<Record<string, string | undefined>>;
+  } = {},
 ): string | undefined {
-  if (options.enabled === false || options.isNativeSlashCommand === true) return undefined;
-  return isDirectHumanMessage(message) ? ANTIGRAVITY_HUMAN_TURN_CUE : undefined;
+  if (
+    options.enabled === false ||
+    options.isNativeSlashCommand === true ||
+    message.taskContextRequest !== undefined ||
+    !isDirectHumanMessage(message)
+  ) {
+    return undefined;
+  }
+  return resolveRuntimePromptSlotSync("human_turn", options.env ?? process.env).text;
 }
 
 /** Idle reuse window before ProviderSessionManager closes an Antigravity ACP runtime. */
