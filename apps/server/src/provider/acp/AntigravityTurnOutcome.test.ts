@@ -8,12 +8,19 @@ import * as Path from "effect/Path";
 import type * as EffectAcpSchema from "effect-acp/compat";
 import type { OrchestrationV2ProviderFailure } from "@t3tools/contracts";
 
-import { watchAntigravityPromptOutcome } from "./AntigravityTurnOutcome.ts";
+import {
+  readAntigravityContextVersion,
+  watchAntigravityPromptOutcome,
+} from "./AntigravityTurnOutcome.ts";
 
 const USER_INPUT = 14;
 const PLANNER_RESPONSE = 15;
 const TOOL = 8;
 const ERROR_MESSAGE = 17;
+const CHECKPOINT = 23;
+const STATUS_RUNNING = 2;
+const STATUS_DONE = 3;
+const STATUS_ERROR = 4;
 
 // Error-step payloads trimmed from Antigravity 1.4.5 against a local Gemini endpoint.
 const errorPayload = (error: string) =>
@@ -141,8 +148,10 @@ const QUOTED_NOTICE = Buffer.from(
 );
 const reusable = (failure: OrchestrationV2ProviderFailure) =>
   ({ failure, threadDisposition: "reusable" }) as const;
-const failureOf = <A>(outcome: A | "completed") =>
-  outcome === "completed" ? assert.fail("expected no completed outcome") : outcome;
+const failureOf = <A>(outcome: A | "completed" | "in_progress") =>
+  outcome === "completed" || outcome === "in_progress"
+    ? assert.fail(`expected no ${outcome} outcome`)
+    : outcome;
 
 describe("watchAntigravityPromptOutcome", () => {
   it.effect("fails only turns whose own steps end in an upstream error", () =>
@@ -622,11 +631,12 @@ describe("watchAntigravityPromptOutcome", () => {
           ]),
           "a DONE planner response that issued tool calls has not finished the turn",
         );
-        assert.isUndefined(
+        assert.equal(
           yield* runRetired([
             [USER_INPUT, 3, 0, Buffer.from("Still thinking")],
             [PLANNER_RESPONSE, 2, 0, finalPlannerPayload],
           ]),
+          "in_progress",
         );
         assert.isUndefined(
           yield* runRetired([[PLANNER_RESPONSE, 3, 0, finalPlannerPayload]], true),
@@ -642,6 +652,164 @@ describe("watchAntigravityPromptOutcome", () => {
           ),
           "completed",
         );
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+});
+
+describe("readAntigravityContextVersion & native 4-state verdict", () => {
+  it.effect("tracks max completed step_type=23 checkpoint idx with DB file identity", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const profileDirectory = yield* fs.makeTempDirectoryScoped();
+      const sessionId = "c9f1d204-8b11-4f4c-9f2a-1e8b3c7d6e5f";
+      const conversations = path.join(profileDirectory, "antigravity-acp", "conversations");
+      const dbPath = path.join(conversations, `${sessionId}.db`);
+
+      assert.isNull(yield* readAntigravityContextVersion(profileDirectory, sessionId));
+      yield* fs.makeDirectory(conversations, { recursive: true });
+      assert.isNull(yield* readAntigravityContextVersion(profileDirectory, sessionId));
+
+      const writeSteps = (rows: ReadonlyArray<readonly [number, number, number | null]>) => {
+        const database = new NodeSqlite.DatabaseSync(dbPath);
+        try {
+          database.exec(
+            "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_payload BLOB)",
+          );
+          const insert = database.prepare(
+            "INSERT OR REPLACE INTO steps (idx, step_type, status, step_payload) VALUES (?, ?, ?, ?)",
+          );
+          for (const [idx, type, status] of rows) {
+            insert.run(idx, type, status, Buffer.from("step"));
+          }
+        } finally {
+          database.close();
+        }
+      };
+
+      writeSteps([
+        [0, USER_INPUT, STATUS_DONE],
+        [1, CHECKPOINT, STATUS_RUNNING],
+        [2, CHECKPOINT, STATUS_ERROR],
+      ]);
+      assert.isNull(yield* readAntigravityContextVersion(profileDirectory, sessionId));
+
+      writeSteps([
+        [3, CHECKPOINT, STATUS_DONE],
+        [4, PLANNER_RESPONSE, STATUS_DONE],
+        [5, TOOL, STATUS_DONE],
+      ]);
+      const v1 = yield* readAntigravityContextVersion(profileDirectory, sessionId);
+      assert.isString(v1);
+      assert.isTrue(v1!.endsWith(":3"));
+
+      writeSteps([[6, CHECKPOINT, STATUS_DONE]]);
+      const v2 = yield* readAntigravityContextVersion(profileDirectory, sessionId);
+      assert.isString(v2);
+      assert.isTrue(v2!.endsWith(":6"));
+      assert.notEqual(v1, v2);
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "classifies native retry backoff as in_progress, mid-stream 400 as retryable, and 401/permanent 400 as fail-fast",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const profileDirectory = yield* fs.makeTempDirectoryScoped();
+        const sessionId = "b8e2f304-9c22-4f4c-9f2a-1e8b3c7d6e5f";
+        const conversations = path.join(profileDirectory, "antigravity-acp", "conversations");
+        yield* fs.makeDirectory(conversations, { recursive: true });
+
+        let nextIndex = 0;
+        const runCase = (steps: ReadonlyArray<readonly [number, number, Uint8Array]>) =>
+          Effect.gen(function* () {
+            const check = yield* watchAntigravityPromptOutcome(profileDirectory, sessionId);
+            const database = new NodeSqlite.DatabaseSync(
+              path.join(conversations, `${sessionId}.db`),
+            );
+            try {
+              database.exec(
+                "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_payload BLOB)",
+              );
+              const insert = database.prepare("INSERT INTO steps VALUES (?, ?, ?, ?)");
+              for (const [type, status, payload] of steps) {
+                insert.run(nextIndex++, type, status, payload);
+              }
+            } finally {
+              database.close();
+            }
+            return yield* check({ stopReason: "end_turn" });
+          });
+
+        assert.equal(
+          yield* runCase([
+            [USER_INPUT, 3, Buffer.from("Work")],
+            [
+              ERROR_MESSAGE,
+              3,
+              Buffer.from("API error (attempt 1): HTTP 503 Service Unavailable: retrying in 4s"),
+            ],
+          ]),
+          "in_progress",
+        );
+
+        const exhausted503 = failureOf(
+          yield* runCase([
+            [USER_INPUT, 3, Buffer.from("Work")],
+            [
+              ERROR_MESSAGE,
+              3,
+              Buffer.from(
+                "API error (attempt 5): HTTP 503 Service Unavailable: upstream down. Agent execution terminated due to error.",
+              ),
+            ],
+          ]),
+        );
+        assert.equal(exhausted503?.failure.class, "provider_error");
+        assert.equal(exhausted503?.failure.retryable, true);
+
+        const midStream400 = failureOf(
+          yield* runCase([
+            [USER_INPUT, 3, Buffer.from("Work")],
+            [PLANNER_RESPONSE, 3, Buffer.from("partial")],
+            [
+              ERROR_MESSAGE,
+              3,
+              Buffer.from(
+                "Error 400, Message: stream truncated mid-response, Status: INVALID_ARGUMENT",
+              ),
+            ],
+          ]),
+        );
+        assert.equal(midStream400?.failure.class, "provider_error");
+        assert.equal(midStream400?.failure.retryable, true);
+
+        const preModel400 = failureOf(
+          yield* runCase([
+            [USER_INPUT, 3, Buffer.from("Work")],
+            [
+              ERROR_MESSAGE,
+              3,
+              Buffer.from("Error 400, Message: bad request before model, Status: INVALID_ARGUMENT"),
+            ],
+          ]),
+        );
+        assert.equal(preModel400?.failure.retryable, false);
+
+        const auth401 = failureOf(
+          yield* runCase([
+            [USER_INPUT, 3, Buffer.from("Work")],
+            [
+              ERROR_MESSAGE,
+              3,
+              Buffer.from("Error 401, Message: invalid credentials, Status: UNAUTHENTICATED"),
+            ],
+          ]),
+        );
+        assert.equal(auth401?.failure.class, "permission_error");
+        assert.equal(auth401?.failure.retryable, false);
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 });

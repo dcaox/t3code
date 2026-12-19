@@ -6,6 +6,7 @@ import {
   T3_CODE_DEVICE_TOOL_INSTRUCTIONS,
   T3_CODE_ORCHESTRATION_INSTRUCTIONS,
   t3AcpPromptWithInstructions,
+  t3AcpSessionStaticInstructions,
   t3OrchestrationPrompt,
   t3OrchestrationSystemPrompt,
 } from "./orchestrationInstructions.ts";
@@ -172,5 +173,51 @@ describe("T3 device instructions", () => {
 
     const prose = "Why does <t3_code_instructions> show up in chat?";
     assert.equal(stripT3PromptInstructions(prose), prose);
+  });
+
+  it("omits static T3 MCP wall when sessionCarriedStaticT3Mcp is true and keeps dynamic mode/tool updates", () => {
+    const staticBlock = t3AcpSessionStaticInstructions({
+      hasT3Mcp: true,
+      toolExposure: "deferred-proxy",
+    });
+    assert.include(staticBlock, "## T3 Code orchestration");
+    assert.include(staticBlock, "tool_call({ name, arguments })");
+    assert.equal(t3AcpSessionStaticInstructions({ hasT3Mcp: false }), "");
+
+    const first = t3AcpPromptWithInstructions({
+      prompt: "Hello.",
+      state: {
+        interactionMode: "default",
+        hasT3Mcp: true,
+        hasDeviceTools: false,
+        hasBrowserTools: true,
+        toolExposure: "deferred-proxy",
+      },
+      sessionCarriedStaticT3Mcp: true,
+    });
+    assert.include(first, "## T3 Code interaction mode: Default");
+    assert.include(first, "## T3 Code browser");
+    assert.notInclude(first, "## T3 Code orchestration");
+    assert.equal(stripT3PromptInstructions(first), "Hello.");
+
+    const second = t3AcpPromptWithInstructions({
+      prompt: "Follow up.",
+      state: {
+        interactionMode: "default",
+        hasT3Mcp: true,
+        hasDeviceTools: false,
+        hasBrowserTools: true,
+        toolExposure: "deferred-proxy",
+      },
+      previousState: {
+        interactionMode: "default",
+        hasT3Mcp: true,
+        hasDeviceTools: false,
+        hasBrowserTools: true,
+        toolExposure: "deferred-proxy",
+      },
+      sessionCarriedStaticT3Mcp: true,
+    });
+    assert.equal(second, "Follow up.");
   });
 });

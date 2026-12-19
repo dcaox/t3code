@@ -17,7 +17,10 @@ import * as Scope from "effect/Scope";
 import * as EffectAcpErrors from "effect-acp/errors";
 
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
+import type { ProviderAdapterTurnMessage } from "@t3tools/provider-core/server/ProviderAdapter";
 import { PULL_REQUEST_LINKING_INSTRUCTIONS } from "@t3tools/provider-core/server/runtimeInstructions";
+import { discoverAntigravitySkills } from "../../provider/Drivers/AntigravitySkills.ts";
+import { planAntigravitySkillDispatch } from "../../provider/Drivers/AntigravitySkillDispatch.ts";
 import type { AntigravityAuth } from "../../provider/AntigravityAuth.ts";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
 import {
@@ -43,8 +46,12 @@ import {
   readAntigravitySubagentTranscript,
 } from "../../provider/acp/AntigravityChildWork.ts";
 import { readAntigravityClientTextFile } from "../../provider/acp/AntigravityClientFiles.ts";
+import { antigravityExpandsSkillsConfigHome } from "../../provider/acp/AntigravityConfig.ts";
 import { antigravitySessionBelongsToOtherWorkspace } from "../../provider/acp/AntigravitySessionFiles.ts";
-import { watchAntigravityPromptOutcome } from "../../provider/acp/AntigravityTurnOutcome.ts";
+import {
+  readAntigravityContextVersion,
+  watchAntigravityPromptOutcome,
+} from "../../provider/acp/AntigravityTurnOutcome.ts";
 import {
   antigravityApprovalOptions,
   antigravityApprovalPresentation,
@@ -71,10 +78,12 @@ import {
 } from "../../provider/acp/AntigravityPromptFailure.ts";
 import { isAntigravitySignInRequiredError } from "../../provider/antigravityAuthSupport.ts";
 import {
+  ACP_AUTO_RETRY_DELAYS_MS,
   makeAcpAdapter,
   type AcpAdapterFlavor,
   type AcpAdapterRuntimeInput,
 } from "@t3tools/provider-acp/server/adapter";
+import { resolveRuntimePromptSlotSync } from "../RuntimePrompts.ts";
 
 import { AntigravityProviderCapabilities } from "../../provider/acp/AntigravityConfig.ts";
 
@@ -120,8 +129,22 @@ export interface AntigravityAdapterOptions {
   readonly onSessionEvent?: AcpAdapterFlavor["onSessionEvent"];
   readonly nativeLogging?: Parameters<typeof makeAcpAdapter>[0]["nativeLogging"];
   readonly continuationRequests?: Parameters<typeof makeAcpAdapter>[0]["continuationRequests"];
+  /** Override outer auto-retry backoff delays (defaults to 5 attempts: 5s/15s/30s/60s/60s). */
+  readonly autoRetryDelaysMs?: ReadonlyArray<number>;
   /** The agent's GEMINI_HOME. Its session logs show turns that ended on an upstream error. */
   readonly profileDirectory?: string;
+  readonly userHome?: string;
+}
+
+// A peer can discuss a $skill without invoking it or granting a new read root.
+function isDirectHumanMessage(message: ProviderAdapterTurnMessage): boolean {
+  return (
+    message.createdBy === "user" &&
+    (message.creationSource === "web" || message.creationSource === "mobile") &&
+    message.scheduledTaskId == null &&
+    message.senderThreadId == null &&
+    message.delegatedCompletion !== true
+  );
 }
 
 /**
@@ -165,6 +188,7 @@ export function makeAntigravityAcpAdapterFlavor(
   options: AntigravityAdapterOptions & AntigravityFlavorServices,
 ): AcpAdapterFlavor {
   const { profileDirectory } = options;
+  let lastAgentVersion: string | undefined;
   const antigravityClientFileRoots = (cwd: string | null, extraRoots: ReadonlyArray<string>) => [
     ...(cwd === null ? [] : [cwd]),
     ...extraRoots,
@@ -184,6 +208,10 @@ export function makeAntigravityAcpAdapterFlavor(
             );
       let profileMcpChecked = false;
       let stopProfileMcpWait: Deferred.Deferred<void> | undefined;
+      const delegateSenderText =
+        input.t3StaticInstructions !== undefined && input.t3StaticInstructions.trim().length > 0
+          ? resolveRuntimePromptSlotSync("delegate_sender").text
+          : undefined;
       const runtime = yield* options
         .withProcess(
           Scope.close(scope, Exit.void),
@@ -191,7 +219,15 @@ export function makeAntigravityAcpAdapterFlavor(
             ...input,
             ...(profileMcpLogFile === undefined ? {} : { profileMcpLogFile }),
             clientFileReads: true,
-            sessionSystemPromptAppend: PULL_REQUEST_LINKING_INSTRUCTIONS,
+            sessionSystemPromptAppend: [
+              PULL_REQUEST_LINKING_INSTRUCTIONS,
+              input.t3StaticInstructions,
+              delegateSenderText === undefined
+                ? undefined
+                : `### Delegating tasks\n\n${delegateSenderText}`,
+            ]
+              .filter((part): part is string => Boolean(part && part.trim().length > 0))
+              .join("\n\n"),
             eagerMcpServers: ["t3-code"],
           }),
         )
@@ -353,14 +389,16 @@ export function makeAntigravityAcpAdapterFlavor(
             }
             return yield* runtime.start();
           },
-          Effect.tap(
-            (started) =>
+          Effect.tap((started) => {
+            lastAgentVersion = started.initializeResult.agentInfo?.version;
+            return (
               options.onSessionStarted?.(started, input.cwd, {
                 resumed:
                   input.resumeSessionId !== undefined &&
                   started.sessionId === input.resumeSessionId,
-              }) ?? Effect.void,
-          ),
+              }) ?? Effect.void
+            );
+          }),
         ),
       } satisfies typeof runtime;
     },
@@ -382,6 +420,49 @@ export function makeAntigravityAcpAdapterFlavor(
     // Antigravity freezes its toolbox per turn, so optional T3 tools run through `tool_call`.
     deferMcpTools: "proxy",
     sessionCarriesPullRequestLinking: antigravityAppendsSystemPrompt,
+    sessionCarriesT3Instructions: antigravityAppendsSystemPrompt,
+    rewriteUserText: Effect.fn("AntigravityAdapter.rewriteUserText")(function* (text, context) {
+      const { userHome } = options;
+      if (
+        !userHome ||
+        !profileDirectory ||
+        !text.includes("$") ||
+        !isDirectHumanMessage(context.message) ||
+        text.trimStart().startsWith("/")
+      ) {
+        return text;
+      }
+      const skills = yield* discoverAntigravitySkills({
+        cwd: context.cwd,
+        userHome,
+        profileDirectory,
+        expandsHome: antigravityExpandsSkillsConfigHome(lastAgentVersion),
+      }).pipe(
+        Effect.provideService(FileSystem.FileSystem, options.fileSystem),
+        Effect.provideService(Path.Path, options.path),
+        Effect.tapError((error) => Effect.logWarning(error.message)),
+        Effect.orElseSucceed(() => []),
+      );
+      const dispatched = planAntigravitySkillDispatch(
+        text,
+        new Map(skills.map((skill) => [skill.name, skill])),
+        context,
+      );
+      if (!dispatched) return text;
+      // Project manifests and symlinks must never widen workspace permissions.
+      for (const skill of skills) {
+        if (skill.scope === "user" && dispatched.invokedPaths.includes(skill.path)) {
+          // A linked SKILL.md grants the exact file, never its target's parent.
+          for (const entry of [options.path.dirname(skill.path), skill.path]) {
+            const root = yield* options.fileSystem
+              .realPath(entry)
+              .pipe(Effect.orElseSucceed(() => undefined));
+            if (root) context.skillReadRoots.add(root);
+          }
+        }
+      }
+      return dispatched.text;
+    }),
     makeRuntime,
     buildAttachmentPrompt: ({ text, attachments, resolveAttachmentPath, promptCapabilities }) =>
       buildAntigravityPrompt({
@@ -468,6 +549,8 @@ export function makeAntigravityAcpAdapterFlavor(
     requiresSignIn: isAntigravitySignInRequiredError,
     promptFailure: antigravityPromptFailure,
     checksVersionAtHandshake: true,
+    // Bounded outer retry + crash reconnect (5 attempts: 5s -> 15s -> 30s -> 60s -> 60s).
+    autoRetryDelaysMs: options.autoRetryDelaysMs ?? ACP_AUTO_RETRY_DELAYS_MS,
     // Antigravity can leave a prompt open without updates; long tools and approvals pause this.
     promptInactivityTimeout: "15 minutes",
     reportsPerTurnPromptUsage: true,
@@ -479,6 +562,8 @@ export function makeAntigravityAcpAdapterFlavor(
           unsettledReplyVerifyGrace: "10 seconds",
           watchPromptOutcome: (sessionId, turnStart) =>
             watchAntigravityPromptOutcome(profileDirectory, sessionId, turnStart),
+          readSessionContextVersion: (sessionId) =>
+            readAntigravityContextVersion(profileDirectory, sessionId),
           subagentsOutlivingPrompt: ({
             sessionId,
             nativeTaskIds,

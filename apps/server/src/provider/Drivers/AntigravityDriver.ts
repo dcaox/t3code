@@ -1230,6 +1230,7 @@ export const AntigravityDriver: ProviderDriver<
           withProcess: authFlow.withProcess,
           defaultModel,
           supportsNativeGoals,
+          userHome,
           profileDirectory,
           onSessionStarted: (started, cwd, session) =>
             provider

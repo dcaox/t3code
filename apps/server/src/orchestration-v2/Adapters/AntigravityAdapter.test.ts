@@ -523,6 +523,7 @@ const openRunningCommand = Effect.fn("openRunningCommand")(function* (
     readonly skipInitialReply?: boolean;
     readonly skipInitialUsage?: boolean;
     readonly hasPendingReply?: () => Effect.Effect<boolean>;
+    readonly flavorOverrides?: Partial<AcpAdapterFlavor>;
     readonly onFollowUpPrompt?: (input: {
       readonly attempt: number;
       readonly prompt: ReadonlyArray<EffectAcpSchema.ContentBlock>;
@@ -548,8 +549,15 @@ const openRunningCommand = Effect.fn("openRunningCommand")(function* (
   const agy = yield* openAgyHarness({
     ...(options.profileDirectory ? { profileDirectory: options.profileDirectory } : {}),
     ...(options.agentVersion ? { agentVersion: options.agentVersion } : {}),
-    ...(options.hasPendingReply
-      ? { flavorOverrides: { hasPendingReply: () => options.hasPendingReply!() } }
+    ...(options.hasPendingReply || options.flavorOverrides
+      ? {
+          flavorOverrides: {
+            ...(options.flavorOverrides ?? {}),
+            ...(options.hasPendingReply
+              ? { hasPendingReply: () => options.hasPendingReply!() }
+              : {}),
+          },
+        }
       : {}),
     runtime: {
       onPrompt: Effect.fn("runningCmd.onPrompt")(function* (payload, promptOptions, ctrl) {
@@ -1832,6 +1840,7 @@ describe("AntigravityAdapter work after the prompt ends", () => {
       const profileDirectory = yield* fs.makeTempDirectoryScoped();
       const agy = yield* openAgyHarness({
         profileDirectory,
+        flavorOverrides: { autoRetryDelaysMs: [] },
         runtime: (_, { profileMcpLogFile }) => ({
           onPrompt: () =>
             Effect.gen(function* () {
@@ -3064,7 +3073,10 @@ describe("AntigravityAdapter work after the prompt ends", () => {
     "ends a run held open by a running command on $ending",
     ({ ending, cancels, status }) =>
       Effect.gen(function* () {
-        const agy = yield* openRunningCommand({ WaitMsBeforeAsync: 10000 });
+        const agy = yield* openRunningCommand(
+          { WaitMsBeforeAsync: 10000 },
+          ending === "the agent exiting" ? { flavorOverrides: { autoRetryDelaysMs: [] } } : {},
+        );
         const turn = yield* agy.thread.startTurn("chart");
         yield* agy.awaitPromptSettled();
         if (ending === "the agent exiting")

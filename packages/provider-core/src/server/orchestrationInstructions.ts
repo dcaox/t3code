@@ -113,14 +113,55 @@ export interface T3AcpInstructionState {
   readonly toolExposure?: McpToolExposureMode | undefined;
 }
 
+/** Static T3 ACP sections suitable for native session system-prompt append (e.g. Antigravity). */
+export function t3AcpSessionStaticInstructions(input: {
+  readonly hasT3Mcp: boolean;
+  readonly toolExposure?: McpToolExposureMode | undefined;
+}): string {
+  if (!input.hasT3Mcp) return "";
+  return [
+    T3_CODE_ORCHESTRATION_INSTRUCTIONS.trim(),
+    ...(input.toolExposure === "deferred-proxy" ? [T3_CODE_ACP_DEFERRED_PROXY_INSTRUCTIONS] : []),
+    T3_CODE_ACP_MCP_FALLBACK_INSTRUCTIONS,
+  ].join("\n\n");
+}
+
 /** ACP lacks system/developer fields; inject context on first prompt and tool/mode changes. */
 export function t3AcpPromptWithInstructions(input: {
   readonly prompt: string;
   readonly state: T3AcpInstructionState;
   readonly previousState?: T3AcpInstructionState;
+  /** True only when this session's native system prompt actually carried static T3 MCP instructions. */
+  readonly sessionCarriedStaticT3Mcp?: boolean;
 }): string {
   // Native slash commands must remain at the start of the prompt.
   if (input.prompt.trimStart().startsWith("/")) return input.prompt;
+  const staticMcpCovered =
+    input.sessionCarriedStaticT3Mcp === true && input.state.hasT3Mcp === true;
+  if (staticMcpCovered) {
+    const modeNeeded =
+      input.previousState === undefined ||
+      input.previousState.interactionMode !== input.state.interactionMode;
+    const deviceNeeded =
+      input.state.hasDeviceTools &&
+      (input.previousState === undefined || !input.previousState.hasDeviceTools);
+    const browserNeeded =
+      input.state.hasBrowserTools &&
+      (input.previousState === undefined || !input.previousState.hasBrowserTools);
+    const dynamicSections = [
+      ...(modeNeeded
+        ? [
+            input.state.interactionMode === "plan"
+              ? T3_CODE_ACP_PLAN_MODE_INSTRUCTIONS
+              : T3_CODE_ACP_DEFAULT_MODE_INSTRUCTIONS,
+          ]
+        : []),
+      ...(browserNeeded ? [T3_CODE_BROWSER_TOOL_INSTRUCTIONS.trim()] : []),
+      ...(deviceNeeded ? [T3_CODE_DEVICE_TOOL_INSTRUCTIONS] : []),
+    ];
+    if (dynamicSections.length === 0) return input.prompt;
+    return `<t3_code_instructions>\n${dynamicSections.join("\n\n")}\n</t3_code_instructions>\n\n<user_request>\n${input.prompt}\n</user_request>`;
+  }
   if (
     input.previousState?.interactionMode === input.state.interactionMode &&
     input.previousState.hasT3Mcp === input.state.hasT3Mcp &&
