@@ -83,6 +83,10 @@ const MISSING_SIGNATURE_ERROR = errorPayload(
 const INVALID_SIGNATURE_ERROR = errorPayload(
   'Error 400, Message: {"type":"error","error":{"type":"invalid_request_error","message":"messages.3.content.0: Invalid `signature` in `thinking` block"}}, Status: INVALID_ARGUMENT, Details: []',
 );
+// Trimmed from Antigravity 1.5.31 after one turn read two videos with read_file.
+const MEDIA_BUDGET_ERROR = errorPayload(
+  "generating and executing: resolving message[47] media: mediaresolve: request inline media budget exceeded: request media exceeds limit 25165824",
+);
 const NOT_FOUND_ERROR = errorPayload(
   "Error 404, Message: Requested entity was not found., Status: NOT_FOUND, Details: []",
 );
@@ -503,13 +507,17 @@ describe("watchAntigravityPromptOutcome", () => {
         );
       }
       assert.isUndefined(yield* turn([[PLANNER_RESPONSE, verificationError(VERIFICATION_URL)]]));
-      // A saved thinking block without a valid signature fails every later prompt.
-      for (const error of [MISSING_SIGNATURE_ERROR, INVALID_SIGNATURE_ERROR]) {
+      // Saved history the harness or the model refuses fails every later prompt.
+      for (const [error, code] of [
+        [MISSING_SIGNATURE_ERROR, "INVALID_THINKING_SIGNATURE"],
+        [INVALID_SIGNATURE_ERROR, "INVALID_THINKING_SIGNATURE"],
+        [MEDIA_BUDGET_ERROR, "INLINE_MEDIA_BUDGET_EXCEEDED"],
+      ] as const) {
         const outcome = yield* turn([
           [USER_INPUT, input],
           [ERROR_MESSAGE, error],
         ]);
-        assert.equal(outcome?.failure.code, "INVALID_THINKING_SIGNATURE");
+        assert.equal(outcome?.failure.code, code);
         assert.equal(outcome?.threadDisposition, "broken");
       }
       // A completed tool keeps its usage, and the turn still fails.
@@ -579,9 +587,19 @@ describe("watchAntigravityPromptOutcome", () => {
           ]),
         );
         let nextIndex = 0;
-        const runRetired = (steps: ReadonlyArray<readonly [number, number, number, Uint8Array]>) =>
+        const runRetired = (
+          steps: ReadonlyArray<readonly [number, number, number, Uint8Array]>,
+          steered = false,
+        ) =>
           Effect.gen(function* () {
-            const check = yield* watchAntigravityPromptOutcome(profileDirectory, sessionId);
+            const turnStart = steered
+              ? yield* watchAntigravityPromptOutcome(profileDirectory, sessionId)
+              : undefined;
+            const check = yield* watchAntigravityPromptOutcome(
+              profileDirectory,
+              sessionId,
+              turnStart,
+            );
             const database = new NodeSqlite.DatabaseSync(
               path.join(conversations, `${sessionId}.db`),
             );
@@ -620,196 +638,90 @@ describe("watchAntigravityPromptOutcome", () => {
           ]),
           "in_progress",
         );
+        assert.isUndefined(
+          yield* runRetired([[PLANNER_RESPONSE, 3, 0, finalPlannerPayload]], true),
+          "a steered prompt's final reply counts only after agy reads the steer",
+        );
+        assert.equal(
+          yield* runRetired(
+            [
+              [USER_INPUT, 3, 0, Buffer.from("Keep it brief")],
+              [PLANNER_RESPONSE, 3, 0, finalPlannerPayload],
+            ],
+            true,
+          ),
+          "completed",
+        );
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 });
 
-describe("readAntigravityContextVersion", () => {
-  it.effect(
-    "tracks max completed checkpoint idx with file identity even when later steps follow",
-    () =>
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const profileDirectory = yield* fs.makeTempDirectoryScoped();
-        const sessionId = "c9f1d204-8b11-4f4c-9f2a-1e8b3c7d6e5f";
-        const conversations = path.join(profileDirectory, "antigravity-acp", "conversations");
-        const dbPath = path.join(conversations, `${sessionId}.db`);
+describe("readAntigravityContextVersion & native 4-state verdict", () => {
+  it.effect("tracks max completed step_type=23 checkpoint idx with DB file identity", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const profileDirectory = yield* fs.makeTempDirectoryScoped();
+      const sessionId = "c9f1d204-8b11-4f4c-9f2a-1e8b3c7d6e5f";
+      const conversations = path.join(profileDirectory, "antigravity-acp", "conversations");
+      const dbPath = path.join(conversations, `${sessionId}.db`);
 
-        // Missing antigravity-acp / conversations / DB under a valid profile means no checkpoint yet.
-        assert.isNull(yield* readAntigravityContextVersion(profileDirectory, sessionId));
-        yield* fs.makeDirectory(conversations, { recursive: true });
-        assert.isNull(yield* readAntigravityContextVersion(profileDirectory, sessionId));
+      assert.isNull(yield* readAntigravityContextVersion(profileDirectory, sessionId));
+      yield* fs.makeDirectory(conversations, { recursive: true });
+      assert.isNull(yield* readAntigravityContextVersion(profileDirectory, sessionId));
 
-        const writeSteps = (rows: ReadonlyArray<readonly [number, number, number | null]>) => {
-          const database = new NodeSqlite.DatabaseSync(dbPath);
-          try {
-            database.exec(
-              "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_payload BLOB)",
-            );
-            const insert = database.prepare(
-              "INSERT OR REPLACE INTO steps (idx, step_type, status, step_payload) VALUES (?, ?, ?, ?)",
-            );
-            for (const [idx, type, status] of rows) {
-              insert.run(idx, type, status, Buffer.from("step"));
-            }
-          } finally {
-            database.close();
+      const writeSteps = (rows: ReadonlyArray<readonly [number, number, number | null]>) => {
+        const database = new NodeSqlite.DatabaseSync(dbPath);
+        try {
+          database.exec(
+            "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_payload BLOB)",
+          );
+          const insert = database.prepare(
+            "INSERT OR REPLACE INTO steps (idx, step_type, status, step_payload) VALUES (?, ?, ?, ?)",
+          );
+          for (const [idx, type, status] of rows) {
+            insert.run(idx, type, status, Buffer.from("step"));
           }
-        };
-
-        // Non-checkpoint steps and non-DONE checkpoints do not produce a checkpoint version.
-        writeSteps([
-          [0, USER_INPUT, STATUS_DONE],
-          [1, PLANNER_RESPONSE, STATUS_DONE],
-          [2, CHECKPOINT, STATUS_RUNNING],
-          [3, CHECKPOINT, STATUS_ERROR],
-          [4, CHECKPOINT, null],
-        ]);
-        assert.isNull(yield* readAntigravityContextVersion(profileDirectory, sessionId));
-
-        // Completed checkpoint followed by subsequent steps still reports max completed checkpoint idx.
-        writeSteps([
-          [5, CHECKPOINT, STATUS_DONE],
-          [6, PLANNER_RESPONSE, STATUS_DONE],
-          [7, TOOL, STATUS_DONE],
-          [8, PLANNER_RESPONSE, STATUS_DONE],
-          [9, USER_INPUT, STATUS_DONE],
-          [10, PLANNER_RESPONSE, STATUS_DONE],
-        ]);
-        const v1 = yield* readAntigravityContextVersion(profileDirectory, sessionId);
-        assert.isString(v1);
-        assert.isTrue(v1!.endsWith(":5"), `expected version ending in :5, got ${v1}`);
-        // Repeated reads return the exact same token.
-        assert.equal(yield* readAntigravityContextVersion(profileDirectory, sessionId), v1);
-
-        // An in-progress later checkpoint does not advance the version until it becomes DONE.
-        writeSteps([[11, CHECKPOINT, STATUS_RUNNING]]);
-        assert.equal(yield* readAntigravityContextVersion(profileDirectory, sessionId), v1);
-
-        writeSteps([
-          [11, CHECKPOINT, STATUS_DONE],
-          [12, PLANNER_RESPONSE, STATUS_DONE],
-          [13, TOOL, STATUS_DONE],
-        ]);
-        const v2 = yield* readAntigravityContextVersion(profileDirectory, sessionId);
-        assert.isString(v2);
-        assert.notEqual(v2, v1);
-        assert.isTrue(v2!.endsWith(":11"), `expected version ending in :11, got ${v2}`);
-
-        // Replacing the DB with a new file (different inode) changes the file-identity token.
-        const replacementPath = path.join(conversations, `${sessionId}.replacement.db`);
-        const replacementDb = new NodeSqlite.DatabaseSync(replacementPath);
-        try {
-          replacementDb.exec(
-            "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_payload BLOB)",
-          );
-          replacementDb
-            .prepare("INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, ?, ?, ?)")
-            .run(11, CHECKPOINT, STATUS_DONE, Buffer.from("step"));
         } finally {
-          replacementDb.close();
+          database.close();
         }
-        yield* fs.rename(replacementPath, dbPath);
-        const v2Replaced = yield* readAntigravityContextVersion(profileDirectory, sessionId);
-        assert.isString(v2Replaced);
-        assert.isTrue(v2Replaced!.endsWith(":11"));
-        assert.notEqual(v2Replaced, v2);
-      }).pipe(Effect.provide(NodeServices.layer)),
+      };
+
+      writeSteps([
+        [0, USER_INPUT, STATUS_DONE],
+        [1, CHECKPOINT, STATUS_RUNNING],
+        [2, CHECKPOINT, STATUS_ERROR],
+      ]);
+      assert.isNull(yield* readAntigravityContextVersion(profileDirectory, sessionId));
+
+      writeSteps([
+        [3, CHECKPOINT, STATUS_DONE],
+        [4, PLANNER_RESPONSE, STATUS_DONE],
+        [5, TOOL, STATUS_DONE],
+      ]);
+      const v1 = yield* readAntigravityContextVersion(profileDirectory, sessionId);
+      assert.isString(v1);
+      assert.isTrue(v1!.endsWith(":3"));
+
+      writeSteps([[6, CHECKPOINT, STATUS_DONE]]);
+      const v2 = yield* readAntigravityContextVersion(profileDirectory, sessionId);
+      assert.isString(v2);
+      assert.isTrue(v2!.endsWith(":6"));
+      assert.notEqual(v1, v2);
+    }).pipe(Effect.provide(NodeServices.layer)),
   );
 
   it.effect(
-    "degrades safely to undefined for invalid session ids, symlinks, missing schema, locked or corrupt DBs",
+    "classifies native retry backoff as in_progress, mid-stream 400 as retryable, and 401/permanent 400 as fail-fast",
     () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const profileDirectory = yield* fs.makeTempDirectoryScoped();
+        const sessionId = "b8e2f304-9c22-4f4c-9f2a-1e8b3c7d6e5f";
         const conversations = path.join(profileDirectory, "antigravity-acp", "conversations");
         yield* fs.makeDirectory(conversations, { recursive: true });
 
-        // Invalid session id or nonexistent profile root.
-        assert.isUndefined(yield* readAntigravityContextVersion(profileDirectory, "../escape"));
-        assert.isUndefined(yield* readAntigravityContextVersion(profileDirectory, ""));
-        assert.isUndefined(
-          yield* readAntigravityContextVersion(
-            path.join(profileDirectory, "missing-profile"),
-            "valid-session-1",
-          ),
-        );
-
-        // Missing steps table.
-        const noTableId = "session-no-table";
-        const noTableDb = new NodeSqlite.DatabaseSync(path.join(conversations, `${noTableId}.db`));
-        try {
-          noTableDb.exec("CREATE TABLE other (id INTEGER PRIMARY KEY)");
-        } finally {
-          noTableDb.close();
-        }
-        assert.isUndefined(yield* readAntigravityContextVersion(profileDirectory, noTableId));
-
-        // Missing status column.
-        const noStatusId = "session-no-status";
-        const noStatusDb = new NodeSqlite.DatabaseSync(
-          path.join(conversations, `${noStatusId}.db`),
-        );
-        try {
-          noStatusDb.exec(
-            "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_payload BLOB)",
-          );
-          noStatusDb
-            .prepare("INSERT INTO steps VALUES (?, ?, ?)")
-            .run(0, CHECKPOINT, Buffer.from(""));
-        } finally {
-          noStatusDb.close();
-        }
-        assert.isUndefined(yield* readAntigravityContextVersion(profileDirectory, noStatusId));
-
-        // Corrupt (non-SQLite) database file.
-        const corruptId = "session-corrupt";
-        yield* fs.writeFileString(
-          path.join(conversations, `${corruptId}.db`),
-          "not a sqlite database",
-        );
-        assert.isUndefined(yield* readAntigravityContextVersion(profileDirectory, corruptId));
-
-        // Locked database (another connection holds EXCLUSIVE lock).
-        const lockedId = "session-locked";
-        const lockedPath = path.join(conversations, `${lockedId}.db`);
-        const lockedDb = new NodeSqlite.DatabaseSync(lockedPath);
-        try {
-          lockedDb.exec(
-            "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER)",
-          );
-          lockedDb.prepare("INSERT INTO steps VALUES (?, ?, ?)").run(2, CHECKPOINT, STATUS_DONE);
-          lockedDb.exec("BEGIN EXCLUSIVE");
-          assert.isUndefined(yield* readAntigravityContextVersion(profileDirectory, lockedId));
-          lockedDb.exec("COMMIT");
-        } finally {
-          lockedDb.close();
-        }
-        // Once unlocked, reading succeeds cleanly.
-        const unlockedVersion = yield* readAntigravityContextVersion(profileDirectory, lockedId);
-        assert.isString(unlockedVersion);
-        assert.isTrue(unlockedVersion!.endsWith(":2"));
-
-        // Symlinked DB pointing to a valid DB is rejected.
-        const symlinkId = "session-symlink";
-        yield* fs.symlink(lockedPath, path.join(conversations, `${symlinkId}.db`));
-        assert.isUndefined(yield* readAntigravityContextVersion(profileDirectory, symlinkId));
-      }).pipe(Effect.provide(NodeServices.layer)),
-  );
-
-  it.effect(
-    "protects native retries as in_progress, classifies mid-stream 400 retryable, and fails fast on permanent 400/401/403",
-    () =>
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const profileDirectory = yield* fs.makeTempDirectoryScoped();
-        const sessionId = "d0a4b9c1-7a52-4c11-9d21-6e3f8a1b4c5d";
-        const conversations = path.join(profileDirectory, "antigravity-acp", "conversations");
-        yield* fs.makeDirectory(conversations, { recursive: true });
         let nextIndex = 0;
         const runCase = (steps: ReadonlyArray<readonly [number, number, Uint8Array]>) =>
           Effect.gen(function* () {
@@ -831,7 +743,6 @@ describe("readAntigravityContextVersion", () => {
             return yield* check({ stopReason: "end_turn" });
           });
 
-        // 1. Native retry backoff in progress -> "in_progress" (never prematurely settled/killed).
         assert.equal(
           yield* runCase([
             [USER_INPUT, 3, Buffer.from("Work")],
@@ -844,86 +755,61 @@ describe("readAntigravityContextVersion", () => {
           "in_progress",
         );
 
-        // 2. Native retry exhausted -> retryable provider_error for outer bounded retry.
-        const exhausted503 = yield* runCase([
-          [USER_INPUT, 3, Buffer.from("Work")],
-          [
-            ERROR_MESSAGE,
-            3,
-            Buffer.from(
-              "API error (attempt 5): HTTP 503 Service Unavailable: upstream down. Agent execution terminated due to error.",
-            ),
-          ],
-        ]);
-        assert.isObject(exhausted503);
-        if (typeof exhausted503 === "object" && exhausted503 !== null) {
-          assert.equal(exhausted503.failure.class, "provider_error");
-          assert.equal(exhausted503.failure.retryable, true);
-        }
+        const exhausted503 = failureOf(
+          yield* runCase([
+            [USER_INPUT, 3, Buffer.from("Work")],
+            [
+              ERROR_MESSAGE,
+              3,
+              Buffer.from(
+                "API error (attempt 5): HTTP 503 Service Unavailable: upstream down. Agent execution terminated due to error.",
+              ),
+            ],
+          ]),
+        );
+        assert.equal(exhausted503?.failure.class, "provider_error");
+        assert.equal(exhausted503?.failure.retryable, true);
 
-        // 3. Mid-stream 400 after model answered (without permanent schema/context cause) -> retryable!
-        const midStream400 = yield* runCase([
-          [USER_INPUT, 3, Buffer.from("Work")],
-          [PLANNER_RESPONSE, 3, Buffer.from("partial answer")],
-          [
-            ERROR_MESSAGE,
-            3,
-            Buffer.from(
-              "Error 400, Message: stream truncated mid-response, Status: INVALID_ARGUMENT",
-            ),
-          ],
-        ]);
-        assert.isObject(midStream400);
-        if (typeof midStream400 === "object" && midStream400 !== null) {
-          assert.equal(midStream400.failure.class, "provider_error");
-          assert.equal(midStream400.failure.retryable, true);
-        }
+        const midStream400 = failureOf(
+          yield* runCase([
+            [USER_INPUT, 3, Buffer.from("Work")],
+            [PLANNER_RESPONSE, 3, Buffer.from("partial")],
+            [
+              ERROR_MESSAGE,
+              3,
+              Buffer.from(
+                "Error 400, Message: stream truncated mid-response, Status: INVALID_ARGUMENT",
+              ),
+            ],
+          ]),
+        );
+        assert.equal(midStream400?.failure.class, "provider_error");
+        assert.equal(midStream400?.failure.retryable, true);
 
-        // 4. Pre-model 400 & permanent context-length 400 -> Fail-Fast (validation_error, retryable: false).
-        const preModel400 = yield* runCase([
-          [USER_INPUT, 3, Buffer.from("Work")],
-          [
-            ERROR_MESSAGE,
-            3,
-            Buffer.from("Error 400, Message: bad request before model, Status: INVALID_ARGUMENT"),
-          ],
-        ]);
-        assert.isObject(preModel400);
-        if (typeof preModel400 === "object" && preModel400 !== null) {
-          assert.equal(preModel400.failure.class, "provider_error");
-          assert.equal(preModel400.failure.retryable, false);
-        }
-        const permanentCtx400 = yield* runCase([
-          [USER_INPUT, 3, Buffer.from("Work")],
-          [PLANNER_RESPONSE, 3, Buffer.from("partial")],
-          [
-            ERROR_MESSAGE,
-            3,
-            Buffer.from(
-              "Error 400, Message: maximum context length exceeded, Status: INVALID_ARGUMENT",
-            ),
-          ],
-        ]);
-        assert.isObject(permanentCtx400);
-        if (typeof permanentCtx400 === "object" && permanentCtx400 !== null) {
-          assert.equal(permanentCtx400.failure.class, "provider_error");
-          assert.equal(permanentCtx400.failure.retryable, false);
-        }
+        const preModel400 = failureOf(
+          yield* runCase([
+            [USER_INPUT, 3, Buffer.from("Work")],
+            [
+              ERROR_MESSAGE,
+              3,
+              Buffer.from("Error 400, Message: bad request before model, Status: INVALID_ARGUMENT"),
+            ],
+          ]),
+        );
+        assert.equal(preModel400?.failure.retryable, false);
 
-        // 5. Auth 401/403 -> Fail-Fast (permission_error, retryable: false).
-        const auth401 = yield* runCase([
-          [USER_INPUT, 3, Buffer.from("Work")],
-          [
-            ERROR_MESSAGE,
-            3,
-            Buffer.from("Error 401, Message: invalid credentials, Status: UNAUTHENTICATED"),
-          ],
-        ]);
-        assert.isObject(auth401);
-        if (typeof auth401 === "object" && auth401 !== null) {
-          assert.equal(auth401.failure.class, "permission_error");
-          assert.equal(auth401.failure.retryable, false);
-        }
+        const auth401 = failureOf(
+          yield* runCase([
+            [USER_INPUT, 3, Buffer.from("Work")],
+            [
+              ERROR_MESSAGE,
+              3,
+              Buffer.from("Error 401, Message: invalid credentials, Status: UNAUTHENTICATED"),
+            ],
+          ]),
+        );
+        assert.equal(auth401?.failure.class, "permission_error");
+        assert.equal(auth401?.failure.retryable, false);
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 });

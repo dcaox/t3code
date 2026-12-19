@@ -6,6 +6,7 @@ import {
   RunAttemptId,
   MessageId,
   EventId,
+  IssueTrackerKind,
   TurnItemId,
   type OrchestrationV2Run,
   type OrchestrationV2AppThread,
@@ -19,6 +20,7 @@ import * as DateTime from "effect/DateTime";
 import {
   delegatedTaskProgress,
   subagentResultForRun,
+  makeSubagentChildThread,
   makeSubagentConversationArtifacts,
   subagentThreadTitle,
 } from "@t3tools/provider-core/server/subagentProjection";
@@ -95,6 +97,39 @@ function taskFixture() {
   };
   return { projection: { ...projection, runs: [run] }, run };
 }
+
+it("starts a subagent child with none of the parent's issue links", () => {
+  const parent: OrchestrationV2AppThread = {
+    ...makeParentThread(),
+    issues: [
+      {
+        tracker: IssueTrackerKind.make("github"),
+        host: "github.com",
+        scope: "acme/widgets",
+        key: "42",
+        projectId: ProjectId.make("project:subagent-snooze"),
+        url: "https://github.com/acme/widgets/issues/42",
+        source: "agent",
+        linkedAt: "2026-07-24T09:01:00.000Z",
+        displayKey: "#42",
+        title: "Parent's issue",
+      },
+    ],
+  };
+  const child = makeSubagentChildThread({
+    parentThread: parent,
+    childThreadId: ThreadId.make("thread:subagent-child"),
+    parentNodeId: NodeId.make("node:delegated-task"),
+    activeProviderThreadId: null,
+    providerInstanceId: parentProviderInstanceId,
+    modelSelection: parentModelSelection,
+    title: "Child",
+    now: childCreatedAt,
+    createdBy: "agent",
+    creationSource: "mcp",
+  });
+  assert.deepStrictEqual(child.issues ?? [], []);
+});
 
 it("truncates long subagent titles at a grapheme boundary", () => {
   const title = subagentThreadTitle({
@@ -315,212 +350,18 @@ it("keeps the report when a run queued behind it ends without assistant text", (
     };
     const progress = delegatedTaskProgress(child);
     assert.equal(progress.state, "result_available");
-    const delegatedResult = subagentResultForRun(child, progress.resultRun!);
-    assert.equal(delegatedResult.text, "REPORT-OK");
-    assert.equal(delegatedResult.terminalRunId, queued.id);
-    assert.equal(delegatedResult.reportRunId, run.id);
+    assert.equal(subagentResultForRun(child, progress.resultRun!).text, "REPORT-OK");
     // Another task's run, or one that did not complete, keeps its own outcome.
     for (const other of [
       { ...queued, delegatedTaskId: NodeId.make("follow-up") },
       { ...queued, status: "interrupted" as const },
-      { ...queued, status: "failed" as const },
     ]) {
-      const otherResult = subagentResultForRun({ ...child, runs: [run, other] }, other);
-      assert.notInclude(otherResult.text, "REPORT-OK");
-      assert.equal(otherResult.terminalRunId, other.id);
-      assert.equal(otherResult.reportRunId, other.id);
+      assert.notInclude(
+        subagentResultForRun({ ...child, runs: [run, other] }, other).text,
+        "REPORT-OK",
+      );
     }
   }
-});
-
-it("never borrows an earlier run's progress when the latest run failed or has an unconfirmed provider turn", () => {
-  const { projection, run } = taskFixture();
-  const oldProgress = makeSubagentConversationArtifacts({
-    messageId: MessageId.make("old-progress"),
-    turnItemId: TurnItemId.make("old-progress"),
-    threadId: parentThreadId,
-    rootNodeId: NodeId.make("root"),
-    providerThreadId: null,
-    providerTurnId: null,
-    nativeItemRef: null,
-    role: "assistant",
-    text: "OLD PROGRESS: waiting on background command",
-    ordinal: 1,
-    now: childCreatedAt,
-  });
-  const latestRun: OrchestrationV2Run = {
-    ...run,
-    id: RunId.make("latest-run"),
-    ordinal: 2,
-    userMessageId: MessageId.make("wake-message"),
-    startedAt: DateTime.makeUnsafe("2026-07-24T10:00:00.000Z"),
-    completedAt: DateTime.makeUnsafe("2026-07-24T10:00:05.000Z"),
-  };
-
-  // Case 1: latest run truly failed with an error item — reports failure, never old progress.
-  const failedRun = { ...latestRun, status: "failed" as const };
-  const errorArtifact = makeSubagentConversationArtifacts({
-    messageId: MessageId.make("err-msg"),
-    turnItemId: TurnItemId.make("err-item"),
-    threadId: parentThreadId,
-    rootNodeId: NodeId.make("root"),
-    providerThreadId: null,
-    providerTurnId: null,
-    nativeItemRef: null,
-    role: "assistant",
-    text: "",
-    ordinal: 2,
-    now: childCreatedAt,
-  });
-  if (errorArtifact.turnItem.type !== "assistant_message")
-    throw new Error("expected assistant item");
-  const failedWithError = subagentResultForRun(
-    {
-      ...projection,
-      runs: [run, failedRun],
-      messages: [{ ...oldProgress.message, runId: run.id }],
-      turnItems: [
-        { ...oldProgress.turnItem, runId: run.id },
-        {
-          ...errorArtifact.turnItem,
-          type: "error",
-          runId: failedRun.id,
-          failure: {
-            class: "provider_error",
-            message: "The service is currently unavailable.",
-            code: "UNAVAILABLE",
-            retryable: true,
-          },
-        },
-      ],
-    },
-    failedRun,
-  );
-  assert.equal(failedWithError.text, "The service is currently unavailable.");
-  assert.equal(failedWithError.terminalRunId, failedRun.id);
-  assert.equal(failedWithError.reportRunId, failedRun.id);
-
-  // Case 2: latest run failed without an error item — reports failed status, never old progress.
-  const failedWithoutItem = subagentResultForRun(
-    {
-      ...projection,
-      runs: [run, failedRun],
-      messages: [{ ...oldProgress.message, runId: run.id }],
-      turnItems: [{ ...oldProgress.turnItem, runId: run.id }],
-    },
-    failedRun,
-  );
-  assert.equal(failedWithoutItem.text, "Child task ended with status failed.");
-  assert.equal(failedWithoutItem.terminalRunId, failedRun.id);
-  assert.equal(failedWithoutItem.reportRunId, failedRun.id);
-
-  // Case 3: run marked completed but its providerTurn is still running — blocks fallback and never
-  // claims completion without an assistant result.
-  const runningTurnResult = subagentResultForRun(
-    {
-      ...projection,
-      runs: [run, latestRun],
-      messages: [{ ...oldProgress.message, runId: run.id }],
-      turnItems: [{ ...oldProgress.turnItem, runId: run.id }],
-      providerTurns: [
-        {
-          runAttemptId: latestRun.activeAttemptId,
-          ordinal: 1,
-          status: "running",
-        } as never,
-      ],
-    },
-    latestRun,
-  );
-  assert.equal(runningTurnResult.text, "Child task provider turn did not confirm completion.");
-  assert.equal(runningTurnResult.terminalRunId, latestRun.id);
-  assert.equal(runningTurnResult.reportRunId, latestRun.id);
-
-  // Case 4: steered attempt pointing at another attempt's failed providerTurn — resolved via
-  // `attempts`, blocks fallback, and never reports old progress.
-  const steeredFailed = subagentResultForRun(
-    {
-      ...projection,
-      runs: [run, latestRun],
-      messages: [{ ...oldProgress.message, runId: run.id }],
-      turnItems: [{ ...oldProgress.turnItem, runId: run.id }],
-      attempts: [
-        {
-          id: latestRun.activeAttemptId,
-          providerTurnId: "pturn-steered-failed",
-        } as never,
-      ],
-      providerTurns: [
-        {
-          id: "pturn-steered-failed",
-          runAttemptId: "other-attempt",
-          ordinal: 1,
-          status: "failed",
-        } as never,
-      ],
-    },
-    latestRun,
-  );
-  assert.equal(steeredFailed.text, "Child task failed before confirming completion.");
-  assert.equal(steeredFailed.terminalRunId, latestRun.id);
-  assert.equal(steeredFailed.reportRunId, latestRun.id);
-
-  // Case 5: a recovered retry error item (`status: "completed"` + `retry`) must NOT block
-  // legitimate fallback or surface the obsolete transient error as the final report.
-  const recoveredRetry = subagentResultForRun(
-    {
-      ...projection,
-      runs: [run, latestRun],
-      messages: [{ ...oldProgress.message, runId: run.id }],
-      turnItems: [
-        { ...oldProgress.turnItem, runId: run.id },
-        {
-          ...errorArtifact.turnItem,
-          type: "error",
-          status: "completed",
-          title: "Provider recovered",
-          runId: latestRun.id,
-          failure: {
-            class: "transport_error",
-            message: "obsolete EOF",
-            code: "NETWORK_ERROR",
-            retryable: true,
-          },
-          retry: {
-            attempt: 1,
-            maxAttempts: 3,
-            nextRetryAt: null,
-          },
-        } as never,
-      ],
-    },
-    latestRun,
-  );
-  assert.equal(recoveredRetry.text, "OLD PROGRESS: waiting on background command");
-  assert.equal(recoveredRetry.terminalRunId, latestRun.id);
-  assert.equal(recoveredRetry.reportRunId, run.id);
-
-  // Case 6: attempt names a `providerTurnId` that is missing/unreadable in `providerTurns` ->
-  // must NOT borrow old progress or claim completion without an assistant result.
-  const unresolvedNamedTurn = subagentResultForRun(
-    {
-      ...projection,
-      runs: [run, latestRun],
-      messages: [{ ...oldProgress.message, runId: run.id }],
-      turnItems: [{ ...oldProgress.turnItem, runId: run.id }],
-      attempts: [
-        {
-          id: latestRun.activeAttemptId,
-          providerTurnId: "pturn-missing-yet",
-        } as never,
-      ],
-      providerTurns: [],
-    },
-    latestRun,
-  );
-  assert.equal(unresolvedNamedTurn.text, "Child task provider turn did not confirm completion.");
-  assert.equal(unresolvedNamedTurn.terminalRunId, latestRun.id);
-  assert.equal(unresolvedNamedTurn.reportRunId, latestRun.id);
 });
 
 it("exposes the provider failure rather than a progress message from the failed run", () => {

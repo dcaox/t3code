@@ -57,11 +57,7 @@ export const resolveNodeExecutable = Effect.fn("nodeRuntime.resolveNodeExecutabl
   environment?: NodeJS.ProcessEnv,
 ) {
   const executablePath = yield* HostProcess.ExecutablePath;
-  const standalone = yield* HostProcess.IsExecutable;
-  // The browser helper's stderr is a strict protocol. Prefer plain Node over
-  // Electron for this helper only, including the command agy will run later.
-  const preferNode = feature === "Antigravity sign-in" && (yield* HostProcess.IsElectron);
-  if (!standalone && !preferNode) return executablePath;
+  if (!(yield* HostProcess.IsExecutable)) return executablePath;
 
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -94,7 +90,5 @@ export const resolveNodeExecutable = Effect.fn("nodeRuntime.resolveNodeExecutabl
     // Launchers such as Vite+ dispatch by argv[0]; keep the node name intact.
     return nodePath;
   }
-  // Desktop users without an installed Node still get the same strict preflight.
-  if (!standalone) return executablePath;
   return yield* new NodeRuntimeUnavailableError({ feature });
 });

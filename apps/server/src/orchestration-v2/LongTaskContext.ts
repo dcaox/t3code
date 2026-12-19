@@ -1,4 +1,8 @@
-import { ThreadId, type OrchestrationV2ThreadShell } from "@t3tools/contracts";
+import {
+  ThreadId,
+  type OrchestrationV2AppThread,
+  type OrchestrationV2ThreadShell,
+} from "@t3tools/contracts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -10,24 +14,18 @@ import {
   shouldLogRuntimePromptWarning,
   type RuntimePromptSlot,
 } from "./RuntimePrompts.ts";
-import {
-  evaluateLongTaskTiming,
-  formatCompactLongTaskTimingFeedback,
-  formatLongTaskTimingFeedback,
-  isLocallyIsolatedThread,
-  resolveVerifiedAncestorsWithinTwoHops,
-  type LongTaskTimingStore,
-  type LongTaskTimingThread,
-  type LongTaskTimingThresholds,
-  type LongTaskTimingTrigger,
-} from "./LongTaskTiming.ts";
+
+export type LongTaskThread = Pick<
+  OrchestrationV2AppThread,
+  "id" | "guestShare" | "workflowRun" | "delegatedFrom" | "delegatedRole" | "linkOrigin" | "lineage"
+>;
 
 type Prompt = Pick<
-  ProviderAdapter.ProviderAdapterV2SteerInput,
+  ProviderAdapter.ProviderAdapterSteerInput,
   "threadId" | "message" | "appContext"
 > & {
   readonly providerThread: Pick<
-    ProviderAdapter.ProviderAdapterV2TurnInput["providerThread"],
+    ProviderAdapter.ProviderAdapterTurnInput["providerThread"],
     "pendingBackgroundTasks"
   >;
   readonly runOrdinal?: number;
@@ -35,8 +33,11 @@ type Prompt = Pick<
   readonly resume?: boolean;
 };
 type Note = NonNullable<Prompt["appContext"]>[number];
-type Store = LongTaskTimingStore & {
-  readonly getThread: (id: ThreadId) => Effect.Effect<LongTaskTimingThread, ProjectionStoreV2Error>;
+type Store = {
+  readonly getThread: (id: ThreadId) => Effect.Effect<LongTaskThread, ProjectionStoreV2Error>;
+  readonly findThread: (
+    id: ThreadId,
+  ) => Effect.Effect<LongTaskThread | null, ProjectionStoreV2Error>;
   readonly getThreadShell: (
     id: ThreadId,
   ) => Effect.Effect<
@@ -45,19 +46,74 @@ type Store = LongTaskTimingStore & {
   >;
 };
 
-export interface MakeLongTaskContextOptions {
-  readonly now?: () => number;
-  readonly timingThresholds?: Partial<LongTaskTimingThresholds>;
-}
-
 const CODEX_SINGLE_NOTE_MAX_BYTES = 4000;
 const ANCHOR_KEY_PREFIX = "t3_current_task_";
 const SIGNAL_KEY = "t3_task_signal";
 const HUMAN_TURN_KEY = "t3_human_turn";
 const RUNTIME_EVENT_KEY = "t3_runtime_event";
-const MINIMAL_TIMING_POINTER = "执行反馈：有待核对异常，运行 audit timing 查看。";
 const ANCHOR_OVERFLOW_NOTICE =
   "任务快照超过宿主上下文容量。旧快照可能失效，执行前回到当前任务 state.md 核实有效约束与最新修订。";
+const TEXT_ONLY_DRIVERS: ReadonlySet<string> = new Set(["opencode", "pi"]);
+const RENDERING_DRIVERS: ReadonlySet<string> = new Set([
+  "codex",
+  "claudeAgent",
+  "antigravity",
+  "acpRegistry",
+  ...TEXT_ONLY_DRIVERS,
+]);
+
+export function isLocallyIsolatedThread(thread: LongTaskThread, expectedId: ThreadId): boolean {
+  return (
+    thread.id === expectedId &&
+    thread.guestShare == null &&
+    thread.workflowRun == null &&
+    thread.delegatedFrom == null &&
+    !(thread.linkOrigin && !thread.linkOrigin.adopted)
+  );
+}
+
+/**
+ * Walks up to 2 verified local subagent hops from `thread` (`reviewer -> owner -> coordinator`),
+ * returning locally isolated ancestors ordered root-most first.
+ */
+export function resolveVerifiedAncestorsWithinTwoHops(input: {
+  readonly store: Pick<Store, "findThread">;
+  readonly thread: LongTaskThread;
+}): Effect.Effect<ReadonlyArray<LongTaskThread>> {
+  return Effect.gen(function* () {
+    const { thread } = input;
+    if (!isLocallyIsolatedThread(thread, thread.id)) return [];
+    if (
+      thread.lineage.relationshipToParent !== "subagent" ||
+      thread.lineage.parentThreadId === null ||
+      thread.lineage.parentThreadId === thread.id
+    ) {
+      return [];
+    }
+    const parentId = thread.lineage.parentThreadId;
+    const parentThread = yield* input.store
+      .findThread(parentId)
+      .pipe(Effect.orElseSucceed(() => null));
+    if (parentThread === null || !isLocallyIsolatedThread(parentThread, parentId)) {
+      return [];
+    }
+    if (
+      parentThread.lineage.relationshipToParent === "subagent" &&
+      parentThread.lineage.parentThreadId !== null &&
+      parentThread.lineage.parentThreadId !== parentId &&
+      parentThread.lineage.parentThreadId !== thread.id
+    ) {
+      const grandparentId = parentThread.lineage.parentThreadId;
+      const grandparentThread = yield* input.store
+        .findThread(grandparentId)
+        .pipe(Effect.orElseSucceed(() => null));
+      if (grandparentThread !== null && isLocallyIsolatedThread(grandparentThread, grandparentId)) {
+        return [grandparentThread, parentThread];
+      }
+    }
+    return [parentThread];
+  });
+}
 
 function escapeNoteXml(text: string): string {
   return text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
@@ -131,42 +187,6 @@ function signalNotes(signalText: string, maxBytes: number): ReadonlyArray<Note> 
   );
 }
 
-function fitTransientSignal(
-  otherSignals: ReadonlyArray<string>,
-  timingCandidates: ReadonlyArray<string | undefined>,
-  remainingBytes: number,
-): ReadonlyArray<Note> {
-  if (remainingBytes <= 0) {
-    return [];
-  }
-  const hasTiming = timingCandidates.some((candidate) => candidate !== undefined);
-  const candidates: string[] = [];
-
-  if (hasTiming) {
-    for (const timing of timingCandidates) {
-      if (timing === undefined) continue;
-      candidates.push([...otherSignals, timing].join("\n"));
-    }
-    if (otherSignals.length > 0) {
-      for (const timing of timingCandidates) {
-        if (timing === undefined) continue;
-        candidates.push(timing);
-      }
-      candidates.push(otherSignals.join("\n"));
-    }
-  } else if (otherSignals.length > 0) {
-    candidates.push(otherSignals.join("\n"));
-  }
-
-  for (const candidate of candidates) {
-    const notes = signalNotes(candidate, remainingBytes);
-    if (notes.length > 0) {
-      return notes;
-    }
-  }
-  return [];
-}
-
 function formatChunkShrinkNotice(previousCount: number, currentCount: number): string {
   const firstRetired = `${ANCHOR_KEY_PREFIX}${currentCount}`;
   const lastRetired = `${ANCHOR_KEY_PREFIX}${previousCount - 1}`;
@@ -179,7 +199,6 @@ export function makeLongTaskContext(
   store: Store,
   env: Readonly<Record<string, string | undefined>> = process.env,
   read = readLongTaskContext,
-  options?: MakeLongTaskContextOptions,
 ) {
   const home = env.HOME;
   const enabled = env.T3CODE_LONG_TASK_CONTEXT?.trim() === "1" && home?.startsWith("/");
@@ -187,7 +206,6 @@ export function makeLongTaskContext(
     env.T3CODE_LONG_TASK_ROOT || env.CODEX_LONG_TASK_ROOT || home + "/caodong_work/long-tasks";
   const helper = home + "/.agents/skills/engineering-workflow/scripts/task_context_helper.py";
   // Track semantic anchor identity & chunk count per bound thread (decoupled from whole-file mtime).
-  // Timing anomalies are always computed live from projection state.
   const observed = new Map<
     ThreadId,
     {
@@ -206,7 +224,7 @@ export function makeLongTaskContext(
       ),
     );
 
-  const resolveBoundWithAncestorFallback = (thread: LongTaskTimingThread, allowReviewer: boolean) =>
+  const resolveBoundWithAncestorFallback = (thread: LongTaskThread, allowReviewer: boolean) =>
     Effect.gen(function* () {
       const directResult = yield* Effect.tryPromise({
         try: (signal) =>
@@ -229,9 +247,9 @@ export function makeLongTaskContext(
         return { kind: "unavailable" as const };
       }
 
-      // Local subagents (both writers and reviewers) can start Run 1 before their childThreadId is
-      // written to meta.md. Inherit state.md from a verified 1-2 hop local coordinator ancestor,
-      // clearing coordinator-only `binding` so subagents never run coordinator timing aggregation.
+      // Local subagents (writers, reviewers, cold audit) can start Run 1 before their childThreadId
+      // is written to meta.md. Inherit state.md from a verified 1-2 hop local coordinator ancestor,
+      // clearing coordinator-only `binding`.
       if (thread.lineage.relationshipToParent !== "subagent") {
         return { kind: "none" as const };
       }
@@ -275,12 +293,7 @@ export function makeLongTaskContext(
     });
 
   const prepare = <T extends Prompt>(driver: string, input: T): Effect.Effect<T> => {
-    if (
-      !enabled ||
-      !root.startsWith("/") ||
-      input.resume ||
-      !["codex", "claudeAgent", "antigravity", "acpRegistry", "opencode", "pi"].includes(driver)
-    ) {
+    if (!enabled || !root.startsWith("/") || input.resume || !RENDERING_DRIVERS.has(driver)) {
       return Effect.succeed(input);
     }
     const taskRequest = input.message.taskContextRequest;
@@ -293,18 +306,30 @@ export function makeLongTaskContext(
       return Effect.succeed(input);
     }
     const id = input.threadId;
-    const attach = (notes: ReadonlyArray<Note>): T =>
-      notes.length === 0
-        ? input
-        : {
-            ...input,
-            appContext: [...(input.appContext ?? []), ...notes],
-          };
+    const isTextOnlyDriver = TEXT_ONLY_DRIVERS.has(driver);
+    const attach = (notes: ReadonlyArray<Note>): T => {
+      if (notes.length === 0) return input;
+      if (isTextOnlyDriver) {
+        const rendered = notes
+          .map((note) => `<external_${note.key}>${note.text}</external_${note.key}>`)
+          .join("\n\n");
+        return {
+          ...input,
+          message: {
+            ...input.message,
+            text: text.length > 0 ? `${rendered}\n\n${text}` : rendered,
+          },
+        };
+      }
+      return {
+        ...input,
+        appContext: [...(input.appContext ?? []), ...notes],
+      };
+    };
     const directHuman = isDirectHumanMessage(input.message);
 
-    // Slice 1: Ordinary direct human chat defaults to OFF — short-circuit BEFORE reading task
-    // directory, preparing constraints, or computing timing. Inject only the single unified
-    // `human_turn` short reminder (from hot-reloaded runtime-prompts.md; empty slot disables).
+    // Ordinary direct human chat defaults to OFF — short-circuit BEFORE reading task directory.
+    // Inject only the single unified `human_turn` short reminder (empty slot disables).
     if (directHuman && !hasTaskContextRequest) {
       return Effect.gen(function* () {
         const thread = yield* store.getThread(id);
@@ -323,9 +348,9 @@ export function makeLongTaskContext(
       }).pipe(Effect.orElseSucceed(() => input));
     }
 
-    // Slice 1: Explicit one-shot `/task` (or `/t3-task`) — inject `state.md` + `task_resume` once
-    // with `delivery: "current"` so the very next ordinary message returns to OFF and compaction
-    // never replays a stale persistent anchor.
+    // Explicit one-shot `/task` (or `/t3-task`) — inject `state.md` + `task_resume` once with
+    // `delivery: "current"` so the very next ordinary message returns to OFF and compaction never
+    // replays a stale persistent anchor.
     if (hasTaskContextRequest) {
       return Effect.gen(function* () {
         const thread = yield* store.getThread(id);
@@ -360,35 +385,9 @@ export function makeLongTaskContext(
           snapshot.text,
         ].join("\n");
         const taskBlock = taskSnapshotNotes(snapshotText, "current");
-        let remainingBytes = Math.max(0, MCP_APP_MODEL_CONTEXT_MAX_BYTES - taskBlock.usedBytes);
+        const remainingBytes = Math.max(0, MCP_APP_MODEL_CONTEXT_MAX_BYTES - taskBlock.usedBytes);
 
         const taskResumeSlot = yield* loadSlot("task_resume");
-        const nowMs = options?.now ? options.now() : DateTime.toEpochMillis(yield* DateTime.now);
-        const timingReport =
-          snapshot.binding?.role === "coordinator"
-            ? yield* evaluateLongTaskTiming({
-                store,
-                coordinatorThreadId: id,
-                coordinatorThread: thread,
-                binding: snapshot.binding,
-                nowMs,
-                ...(options?.timingThresholds ? { thresholds: options.timingThresholds } : {}),
-              })
-            : null;
-        const fullTimingFeedback = formatLongTaskTimingFeedback(
-          timingReport,
-          "turn",
-          options?.timingThresholds,
-        );
-        const timingCandidates =
-          fullTimingFeedback === undefined
-            ? []
-            : [
-                fullTimingFeedback,
-                formatCompactLongTaskTimingFeedback(timingReport, "turn"),
-                MINIMAL_TIMING_POINTER,
-              ];
-
         const otherSignals = [
           taskRequest.action === "inspect"
             ? "本次为只读 /task 检查，仅说明当前目标、剩余差距与已验证入口，不要启动或修改业务工作。"
@@ -399,11 +398,8 @@ export function makeLongTaskContext(
             : undefined,
         ].filter((line): line is string => line !== undefined);
 
-        const signals = fitTransientSignal(otherSignals, timingCandidates, remainingBytes);
-        remainingBytes = Math.max(
-          0,
-          remainingBytes - signals.reduce((sum, n) => sum + Buffer.byteLength(n.text), 0),
-        );
+        const signals =
+          otherSignals.length > 0 ? signalNotes(otherSignals.join("\n"), remainingBytes) : [];
         return attach([...taskBlock.notes, ...signals]);
       }).pipe(
         Effect.orElseSucceed(() =>
@@ -466,8 +462,8 @@ export function makeLongTaskContext(
       const eventBytes = eventNotes.reduce((sum, note) => sum + Buffer.byteLength(note.text), 0);
 
       // Formal `role="review"` threads inherit `state.md` via verified 1-2 hop lineage with zero
-      // mechanical parent-message scraping and zero git calls (relevant user quotes arrive via
-      // `delegate_sender` and reviewers use read-only `t3_thread_read` on demand).
+      // mechanical parent-message scraping (relevant user quotes arrive via `delegate_sender` and
+      // reviewers use read-only `t3_thread_read` on demand).
       if (thread.delegatedRole === "review") {
         const resolved = yield* resolveBoundWithAncestorFallback(thread, true);
         if (resolved.kind === "ambiguous") {
@@ -570,35 +566,6 @@ export function makeLongTaskContext(
         parent === snapshot.coordinatorThreadId
           ? yield* store.getThreadShell(parent).pipe(Effect.orElseSucceed(() => null))
           : null;
-      const isChildCallback =
-        input.message.senderThreadId != null || input.message.delegatedCompletion === true;
-      const trigger: LongTaskTimingTrigger = isChildCallback
-        ? "child-callback"
-        : input.message.scheduledTaskId != null
-          ? "scheduled-patrol"
-          : "turn";
-      const nowMs = options?.now ? options.now() : DateTime.toEpochMillis(yield* DateTime.now);
-      const timingReport = yield* evaluateLongTaskTiming({
-        store,
-        coordinatorThreadId: id,
-        coordinatorThread: thread,
-        binding: snapshot.binding,
-        nowMs,
-        ...(options?.timingThresholds ? { thresholds: options.timingThresholds } : {}),
-      });
-      const fullTimingFeedback = formatLongTaskTimingFeedback(
-        timingReport,
-        trigger,
-        options?.timingThresholds,
-      );
-      const timingCandidates =
-        fullTimingFeedback === undefined
-          ? []
-          : [
-              fullTimingFeedback,
-              formatCompactLongTaskTimingFeedback(timingReport, trigger),
-              MINIMAL_TIMING_POINTER,
-            ];
 
       let changeNotice: string | undefined;
       if (previous !== undefined && !sameTask) {
@@ -622,7 +589,8 @@ export function makeLongTaskContext(
           : undefined,
       ].filter((line): line is string => line !== undefined);
 
-      const signals = fitTransientSignal(otherSignals, timingCandidates, remainingBytes);
+      const signals =
+        otherSignals.length > 0 ? signalNotes(otherSignals.join("\n"), remainingBytes) : [];
       observed.set(id, {
         directory: snapshot.directory,
         version: anchorVersion,
