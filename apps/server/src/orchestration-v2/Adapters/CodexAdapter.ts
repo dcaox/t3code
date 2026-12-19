@@ -202,6 +202,13 @@ import {
   subagentThreadTitle,
 } from "@t3tools/provider-core/server/subagentProjection";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import {
+  formatExternalAppContextEntry,
+  isPersistentAppContextEntry,
+  mergePersistentAppContext,
+  retiredTaskAppContextKeys,
+  type AppContextEntry,
+} from "@t3tools/provider-core/server/appContextDelivery";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { buildWorkspaceInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
 
@@ -966,6 +973,24 @@ function codexTurnTrigger(
   return undefined;
 }
 
+function withTransientCodexAppContext(
+  baseInput: ReadonlyArray<CodexSchema.V2TurnStartParams__UserInput>,
+  appContext: ProviderAdapter.ProviderAdapterTurnInput["appContext"],
+): ReadonlyArray<CodexSchema.V2TurnStartParams__UserInput> {
+  if (baseInput.length === 0 || appContext === undefined || appContext.length === 0) {
+    return baseInput;
+  }
+  const transient = appContext.filter((entry) => !isPersistentAppContextEntry(entry));
+  if (transient.length === 0) return baseInput;
+  return [
+    ...transient.map((entry) => ({
+      type: "text" as const,
+      text: formatExternalAppContextEntry(entry),
+    })),
+    ...baseInput,
+  ];
+}
+
 export const buildCodexTurnStartParams = Effect.fn("CodexAdapter.buildCodexTurnStartParams")(
   function* (input: {
     readonly nativeThreadId: string;
@@ -1004,13 +1029,16 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapter.buildCodexTurnS
             getModelSelectionStringOptionValue(input.modelSelection, "cyberAccessProgram"),
             input.cyberAccess.defaultProgram,
           ].find(isCodexCyberAccessProgram);
-    // MCP-written app context must be quoted user input, not developer instructions.
+    // Persistent app context goes in additionalContext so Codex deduplicates it and compaction
+    // preserves only durable context; transient ("current") signals go as turn-local user input.
+    const persistentAppContext = (input.appContext ?? []).filter(isPersistentAppContextEntry);
     const appContext = Object.fromEntries(
-      (input.appContext ?? []).map((entry) => [
+      persistentAppContext.map((entry) => [
         entry.key,
         { kind: "untrusted" as const, value: entry.text },
       ]),
     );
+    const turnInputItems = withTransientCodexAppContext(input.codexInput, input.appContext);
     const t3Context =
       input.hasT3Mcp === true
         ? buildCodexAdditionalContext(
@@ -1041,7 +1069,7 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapter.buildCodexTurnS
         : { ...t3Context, ...workspaceContext, ...appContext };
     return yield* decodeCodexTurnStartParams({
       threadId: input.nativeThreadId,
-      input: input.codexInput,
+      input: turnInputItems,
       ...(additionalContext ? { additionalContext } : {}),
       cwd: input.runtimePolicy.cwd,
       model: input.modelSelection.model,
@@ -1510,6 +1538,8 @@ interface ActiveCodexTurnContext extends CodexSteerState {
   modelOutputSinceLateInterrupt?: true;
   hookStopReason?: string;
   appliedServiceTier?: string;
+  /** Latest persistent appContext after steers so retries and continuations never revive retired anchors. */
+  appliedPersistentAppContext?: ReadonlyArray<AppContextEntry>;
   turnRetryAttempts?: Partial<Record<"capacity" | "lateInterrupt", number>>;
   turnRetryPending?: Deferred.Deferred<ActiveCodexTurnContext | undefined>;
   closedCommandItemIds?: ReadonlySet<string>;
@@ -6162,9 +6192,17 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 threadId: goalHold.context.projectionThreadId,
                 providerTurn: goalHold.completedTurn,
               });
+              const goalPersistentAppContext =
+                goalHold.context.appliedPersistentAppContext ??
+                goalHold.context.input.appContext?.filter(isPersistentAppContextEntry);
+              const { appContext: _goalOriginalAppContext, ...goalBaseInput } =
+                goalHold.context.input;
               const next = yield* registerRootTurn({
                 turnInput: {
-                  ...goalHold.context.input,
+                  ...goalBaseInput,
+                  ...(goalPersistentAppContext !== undefined && goalPersistentAppContext.length > 0
+                    ? { appContext: goalPersistentAppContext }
+                    : {}),
                   providerTurnOrdinal: goalHold.context.providerTurnOrdinal + 1,
                 },
                 nativeTurnId: payload.turn.id,
@@ -8516,7 +8554,8 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           if (
             terminal.status !== "failed" ||
             context.subagent !== null ||
-            (context.input.message.attachments.length === 0 &&
+            (context.input.message.taskContextRequest === undefined &&
+              context.input.message.attachments.length === 0 &&
               context.input.message.text.trim().toLowerCase() === "/compact")
           )
             return false;
@@ -8615,9 +8654,18 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                     );
                     if (!claimed) return;
                     // Notifications before the RPC response also take the terminalization permit.
+                    const retryPersistentAppContext =
+                      context.appliedPersistentAppContext ??
+                      context.input.appContext?.filter(isPersistentAppContextEntry);
+                    const { appContext: _originalRetryAppContext, ...retryBaseInput } =
+                      context.input;
                     yield* startNativeTurn(
                       {
-                        ...context.input,
+                        ...retryBaseInput,
+                        ...(retryPersistentAppContext !== undefined &&
+                        retryPersistentAppContext.length > 0
+                          ? { appContext: retryPersistentAppContext }
+                          : {}),
                         // A speed changed during the failed attempt outlives the retry.
                         ...(context.appliedServiceTier === undefined
                           ? {}
@@ -9161,7 +9209,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             const started = yield* client
               .request("turn/start", {
                 ...turnStartParams,
-                input,
+                input: withTransientCodexAppContext(input, turnInput.appContext),
                 ...(turnTrigger === undefined ? {} : { turnTrigger }),
                 // Retries and continuations resend no prompt, so they carry no steers to confirm.
                 ...(turnInput.message.carriedSteerMessageIds === undefined || input.length === 0
@@ -10052,7 +10100,8 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               // as quoted user input, the way restoreAdditionalContext resends them.
               const sentContext = (yield* Ref.get(additionalContextByThread)).get(threadId);
               const unsentNotes = (turnInput.appContext ?? []).filter(
-                (entry) => sentContext?.[entry.key]?.value !== entry.text,
+                (entry) =>
+                  entry.delivery === "current" || sentContext?.[entry.key]?.value !== entry.text,
               );
               // Register before sending: Codex can record the steer before it answers the request.
               const clientUserMessageId = turnInput.message.messageId;
@@ -10074,7 +10123,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                   input: [
                     ...unsentNotes.map((entry) => ({
                       type: "text" as const,
-                      text: `<external_${entry.key}>${entry.text}</external_${entry.key}>`,
+                      text: formatExternalAppContextEntry(entry),
                     })),
                     ...codexInput,
                   ],
@@ -10088,18 +10137,36 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                       : Effect.void,
                   ),
                 );
-              if (unsentNotes.length > 0) {
+              activeTurn.appliedPersistentAppContext = mergePersistentAppContext(
+                activeTurn.appliedPersistentAppContext ?? activeTurn.input.appContext,
+                turnInput.appContext,
+              );
+              const unsentPersistentNotes = unsentNotes.filter(isPersistentAppContextEntry);
+              const retiredKeys = new Set(
+                retiredTaskAppContextKeys(
+                  sentContext === undefined ? undefined : Object.keys(sentContext),
+                  turnInput.appContext,
+                ),
+              );
+              if (unsentPersistentNotes.length > 0 || retiredKeys.size > 0) {
                 yield* Ref.update(additionalContextByThread, (current) => {
                   const next = new Map(current);
-                  next.set(threadId, {
-                    ...current.get(threadId),
-                    ...Object.fromEntries(
-                      unsentNotes.map((entry) => [
-                        entry.key,
-                        { kind: "untrusted" as const, value: entry.text },
-                      ]),
-                    ),
-                  });
+                  const updatedEntries: Record<
+                    string,
+                    NonNullable<CodexTurnStartParams["additionalContext"]>[string]
+                  > = {};
+                  for (const [key, value] of Object.entries(current.get(threadId) ?? {})) {
+                    if (retiredKeys.has(key)) continue;
+                    updatedEntries[key] = value;
+                  }
+                  for (const entry of unsentPersistentNotes) {
+                    updatedEntries[entry.key] = { kind: "untrusted" as const, value: entry.text };
+                  }
+                  if (Object.keys(updatedEntries).length > 0) {
+                    next.set(threadId, updatedEntries);
+                  } else {
+                    next.delete(threadId);
+                  }
                   return next;
                 });
               }

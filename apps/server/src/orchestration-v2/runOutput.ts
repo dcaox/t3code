@@ -32,8 +32,13 @@ const outputSchemaProblem = (schema: OutputSchema): string | null =>
 export const isProviderCommand = (message: {
   readonly text: string;
   readonly attachments?: ReadonlyArray<unknown> | undefined;
+  readonly taskContextRequest?:
+    | import("@t3tools/contracts").OrchestrationV2TaskContextRequest
+    | undefined;
 }): boolean => {
-  if ((message.attachments?.length ?? 0) !== 0) return false;
+  if (message.taskContextRequest !== undefined || (message.attachments?.length ?? 0) !== 0) {
+    return false;
+  }
   const text = message.text.trim();
   return (
     text.startsWith("/") &&
@@ -44,7 +49,13 @@ export const isProviderCommand = (message: {
 /** Why a message cannot be asked for a result under this schema, or null when it can. */
 export const outputRequestProblem = (
   schema: OutputSchema,
-  message: { readonly text: string; readonly attachments?: ReadonlyArray<unknown> | undefined },
+  message: {
+    readonly text: string;
+    readonly attachments?: ReadonlyArray<unknown> | undefined;
+    readonly taskContextRequest?:
+      | import("@t3tools/contracts").OrchestrationV2TaskContextRequest
+      | undefined;
+  },
 ): string | null =>
   isProviderCommand(message)
     ? "A command cannot be asked for a result. Ask for it in a message."

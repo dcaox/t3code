@@ -68,6 +68,7 @@ import {
   type OrchestrationV2ThreadShellSnapshot,
   type OrchestrationV2StoredEvent,
   type OrchestrationV2Subagent,
+  type OrchestrationV2TaskContextRequest,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2TurnItem,
   latestProviderTurnForAttempt,
@@ -148,7 +149,9 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
 import * as ProjectStore from "./ProjectStore.ts";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as TaskFolderStore from "../workspace/TaskFolderStore.ts";
+import { resolveDirectHumanOneShotTaskCommand } from "./OneShotTaskCommand.ts";
 import {
   isCheckpointRestoreIsolated,
   SHARED_WORKSPACE_RESTORE_MESSAGE,
@@ -1942,6 +1945,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const providerAdapters = yield* ProviderAdapterRegistryV2;
+  const providerRegistry = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
   const continuationRequests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
   const providerSessions = yield* ProviderSessionManagerV2;
   const backgroundCompactions = yield* BackgroundCompactions;
@@ -1991,7 +1995,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const ensureGoalCommandSupported = Effect.fn("Orchestrator.ensureGoalCommandSupported")(
     function* (
       command: Pick<OrchestrationV2ServerCommand, "commandId" | "type">,
-      message: { readonly text: string; readonly attachments: ReadonlyArray<ChatAttachment> },
+      message: {
+        readonly text: string;
+        readonly attachments: ReadonlyArray<ChatAttachment>;
+        readonly taskContextRequest?: OrchestrationV2TaskContextRequest | undefined;
+      },
       providerInstanceId: ProviderInstanceId,
     ) {
       const goalCommand = parseGoalCommand(message);
@@ -7393,7 +7401,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       OrchestrationV2Command,
       { readonly type: "message.dispatch" | "queued-message.promote-to-steer" }
     >,
-    message: Pick<OrchestrationV2ConversationMessage, "text" | "attachments" | "context">,
+    message: Pick<
+      OrchestrationV2ConversationMessage,
+      "text" | "attachments" | "context" | "taskContextRequest"
+    >,
   ) {
     yield* ensureWithinTurnInputLimit(command, message.text);
     if (isNativeMaintenanceCommand(message)) {
@@ -7488,6 +7499,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     readonly senderThreadId?: OrchestrationV2ConversationMessage["senderThreadId"];
     readonly linkedSender?: OrchestrationV2ConversationMessage["linkedSender"];
     readonly idleCompaction?: OrchestrationV2ConversationMessage["idleCompaction"];
+    readonly taskContextRequest?: OrchestrationV2ConversationMessage["taskContextRequest"];
     readonly delegatedCompletion?: OrchestrationV2ConversationMessage["delegatedCompletion"];
     readonly notification?: OrchestrationV2ConversationMessage["notification"];
     readonly forceRestart: boolean;
@@ -7502,7 +7514,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
     yield* ensureSteeringMessage(input.command, input);
     // An explicit restart already gives up the turn, so only steering holds commands back.
-    if (!input.forceRestart && isSlashCommand(input)) {
+    if (!input.forceRestart && input.taskContextRequest === undefined && isSlashCommand(input)) {
       return yield* new OrchestratorDispatchError({
         commandId: input.command.commandId,
         commandType: input.command.type,
@@ -7643,6 +7655,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ...(input.senderThreadId === undefined ? {} : { senderThreadId: input.senderThreadId }),
           ...(input.linkedSender === undefined ? {} : { linkedSender: input.linkedSender }),
           ...(input.idleCompaction === undefined ? {} : { idleCompaction: input.idleCompaction }),
+          ...(input.taskContextRequest === undefined
+            ? {}
+            : { taskContextRequest: input.taskContextRequest }),
           id: input.messageId,
           threadId: input.command.threadId,
           runId: messageInput.runId,
@@ -8693,8 +8708,44 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       projection = applyToProjection(projection, event);
     }
     let modelSelection = command.modelSelection ?? projection.thread.modelSelection;
+    const isDirectHumanDispatch =
+      command.createdBy === "user" &&
+      (command.creationSource === "web" || command.creationSource === "mobile") &&
+      command.scheduledTaskId === undefined &&
+      command.senderThreadId === undefined &&
+      command.delegatedCompletion === undefined &&
+      command.notification === undefined &&
+      command.guestMessageId === undefined &&
+      command.context?.guest === undefined &&
+      command.manualContinuationOfRunId === undefined &&
+      command.restartContinuationOfRunId === undefined &&
+      command.usageLimitContinuationOfRunId === undefined &&
+      command.steerFollowUpOfRunId === undefined;
+    let taskContextRequest: OrchestrationV2TaskContextRequest | undefined =
+      command.steerFollowUpOfRunId === undefined
+        ? undefined
+        : projection.messages.find(
+            (candidate) =>
+              candidate.id === command.messageId &&
+              candidate.runId === command.steerFollowUpOfRunId,
+          )?.taskContextRequest;
+    const parsedTask = yield* resolveDirectHumanOneShotTaskCommand({
+      isDirectHuman: isDirectHumanDispatch,
+      text: command.text,
+      attachments: command.attachments,
+      providerInstanceId: modelSelection.instanceId,
+      thread: projection.thread,
+      providerRegistry,
+      projects,
+    });
+    if (parsedTask !== null) {
+      command = { ...command, text: parsedTask.text };
+      taskContextRequest = parsedTask.taskContextRequest;
+    }
+    const commandWithTaskContext =
+      taskContextRequest === undefined ? command : { ...command, taskContextRequest };
     // Native goal commands must not steer an existing turn.
-    const parsedGoalCommand = parseGoalCommand(command);
+    const parsedGoalCommand = parseGoalCommand(commandWithTaskContext);
     const goalCommand =
       parsedGoalCommand === null ||
       (yield* goalDriverFor(command, modelSelection.instanceId)) === undefined
@@ -8703,7 +8754,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     // A goal command keeps the run it was sent at; the goal handling below queues it.
     let dispatchMode =
       goalCommand === null
-        ? resolveMessageDispatch(projection, command)
+        ? taskContextRequest !== undefined
+          ? resolveMessageDispatchIntent(projection, command.dispatchMode, command.deliveryIntent)
+          : resolveMessageDispatch(projection, command)
         : resolveMessageDispatchIntent(projection, command.dispatchMode, command.deliveryIntent);
     if (dispatchMode.type === "steer_active" || dispatchMode.type === "restart_active") {
       const targetRunId = dispatchMode.targetRunId;
@@ -8825,7 +8878,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const schemaProblem =
       command.outputSchema === undefined
         ? null
-        : outputRequestProblem(command.outputSchema, command);
+        : outputRequestProblem(command.outputSchema, commandWithTaskContext);
     if (schemaProblem !== null) {
       return yield* new OrchestratorDispatchError({
         commandId: command.commandId,
@@ -9129,14 +9182,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               capabilities,
             })
             .pipe(mapDispatchError(command));
-          yield* ensureSteeringMessage(command, command);
+          yield* ensureSteeringMessage(command, commandWithTaskContext);
           steerWhenReadyRunId = target.id;
           dispatchMode = { type: "queue_after_active" };
         }
       }
     }
     if (dispatchMode.type === "steer_active" || dispatchMode.type === "restart_active") {
-      yield* ensureGoalCommandSupported(command, command, modelSelection.instanceId);
+      yield* ensureGoalCommandSupported(command, commandWithTaskContext, modelSelection.instanceId);
       yield* dispatchSteerIntoRun({
         command,
         events,
@@ -9162,6 +9215,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(command.senderThreadId === undefined ? {} : { senderThreadId: command.senderThreadId }),
         ...(command.linkedSender === undefined ? {} : { linkedSender: command.linkedSender }),
         ...(command.idleCompaction === undefined ? {} : { idleCompaction: command.idleCompaction }),
+        ...(taskContextRequest === undefined ? {} : { taskContextRequest }),
         forceRestart: dispatchMode.type === "restart_active",
       });
       return;
@@ -9239,7 +9293,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ? tail
         : projection.thread.modelSelection;
     }
-    yield* ensureGoalCommandSupported(command, command, modelSelection.instanceId);
+    yield* ensureGoalCommandSupported(command, commandWithTaskContext, modelSelection.instanceId);
     // Client messages resume held queues; server continuations and scheduled tasks do not.
     // Provider failure or usage limits re-hold the queue.
     const worktreeSetupUnresolved = worktreeSetupPending(projection);
@@ -9497,6 +9551,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(command.senderThreadId === undefined ? {} : { senderThreadId: command.senderThreadId }),
         ...(command.linkedSender === undefined ? {} : { linkedSender: command.linkedSender }),
         ...(command.idleCompaction === undefined ? {} : { idleCompaction: command.idleCompaction }),
+        ...(taskContextRequest === undefined ? {} : { taskContextRequest }),
         ...(followsThreadSelection ? { followsThreadSelection: true as const } : {}),
         id: command.messageId,
         threadId: command.threadId,
@@ -9919,6 +9974,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(command.senderThreadId === undefined ? {} : { senderThreadId: command.senderThreadId }),
         ...(command.linkedSender === undefined ? {} : { linkedSender: command.linkedSender }),
         ...(command.idleCompaction === undefined ? {} : { idleCompaction: command.idleCompaction }),
+        ...(taskContextRequest === undefined ? {} : { taskContextRequest }),
         ...(followsThreadSelection ? { followsThreadSelection: true as const } : {}),
         id: command.messageId,
         threadId: command.threadId,
@@ -11349,6 +11405,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }),
         runtimeMode: command.runtimeMode,
         interactionMode: command.interactionMode,
+        ...(command.role === undefined ? {} : { delegatedRole: command.role }),
         ...(command.workspaceStrategy === undefined ? {} : { branch: null, worktreePath: null }),
       };
       const task: OrchestrationV2Subagent = {
@@ -11365,6 +11422,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         nativeTaskRef: null,
         prompt: command.task,
         title: command.title ?? null,
+        ...(command.role === undefined ? {} : { role: command.role }),
         model: command.modelSelection.model,
         modelSelection: command.modelSelection,
         ...(command.completionWake === undefined ? {} : { completionWake: command.completionWake }),
@@ -12046,6 +12104,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         nativeTaskRef: null,
         prompt: command.task,
         title: command.title ?? null,
+        ...(command.role === undefined ? {} : { role: command.role }),
         model: command.modelSelection.model,
         modelSelection: command.modelSelection,
         ...(command.completionWake === undefined ? {} : { completionWake: command.completionWake }),
@@ -13879,7 +13938,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
     }
     // A steered command replaces the turn's task, so promoting one only moves it first.
-    const isCommand = goalCommand !== null || isSlashCommand(queuedMessage);
+    const isCommand =
+      queuedMessage.taskContextRequest === undefined &&
+      (goalCommand !== null || isSlashCommand(queuedMessage));
     // The agent would decline this steer and queue it again, so it runs next like a command.
     const needsOwnTurn =
       !isCommand && target !== undefined && isLiveRun(target)
@@ -14050,6 +14111,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ...(queuedMessage.idleCompaction === undefined
         ? {}
         : { idleCompaction: queuedMessage.idleCompaction }),
+      ...(queuedMessage.taskContextRequest === undefined
+        ? {}
+        : { taskContextRequest: queuedMessage.taskContextRequest }),
       forceRestart: false,
     });
   });
@@ -14314,18 +14378,37 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
     }
     const modelSelection = command.modelSelection ?? queuedRunModelSelection(projection, queuedRun);
-    yield* ensureGoalCommandSupported(
-      command,
-      { text: command.text, attachments: command.attachments ?? queuedMessage.attachments },
-      modelSelection.instanceId,
-    );
+    const nextAttachments = command.attachments ?? queuedMessage.attachments;
+    const parsedEditTask = yield* resolveDirectHumanOneShotTaskCommand({
+      isDirectHuman:
+        queuedMessage.createdBy === "user" &&
+        (queuedMessage.creationSource === "web" || queuedMessage.creationSource === "mobile") &&
+        queuedMessage.scheduledTaskId === undefined &&
+        queuedMessage.senderThreadId === undefined &&
+        queuedMessage.delegatedCompletion === undefined &&
+        queuedMessage.notification === undefined &&
+        queuedMessage.context?.guest === undefined,
+      text: command.text,
+      attachments: nextAttachments,
+      providerInstanceId: modelSelection.instanceId,
+      thread: projection.thread,
+      providerRegistry,
+      projects,
+    });
+    const editedText = parsedEditTask?.text ?? command.text;
+    const editedTaskContextRequest = parsedEditTask?.taskContextRequest;
+    const editedCheckMessage = {
+      text: editedText,
+      attachments: nextAttachments,
+      ...(editedTaskContextRequest === undefined
+        ? {}
+        : { taskContextRequest: editedTaskContextRequest }),
+    };
+    yield* ensureGoalCommandSupported(command, editedCheckMessage, modelSelection.instanceId);
     const editProblem =
       queuedRun.outputSchema === undefined
         ? null
-        : outputRequestProblem(queuedRun.outputSchema, {
-            text: command.text,
-            attachments: command.attachments ?? queuedMessage.attachments,
-          });
+        : outputRequestProblem(queuedRun.outputSchema, editedCheckMessage);
     if (editProblem !== null) {
       return yield* new OrchestratorDispatchError({
         commandId: command.commandId,
@@ -14345,10 +14428,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         : { ...queuedRun, modelSelection, providerInstanceId: modelSelection.instanceId };
     if (
       updatedRun.steerWhenReadyRunId !== undefined &&
-      (isSlashCommand({
-        text: command.text,
-        attachments: command.attachments ?? queuedMessage.attachments,
-      }) ||
+      ((editedTaskContextRequest === undefined &&
+        isSlashCommand({
+          text: editedText,
+          attachments: nextAttachments,
+        })) ||
         (yield* limitForbidsParkedSteer))
     ) {
       const { steerWhenReadyRunId: _, ...queued } = updatedRun;
@@ -14367,7 +14451,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
     const editedAttachments =
       command.attachments === undefined ? {} : { attachments: command.attachments };
-    const { followsThreadSelection: _followsThreadSelection, ...pinnedMessage } = queuedMessage;
+    const {
+      followsThreadSelection: _followsThreadSelection,
+      taskContextRequest: _previousTaskContextRequest,
+      ...pinnedMessage
+    } = queuedMessage;
+    const { taskContextRequest: _keptPreviousTaskContextRequest, ...unpinnedMessage } =
+      queuedMessage;
     yield* emitEvent({
       type: "message.updated",
       threadId: command.threadId,
@@ -14376,8 +14466,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       providerInstanceId: queuedRun.providerInstanceId,
       occurredAt: now,
       payload: withoutGuestAttribution({
-        ...(command.modelSelection === undefined ? queuedMessage : pinnedMessage),
-        text: command.text,
+        ...(command.modelSelection === undefined ? unpinnedMessage : pinnedMessage),
+        text: editedText,
+        ...(editedTaskContextRequest === undefined
+          ? {}
+          : { taskContextRequest: editedTaskContextRequest }),
         ...editedAttachments,
         ...(command.context ? { context: command.context } : {}),
         updatedAt: now,
@@ -14393,7 +14486,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         occurredAt: now,
         payload: withoutGuestAttribution({
           ...queuedTurnItem,
-          text: command.text,
+          text: editedText,
           ...editedAttachments,
           ...(command.context ? { context: command.context } : {}),
           updatedAt: now,

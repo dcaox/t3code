@@ -118,6 +118,8 @@ export const ProviderAdapterTurnMessage = Schema.Struct({
   creationSource: OrchestrationV2ConversationMessage.fields.creationSource,
   scheduledTaskId: OrchestrationV2ConversationMessage.fields.scheduledTaskId,
   senderThreadId: OrchestrationV2ConversationMessage.fields.senderThreadId,
+  delegatedCompletion: Schema.optional(Schema.Boolean),
+  taskContextRequest: OrchestrationV2ConversationMessage.fields.taskContextRequest,
   /** Pending steers included in this prompt, in delivery order. */
   carriedSteerMessageIds: Schema.optional(Schema.Array(MessageId)),
 });
@@ -665,6 +667,14 @@ export interface ProviderAdapterTurnInput {
   readonly appContext?: ReadonlyArray<{
     readonly key: string;
     readonly text: string;
+    /**
+     * - `"anchor"`: persistent server-generated task anchor (`t3_current_task_*`), deduplicated
+     *   across unchanged turns and restored after compaction.
+     * - `"current"`: transient per-turn signal delivered on this turn only and never cached or
+     *   replayed after compaction.
+     * - `undefined`: ordinary MCP app note; deduplicated and compaction-restorable.
+     */
+    readonly delivery?: "current" | "anchor";
     /** ISO time the note was last set, so a resent note reads as earlier state, not news. */
     readonly updatedAt?: string;
   }>;
