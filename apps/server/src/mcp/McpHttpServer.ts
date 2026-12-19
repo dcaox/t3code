@@ -45,6 +45,11 @@ import * as HtmlRender from "../htmlRender/HtmlRender.ts";
 import * as MilestoneEvents from "../milestones/MilestoneEvents.ts";
 import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import {
+  addAdvertisedMcpTool,
+  formatDelegateTaskDescription,
+  refreshDelegateTaskDescriptions,
+} from "./delegatePromptHooks.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import * as PullRequestWatchService from "../pullRequest/PullRequestWatchService.ts";
@@ -500,6 +505,7 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
     const admitted = yield* authenticateRequest(request);
     if (HttpServerResponse.isHttpServerResponse(admitted)) return admitted;
     if (yield* isUndefinedNotification(request)) return HttpServerResponse.empty({ status: 202 });
+    yield* refreshDelegateTaskDescriptions;
     const linkExpiresAt = admitted.client?.linkExpiresAt;
     return yield* httpEffect.pipe(
       Effect.provideService(McpInvocationContext.McpInvocationContext, admitted),
@@ -1515,6 +1521,8 @@ const withClientInput = Effect.fn("McpHttpServer.withClientInput")(function* <A,
   return yield* registration.pipe(Effect.provideService(McpServer.McpServer, askingServer));
 });
 
+export { formatDelegateTaskDescription };
+
 /** `McpServer.registerToolkit` advertises the full codec schema; agents get the compact one. */
 const withAdvertisedSchemas = Effect.fn("McpHttpServer.withAdvertisedSchemas")(function* <
   Tools extends Record<string, Tool.Any>,
@@ -1523,22 +1531,19 @@ const withAdvertisedSchemas = Effect.fn("McpHttpServer.withAdvertisedSchemas")(f
   R,
 >(toolkit: Toolkit.Toolkit<Tools>, registration: Effect.Effect<A, E, R>) {
   const server = yield* McpServer.McpServer;
+  const registrationScope = yield* Effect.scope;
   const tools: Record<string, Tool.Any> = toolkit.tools;
   const advertisingServer = McpServer.McpServer.of({
     ...server,
-    addTool: Effect.fn("McpServer.addTool", { attributes: routineSpan })(function (options) {
+    addTool: Effect.fn("McpServer.addTool", { attributes: routineSpan })(function* (options) {
       const tool = tools[options.tool.name];
-      return server.addTool(
-        tool === undefined
-          ? options
-          : {
-              ...options,
-              tool: new McpSchema.Tool({
-                ...options.tool,
-                inputSchema: advertisedJsonSchema(tool),
-              }),
-            },
-      );
+      if (tool === undefined) return yield* server.addTool(options);
+      return yield* addAdvertisedMcpTool({
+        server,
+        registrationScope,
+        options,
+        inputSchema: advertisedJsonSchema(tool),
+      });
     }),
   });
   return yield* registration.pipe(Effect.provideService(McpServer.McpServer, advertisingServer));

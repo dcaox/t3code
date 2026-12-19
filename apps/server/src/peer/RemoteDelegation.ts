@@ -46,6 +46,7 @@ import {
   withoutAgentModePicks,
 } from "../mcp/delegatedTaskModes.ts";
 import { followUpOwnerRun } from "../orchestration-v2/CommandPolicy.ts";
+import { prepareRemoteFollowUpPrompt } from "../mcp/delegatePromptHooks.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -104,6 +105,11 @@ export class RemoteDelegation extends Context.Service<
         };
       },
     ) => Effect.Effect<{ readonly taskId: NodeId }, OrchestratorMcpFailure>;
+    readonly prepareFollowUp: (
+      scope: McpInvocationContext.McpInvocationScope,
+      environmentId: EnvironmentId,
+      request: OrchestratorMcpThreadSendInput,
+    ) => Effect.Effect<OrchestratorMcpThreadSendInput>;
     /**
      * A `t3_thread_send` there that started or queued a run on the thread of
      * one of this thread's tasks that has its result: like a follow-up to a
@@ -422,6 +428,7 @@ const make = Effect.gen(function* () {
           parentNodeId,
           task,
           ...(input.title === undefined ? {} : { title: input.title }),
+          ...(input.role === undefined ? {} : { role: input.role }),
           // The driver runs there; this side only labels the task with it.
           driver: ProviderDriverKind.make("remote"),
           modelSelection: launched.modelSelection,
@@ -477,6 +484,21 @@ const make = Effect.gen(function* () {
     },
   );
 
+  const prepareFollowUp: RemoteDelegation["Service"]["prepareFollowUp"] = Effect.fn(
+    "RemoteDelegation.prepareFollowUp",
+  )(function* (scope, environmentId, request) {
+    if (scope.thread === undefined) return request;
+    const parent = yield* threads
+      .getThreadRecords(scope.thread.threadId, ["subagents"])
+      .pipe(Effect.orElseSucceed(() => undefined));
+    const matched = parent?.subagents.find(
+      (task) =>
+        task.remoteChild?.environmentId === environmentId &&
+        task.remoteChild.threadId === request.threadId,
+    );
+    return matched === undefined ? request : prepareRemoteFollowUpPrompt(request, matched.role);
+  });
+
   const followUp: RemoteDelegation["Service"]["followUp"] = Effect.fn("RemoteDelegation.followUp")(
     function* (scope, environmentId, request, sent) {
       // A steer joins a run that is already some task's, or no one's.
@@ -512,6 +534,7 @@ const make = Effect.gen(function* () {
           parentNodeId: parentRun.rootNodeId,
           task: request.message,
           ...(finished.title === null ? {} : { title: finished.title }),
+          ...(finished.role === undefined ? {} : { role: finished.role }),
           driver: finished.driver,
           modelSelection: { instanceId: finished.providerInstanceId, model: finished.model },
           remoteChild: {
@@ -1279,7 +1302,7 @@ const make = Effect.gen(function* () {
       }).pipe(Effect.ignoreCause({ log: true })),
     );
 
-  return RemoteDelegation.of({ delegate, followUp, cancel, runStatus, start });
+  return RemoteDelegation.of({ delegate, prepareFollowUp, followUp, cancel, runStatus, start });
 });
 
 /** A defect, logged, as a failure, so a retry covers it. */

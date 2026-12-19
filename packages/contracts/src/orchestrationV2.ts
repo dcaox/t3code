@@ -594,6 +594,23 @@ export const sameThreadGroup = (
   b: ThreadGroup | null | undefined,
 ) => a?.id === b?.id && a?.name === b?.name && iconKey(a?.icon) === iconKey(b?.icon);
 
+export const OrchestrationV2DelegatedTaskRole = Schema.Literals([
+  "implementation",
+  "research",
+  "review",
+  "design",
+  "test",
+  "general",
+]);
+export type OrchestrationV2DelegatedTaskRole = typeof OrchestrationV2DelegatedTaskRole.Type;
+
+/** Trusted host-attached metadata for a one-shot `/task` (or `/t3-task`) request. */
+export const OrchestrationV2TaskContextRequest = Schema.Struct({
+  mode: Schema.Literal("once"),
+  action: Schema.Literals(["inspect", "prompt"]),
+});
+export type OrchestrationV2TaskContextRequest = typeof OrchestrationV2TaskContextRequest.Type;
+
 export const OrchestrationV2AppThread = Schema.Struct({
   ...OrchestrationV2CreationFields,
   id: ThreadId,
@@ -614,6 +631,8 @@ export const OrchestrationV2AppThread = Schema.Struct({
   historyOrigin: Schema.optional(OrchestrationV2ThreadHistoryOrigin),
   linkOrigin: Schema.optional(OrchestrationV2LinkOrigin),
   delegatedFrom: Schema.optional(OrchestrationV2DelegatedFrom),
+  /** Formal delegated role assigned by the host when spawned via `delegated_task.request`. */
+  delegatedRole: Schema.optional(OrchestrationV2DelegatedTaskRole),
   workflowRun: Schema.optional(OrchestrationV2WorkflowOrigin),
   handoff: Schema.optional(OrchestrationV2ThreadHandoff),
   /** Local branches from a previous move. The original child threads stay on the source. */
@@ -741,11 +760,13 @@ interface CompactionMessageFields {
   readonly createdBy?: OrchestrationV2Actor | undefined;
   readonly creationSource?: OrchestrationV2CreationSource | undefined;
   readonly idleCompaction?: OrchestrationV2IdleCompaction | undefined;
+  readonly taskContextRequest?: OrchestrationV2TaskContextRequest | undefined;
 }
 
 /** A prompt that only asks the provider to compact, so its turn is the compaction itself. */
 export function isCompactionCommandMessage(message: CompactionMessageFields): boolean {
   return (
+    message.taskContextRequest === undefined &&
     message.role === "user" &&
     message.text.trim().toLowerCase() === IDLE_COMPACTION_TEXT &&
     (message.attachments?.length ?? 0) === 0
@@ -791,12 +812,15 @@ export type OrchestrationV2GoalCommand =
   | { readonly type: "resume" }
   | { readonly type: "set"; readonly objective: string };
 
-/** Reads a `/goal` control message. Messages with attachments are ordinary prompts. */
+/** Reads a `/goal` control message. Messages with attachments or one-shot `/task` context are ordinary prompts. */
 export function parseGoalCommand(message: {
   readonly text: string;
   readonly attachments?: ReadonlyArray<unknown> | undefined;
+  readonly taskContextRequest?: OrchestrationV2TaskContextRequest | undefined;
 }): OrchestrationV2GoalCommand | null {
-  if ((message.attachments?.length ?? 0) > 0) return null;
+  if (message.taskContextRequest !== undefined || (message.attachments?.length ?? 0) > 0) {
+    return null;
+  }
   const match = /^\/goal(?:\s+([\s\S]*))?$/u.exec(message.text.trim());
   if (match === null) return null;
   const argument = (match[1] ?? "").trim();
@@ -1181,6 +1205,7 @@ export const OrchestrationV2Subagent = Schema.Struct({
   nativeTaskRef: Schema.NullOr(OrchestrationV2ProviderRef),
   prompt: Schema.String,
   title: Schema.NullOr(Schema.String),
+  role: Schema.optional(OrchestrationV2DelegatedTaskRole),
   model: Schema.NullOr(Schema.String),
   modelSelection: Schema.optional(ModelSelection),
   executedModel: Schema.optional(Schema.String),
@@ -1723,6 +1748,8 @@ export const OrchestrationV2ConversationMessage = Schema.Struct({
   senderThreadId: Schema.optional(ThreadId),
   linkedSender: Schema.optional(OrchestrationV2LinkedSender),
   idleCompaction: Schema.optional(OrchestrationV2IdleCompaction),
+  /** Trusted server-side metadata attached by Orchestrator when stripping `/task` or `/t3-task`. */
+  taskContextRequest: Schema.optional(OrchestrationV2TaskContextRequest),
   /**
    * The message is the script a provider-native workflow run executes, not prose. Clients show
    * the workflow's opening instead and keep the script behind a disclosure.
@@ -4066,6 +4093,7 @@ export const OrchestrationV2Command = Schema.Union([
     parentNodeId: NodeId,
     task: TrimmedNonEmptyString,
     title: Schema.optional(TrimmedNonEmptyString),
+    role: Schema.optional(OrchestrationV2DelegatedTaskRole),
     modelSelection: ModelSelection,
     runtimeMode: RuntimeMode,
     interactionMode: ProviderInteractionMode,
@@ -4254,6 +4282,7 @@ const OrchestrationV2InternalCommand = Schema.Union([
     parentNodeId: NodeId,
     task: TrimmedNonEmptyString,
     title: Schema.optional(TrimmedNonEmptyString),
+    role: Schema.optional(OrchestrationV2DelegatedTaskRole),
     driver: ProviderDriverKind,
     modelSelection: ModelSelection,
     remoteChild: OrchestrationV2RemoteTaskChild,

@@ -53,6 +53,8 @@ import * as ProviderRegistryMock from "../provider/testUtils/providerRegistryMoc
 import * as ServerSettings from "../serverSettings.ts";
 import * as McpHttpServer from "./McpHttpServer.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
+import { subagentThreadTitle } from "@t3tools/provider-core/server/subagentProjection";
+import { taskPrompt } from "./delegatedTaskModes.ts";
 
 /** A task delegated here always has a local child thread. */
 const localChild = (childThreadId: ThreadId | null): ThreadId => {
@@ -96,10 +98,17 @@ const readDelegatedTaskStatusTranscript = Effect.fn("readDelegatedTaskStatusTran
   function* (followupResult: string) {
     const fs = yield* FileSystem.FileSystem;
     const text = yield* fs.readFileString(NodeURL.fileURLToPath(delegatedTaskStatusTranscriptFile));
+    const expectedDelegatedPrompt = taskPrompt({ task: delegatedPrompt });
+    const expectedChildTitle = subagentThreadTitle({
+      parentTitle: "MCP replay parent",
+      prompt: expectedDelegatedPrompt,
+      ordinal: 1,
+    });
     // The recording names the parent, then the child, after the fixture's titles; this test's differ.
-    const threadNames = ["MCP replay parent", delegatedPrompt];
+    const threadNames = ["MCP replay parent", expectedChildTitle];
     const transcript = yield* decodeProviderReplayNdjson(
       text
+        .replaceAll(delegatedPrompt, JSON.stringify(expectedDelegatedPrompt).slice(1, -1))
         .replaceAll(queuedFollowupResult, followupResult)
         .replace(
           /"name":"Replay fixture: delegated_task_status"/g,

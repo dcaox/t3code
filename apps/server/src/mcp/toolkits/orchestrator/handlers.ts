@@ -218,22 +218,30 @@ const handlers = {
         return yield* service.update(scope, input);
       }),
   ),
-  t3_thread_send: McpToolAccess.afterForwarding(
-    McpToolAccess.writesThreads(
-      (input) => [input.threadId],
-      (input) =>
+  t3_thread_send: McpToolAccess.beforeForwarding(
+    McpToolAccess.afterForwarding(
+      McpToolAccess.writesThreads(
+        (input) => [input.threadId],
+        (input) =>
+          Effect.gen(function* () {
+            const scope = yield* McpInvocationContext.McpInvocationContext;
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            return yield* service.sendToThread(scope, input);
+          }),
+      ),
+      // There the thread's parent is here, so only this side can make a follow-up a task.
+      (input, environmentId, sent) =>
         Effect.gen(function* () {
           const scope = yield* McpInvocationContext.McpInvocationContext;
-          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-          return yield* service.sendToThread(scope, input);
+          const remote = yield* RemoteDelegation.RemoteDelegation;
+          return yield* remote.followUp(scope, environmentId, input, sent);
         }),
     ),
-    // There the thread's parent is here, so only this side can make a follow-up a task.
-    (input, environmentId, sent) =>
+    (input, environmentId) =>
       Effect.gen(function* () {
         const scope = yield* McpInvocationContext.McpInvocationContext;
         const remote = yield* RemoteDelegation.RemoteDelegation;
-        return yield* remote.followUp(scope, environmentId, input, sent);
+        return yield* remote.prepareFollowUp(scope, environmentId, input);
       }),
   ),
   t3_thread_wait: McpToolAccess.reads((input) =>

@@ -64,6 +64,10 @@ import {
   OrchestratorDispatchError,
   OrchestratorThreadMovedError,
 } from "../orchestration-v2/Orchestrator.ts";
+import {
+  resolveScheduledTaskPrompt,
+  shouldLogRuntimePromptWarning,
+} from "../orchestration-v2/RuntimePrompts.ts";
 import { userFacingDispatchErrorMessage } from "../orchestration-v2/UserFacingErrors.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
@@ -1500,6 +1504,33 @@ export const layer = Layer.effect(
           if (reason !== null) return yield* new WebhookDeliverySkipped({ reason });
         }
 
+        // Resolve runtime-prompts.md slot markers live at wakeup time (only for non-webhook prompts).
+        let resolvedPromptText: string | undefined;
+        if (webhook === undefined) {
+          const resolved = yield* Effect.promise(() => resolveScheduledTaskPrompt(active.prompt));
+          if (resolved.matched) {
+            if (shouldLogRuntimePromptWarning(resolved.path, resolved.warning)) {
+              yield* Effect.logWarning(resolved.warning);
+            }
+            if (resolved.disabled) {
+              if (trigger === "scheduled") {
+                yield* rescheduleMissedRun(
+                  active,
+                  yield* localNow,
+                  `runtime prompt slot "${resolved.slot}" disabled`,
+                );
+              } else {
+                yield* Effect.logInfo("Skipping manual scheduled task run: slot disabled", {
+                  taskId: active.id,
+                  slot: resolved.slot,
+                });
+              }
+              return { task: active, threadId: null, dispatchFailed: false };
+            }
+          }
+          resolvedPromptText = resolved.prompt;
+        }
+
         if (webhook === undefined) yield* markRunning(active.id, startedAtIso);
         else
           yield* sql
@@ -1524,7 +1555,7 @@ export const layer = Layer.effect(
             : `${active.id}:webhook:${webhook.deliveryId}`;
         const commandId = CommandId.make(`scheduled-task:${fireKey}`);
         const messageId = MessageId.make(`scheduled-task-message:${fireKey}`);
-        const prompt = webhook?.prompt ?? active.prompt;
+        const prompt = webhook?.prompt ?? resolvedPromptText ?? active.prompt;
         const threadMode = scheduledTaskThreadMode(active);
 
         const boundThreadId = active.threadId === null ? null : ThreadId.make(active.threadId);

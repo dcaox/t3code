@@ -126,6 +126,11 @@ import {
   runOutcome,
 } from "../orchestration-v2/RestartBackgroundNote.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import { resolveRuntimePromptSlotSync } from "../orchestration-v2/RuntimePrompts.ts";
+import {
+  applyPersonalCodexAstraDefault,
+  sanitizeInheritedCodexAstraOptions,
+} from "./delegatePromptHooks.ts";
 import { placeholderThreadTitle } from "../orchestration-v2/placeholderThreadTitle.ts";
 import { firstLineTitle } from "./firstLineTitle.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
@@ -2109,16 +2114,22 @@ const make = Effect.gen(function* () {
       });
     }
 
+    const canonicalModelSlug = advertised?.slug ?? model;
     const inheritsOptions =
       instanceId === inheritedSelection.instanceId &&
-      (advertised?.slug ?? model) ===
+      canonicalModelSlug ===
         (advertisedModel(provider, inheritedSelection.model)?.slug ?? inheritedSelection.model);
-    let options = inheritsOptions
-      ? knownOptions(
-          withLegacyUltracodeEffort(descriptors, inheritedSelection.options),
-          descriptors,
-        )
-      : undefined;
+    let options = sanitizeInheritedCodexAstraOptions({
+      driver: provider.driver,
+      canonicalModelSlug,
+      options: inheritsOptions
+        ? knownOptions(
+            withLegacyUltracodeEffort(descriptors, inheritedSelection.options),
+            descriptors,
+          )
+        : undefined,
+      descriptors,
+    });
     if (requestedOptions !== undefined || antigravityTarget !== undefined) {
       const selections = new Map(
         (requestedOptions?.length === 0 ? [] : (options ?? [])).map((selection) => [
@@ -2134,6 +2145,13 @@ const make = Effect.gen(function* () {
       }
       options = [...selections.values()];
     }
+    options = applyPersonalCodexAstraDefault({
+      driver: provider.driver,
+      canonicalModelSlug,
+      options,
+      requestedOptions,
+      descriptors,
+    });
     return {
       modelSelection: { instanceId, model, ...(options === undefined ? {} : { options }) },
       supportedRuntimeModes: provider.supportedRuntimeModes,
@@ -3325,6 +3343,10 @@ const make = Effect.gen(function* () {
           scheduledTasks: true,
           maxBatchThreads: 20,
         },
+        ...(() => {
+          const guidance = resolveRuntimePromptSlotSync("delegate_sender").text;
+          return guidance === undefined ? {} : { delegationGuidance: guidance };
+        })(),
       };
     }),
     delegateTask: Effect.fn("OrchestratorMcpService.delegateTask")(function* (callerScope, input) {
@@ -3495,6 +3517,7 @@ const make = Effect.gen(function* () {
               parentNodeId,
               task: taskPrompt(input),
               ...(title === undefined ? {} : { title }),
+              ...(input.role === undefined ? {} : { role: input.role }),
               modelSelection: target.modelSelection,
               runtimeMode,
               interactionMode,

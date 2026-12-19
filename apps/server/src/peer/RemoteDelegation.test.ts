@@ -1,4 +1,6 @@
 import * as DocumentText from "../provider/DocumentText.ts";
+import { taskPrompt } from "../mcp/delegatedTaskModes.ts";
+import { resolveRuntimePromptSlotSync } from "../orchestration-v2/RuntimePrompts.ts";
 import { NodeHttpServer } from "@effect/platform-node";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -1569,9 +1571,9 @@ it.effect("a task's result is its own run's whole last reply, not a later run's"
       });
       expect(result.isError, JSON.stringify(result.content)).toBe(false);
       const { taskId } = result.structuredContent as { taskId: NodeId };
-      // The role reaches the thread there, as it does a child here.
+      // The role reaches the thread there, as it does a child here (hot-reloaded review_init).
       expect(yield* Ref.get(thread.message)).toBe(
-        "Act as the review sub-agent for this task.\n\nReview the diff.",
+        taskPrompt({ task: "Review the diff.", role: "review" }),
       );
 
       // A reply longer than one read, then a later run's reply on the same thread.
@@ -2092,7 +2094,12 @@ it.effect("stopping the parent stops follow-up work on a task there that has its
       });
       expect(sent.isError, JSON.stringify(sent.content)).toBe(false);
       const followUpId = (sent.structuredContent as { taskId: NodeId }).taskId;
-      expect(yield* Ref.get(thread.sent)).toEqual(["Now run the slow suite too."]);
+      const writerRevision = resolveRuntimePromptSlotSync("writer_revision").text;
+      expect(yield* Ref.get(thread.sent)).toEqual([
+        writerRevision === undefined
+          ? "Now run the slow suite too."
+          : `${writerRevision}\n\nNow run the slow suite too.`,
+      ]);
       expect(yield* Ref.get(thread.interrupted)).toBe(0);
 
       yield* a.threads.stopDelegatedTasks({
