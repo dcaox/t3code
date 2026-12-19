@@ -1038,7 +1038,6 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapter.buildCodexTurnS
         { kind: "untrusted" as const, value: entry.text },
       ]),
     );
-    const turnInputItems = withTransientCodexAppContext(input.codexInput, input.appContext);
     const t3Context =
       input.hasT3Mcp === true
         ? buildCodexAdditionalContext(
@@ -1069,7 +1068,7 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapter.buildCodexTurnS
         : { ...t3Context, ...workspaceContext, ...appContext };
     return yield* decodeCodexTurnStartParams({
       threadId: input.nativeThreadId,
-      input: turnInputItems,
+      input: input.codexInput,
       ...(additionalContext ? { additionalContext } : {}),
       cwd: input.runtimePolicy.cwd,
       model: input.modelSelection.model,

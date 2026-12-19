@@ -452,4 +452,235 @@ describe("AntigravityDcaoEnhancements", () => {
         assert.equal(promptAttempts, 6);
       }).pipe(Effect.provide(layerSession)),
   );
+
+  it.live(
+    "preserves persistent appContext (and excludes delivery='current') when SQLite step_type=23 compaction is immediately followed by process crash and reconnect",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const selfInvocation = yield* resolveSelfInvocation();
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-compact-crash-" });
+        const profile = path.join(dir, "profile");
+        const dbPath = path.join(profile, "antigravity-acp", "conversations", `${SESSION_ID}.db`);
+        yield* fs.makeDirectory(path.dirname(dbPath), { recursive: true });
+        appendNativeSteps(dbPath, [
+          [0, USER_INPUT_STEP, STATUS_DONE],
+          [1, PLANNER_RESPONSE_STEP, STATUS_DONE],
+        ]);
+
+        const prompts: Array<string> = [];
+        let runtimeCount = 0;
+        const instanceId = ProviderInstanceId.make("antigravity-compact-crash");
+        const adapter = yield* makeAcpAdapter({
+          instanceId,
+          selfInvocation,
+          flavor: {
+            ...makeAntigravityAcpAdapterFlavor({
+              instanceId,
+              profileDirectory: profile,
+              selfInvocation,
+              defaultModel: Effect.succeed("gemini-4-neon"),
+              withProcess: (_close, effect) => effect,
+              random: yield* SecureRandom.SecureRandom,
+              fileSystem: fs,
+              path,
+              host: yield* ProviderHost.ProviderHost,
+              makeRuntime: (runtimeInput) =>
+                Effect.gen(function* () {
+                  runtimeCount += 1;
+                  const currentRuntime = runtimeCount;
+                  const fake = yield* makeFakeAcpRuntime({
+                    initializeResult: agyInit(),
+                    sessionId: SESSION_ID,
+                    configOptions: agyConfigOptions(),
+                    modes: agyModes(),
+                    models: agyModels(),
+                    onPrompt: (request, _opts, controller) =>
+                      Effect.gen(function* () {
+                        const text = request.prompt
+                          .map((part) => (part.type === "text" ? part.text : ""))
+                          .join("\n");
+                        prompts.push(text);
+                        if (prompts.length === 1) {
+                          yield* controller.emitSessionUpdate(AGY_USAGE);
+                          yield* controller.emitSessionUpdate({
+                            sessionUpdate: "agent_message_chunk",
+                            content: { type: "text", text: "Turn 1 reply" },
+                          });
+                          return END_TURN;
+                        }
+                        if (prompts.length === 2 && currentRuntime === 1) {
+                          // Compaction checkpoint lands mid-turn right before the process exits!
+                          appendNativeSteps(dbPath, [
+                            [2, CHECKPOINT_STEP, STATUS_DONE],
+                            [3, PLANNER_RESPONSE_STEP, STATUS_DONE],
+                          ]);
+                          yield* controller.terminate(acpTransportError("process exited"));
+                          return yield* Effect.fail(acpTransportError("process exited"));
+                        }
+                        yield* controller.emitSessionUpdate(AGY_USAGE);
+                        yield* controller.emitSessionUpdate({
+                          sessionUpdate: "agent_message_chunk",
+                          content: { type: "text", text: "Recovered after compaction crash" },
+                        });
+                        return END_TURN;
+                      }),
+                  });
+                  yield* Effect.addFinalizer(() => fake.controller.close());
+                  return fake.attach(runtimeInput);
+                }),
+            }),
+            autoRetryDelaysMs: [0],
+          },
+        });
+
+        const threadId = ThreadId.make("thread-agy-compact-crash");
+        const modelSelection: ModelSelection = { instanceId, model: "gemini-4-neon" };
+        const harness = yield* AdapterHarness.open(adapter, {
+          threadId,
+          providerSessionId: ProviderSessionId.make("provider-session-agy-compact-crash"),
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: dir,
+        });
+        const thread = yield* harness.ensureThread();
+
+        // Turn 1 establishes persistent anchor + one-shot signal
+        yield* thread.turn("Turn 1 setup", {
+          appContext: [
+            { key: "t3_current_task_0", text: "ANCHOR_BEFORE_CRASH", delivery: "anchor" },
+            { key: "t3_task_signal", text: "TRANSIENT_SIGNAL", delivery: "current" },
+          ],
+        });
+        assert.include(prompts[0] ?? "", "ANCHOR_BEFORE_CRASH");
+
+        // Turn 2 triggers step_type=23 compaction + immediate crash -> reconnect recovery prompt
+        // MUST re-inject ANCHOR_BEFORE_CRASH and MUST NOT replay TRANSIENT_SIGNAL / HUMAN_CUE.
+        const turn2 = yield* thread.turn("Turn 2 compact then crash", {
+          appContext: [
+            { key: "t3_current_task_0", text: "ANCHOR_BEFORE_CRASH", delivery: "anchor" },
+            { key: "t3_human_turn", text: "HUMAN_CUE", delivery: "current" },
+          ],
+        });
+        assert.equal(turn2.terminal.status, "completed");
+        assert.equal(runtimeCount, 2);
+        assert.equal(prompts.length, 3);
+        const recoveryPrompt = prompts[2] ?? "";
+        assert.include(recoveryPrompt, "ANCHOR_BEFORE_CRASH");
+        assert.notInclude(recoveryPrompt, "TRANSIENT_SIGNAL");
+        assert.notInclude(recoveryPrompt, "HUMAN_CUE");
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect(
+    "replays original user prompt when ACP rejects pre-enqueue (enqueued=false), and sends recovery prompt when crash occurs post-enqueue (enqueued=true)",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const selfInvocation = yield* resolveSelfInvocation();
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-acp-enqueued-" });
+        const instanceId = ProviderInstanceId.make("acp-enqueued-test");
+        const receivedPrompts: Array<string> = [];
+        let runtimeCount = 0;
+        let attempt = 0;
+
+        const adapter = yield* makeAcpAdapter({
+          instanceId,
+          selfInvocation,
+          flavor: {
+            ...makeAntigravityAcpAdapterFlavor({
+              instanceId,
+              selfInvocation,
+              defaultModel: Effect.succeed("gemini-4-neon"),
+              withProcess: (_close, effect) => effect,
+              random: yield* SecureRandom.SecureRandom,
+              fileSystem: fs,
+              path,
+              host: yield* ProviderHost.ProviderHost,
+              makeRuntime: (runtimeInput) =>
+                Effect.gen(function* () {
+                  runtimeCount += 1;
+                  const fake = yield* makeFakeAcpRuntime({
+                    initializeResult: agyInit(),
+                    sessionId: SESSION_ID,
+                    configOptions: agyConfigOptions(),
+                    modes: agyModes(),
+                    models: agyModels(),
+                    onPrompt: (request, promptOptions, controller) =>
+                      Effect.gen(function* () {
+                        attempt += 1;
+                        const text = request.prompt
+                          .map((part) => (part.type === "text" ? part.text : ""))
+                          .join("\n");
+                        receivedPrompts.push(text);
+                        if (attempt === 1) {
+                          // Pre-enqueue rejection: protocol closed before queueing the message
+                          if (promptOptions?.enqueued !== undefined) {
+                            yield* Deferred.succeed(promptOptions.enqueued, false);
+                          }
+                          yield* controller.terminate(acpTransportError("Output queue closed"));
+                          return yield* Effect.fail(acpTransportError("Output queue closed"));
+                        }
+                        if (attempt === 2) {
+                          yield* controller.emitSessionUpdate(AGY_USAGE);
+                          yield* controller.emitSessionUpdate({
+                            sessionUpdate: "agent_message_chunk",
+                            content: { type: "text", text: "Replayed original turn" },
+                          });
+                          return END_TURN;
+                        }
+                        if (attempt === 3) {
+                          // Post-enqueue crash: message was queued on wire before process exited
+                          if (promptOptions?.enqueued !== undefined) {
+                            yield* Deferred.succeed(promptOptions.enqueued, true);
+                          }
+                          yield* controller.terminate(acpTransportError("process exited"));
+                          return yield* Effect.fail(acpTransportError("process exited"));
+                        }
+                        yield* controller.emitSessionUpdate(AGY_USAGE);
+                        yield* controller.emitSessionUpdate({
+                          sessionUpdate: "agent_message_chunk",
+                          content: { type: "text", text: "Continued post-enqueue turn" },
+                        });
+                        return END_TURN;
+                      }),
+                  });
+                  yield* Effect.addFinalizer(() => fake.controller.close());
+                  return fake.attach(runtimeInput);
+                }),
+            }),
+            autoRetryDelaysMs: [0],
+          },
+        });
+
+        const threadId = ThreadId.make("thread-acp-enqueued");
+        const modelSelection: ModelSelection = { instanceId, model: "gemini-4-neon" };
+        const harness = yield* AdapterHarness.open(adapter, {
+          threadId,
+          providerSessionId: ProviderSessionId.make("provider-session-acp-enqueued"),
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: dir,
+        });
+        const thread = yield* harness.ensureThread();
+
+        // Turn 1: pre-enqueue failure -> MUST replay exact original user request verbatim
+        const turn1 = yield* thread.turn("ORIGINAL_PRE_ENQUEUE_REQUEST");
+        assert.equal(turn1.terminal.status, "completed");
+        assert.equal(runtimeCount, 2);
+        assert.include(receivedPrompts[1] ?? "", "ORIGINAL_PRE_ENQUEUE_REQUEST");
+        assert.notInclude(receivedPrompts[1] ?? "", "interrupted by a transient error");
+
+        // Turn 2: post-enqueue crash -> MUST NOT replay original user request blindly; sends recovery prompt
+        const turn2 = yield* thread.turn("POST_ENQUEUE_SIDE_EFFECT_REQUEST");
+        assert.equal(turn2.terminal.status, "completed");
+        assert.equal(runtimeCount, 3);
+        assert.include(receivedPrompts[3] ?? "", "interrupted by a transient error");
+        assert.notInclude(receivedPrompts[3] ?? "", "POST_ENQUEUE_SIDE_EFFECT_REQUEST");
+      }).pipe(Effect.provide(layerSession)),
+  );
 });

@@ -3517,9 +3517,9 @@ export const layer: Layer.Layer<
             ? {}
             : { senderThreadId: message.senderThreadId }),
           ...(message.delegatedCompletion === undefined ? {} : { delegatedCompletion: true }),
-          ...(message.taskContextRequest === undefined
+          ...(providerMessage.taskContextRequest === undefined
             ? {}
-            : { taskContextRequest: message.taskContextRequest }),
+            : { taskContextRequest: providerMessage.taskContextRequest }),
         },
         modelSelection: run.modelSelection,
         runtimePolicy: resolvedRuntimePolicy,

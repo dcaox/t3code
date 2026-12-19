@@ -1106,6 +1106,7 @@ export class AcpSessionRuntime extends Context.Service<
       payload: Omit<EffectAcpSchema.PromptRequest, "sessionId">,
       options?: {
         readonly dispatched?: Deferred.Deferred<void>;
+        readonly enqueued?: Deferred.Deferred<boolean>;
         readonly released?: Deferred.Deferred<void>;
       },
     ) => Effect.Effect<EffectAcpSchema.PromptResponse, EffectAcpErrors.AcpError>;
@@ -2853,12 +2854,20 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
                 const fiber = yield* runLoggedRequest(
                   "session/prompt",
                   requestPayload,
-                  acp.agent
-                    .prompt(requestPayload)
-                    .pipe(
-                      Effect.provideService(EffectAcpProtocol.AcpOutgoingQueued, queued),
-                      Effect.ensuring(Deferred.succeed(queued, undefined)),
+                  acp.agent.prompt(requestPayload).pipe(
+                    Effect.provideService(EffectAcpProtocol.AcpOutgoingQueued, queued),
+                    Effect.ensuring(
+                      Effect.gen(function* () {
+                        if (promptOptions?.enqueued !== undefined) {
+                          yield* Deferred.succeed(
+                            promptOptions.enqueued,
+                            yield* Deferred.isDone(queued),
+                          );
+                        }
+                        yield* Deferred.succeed(queued, undefined);
+                      }),
                     ),
+                  ),
                 ).pipe(Effect.forkIn(runtimeScope));
                 const active = { fiber, completed, queued } satisfies AcpActivePrompt;
                 yield* Ref.set(activePromptRef, Option.some(active));

@@ -17620,7 +17620,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           providerTurnAttemptIds: [childRun, ...reportRuns].flatMap(
             (run) => run.activeAttemptId ?? [],
           ),
-          attemptIds: childRun.activeAttemptId === null ? [] : [childRun.activeAttemptId],
+          attemptIds: [childRun, ...reportRuns].flatMap((run) => run.activeAttemptId ?? []),
         },
       );
       // A steered run's attempt can point at a provider turn that another attempt started.
@@ -17733,6 +17733,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         targetThreadId: parentThreadId,
         type: "subagent_result",
       });
+      const reportRunId =
+        result.turnItemId !== null
+          ? childProjection.turnItems.find((candidate) => candidate.id === result.turnItemId)?.runId
+          : result.messageId !== null
+            ? childProjection.messages.find((candidate) => candidate.id === result.messageId)?.runId
+            : undefined;
+      const reportSourceRun =
+        reportRunId === undefined || reportRunId === childRun.id
+          ? undefined
+          : reportRuns.find((candidate) => candidate.id === reportRunId);
       const resultTransfer: OrchestrationV2ContextTransfer = {
         id: resultTransferId,
         type: "subagent_result",
@@ -17740,9 +17750,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         targetThreadId: parentThreadId,
         sourcePoint: {
           ...contextSourcePointForRun(childProjection, childRun),
-          ...(result.turnItemId === null ? {} : { turnItemId: result.turnItemId }),
+          ...(reportSourceRun === undefined && result.turnItemId !== null
+            ? { turnItemId: result.turnItemId }
+            : {}),
         },
-        basePoint: null,
+        basePoint:
+          reportSourceRun === undefined
+            ? null
+            : {
+                ...contextSourcePointForRun(childProjection, reportSourceRun),
+                ...(result.turnItemId === null ? {} : { turnItemId: result.turnItemId }),
+              },
         sourceProviderInstanceId: childRun.providerInstanceId,
         targetProviderInstanceId:
           parentRun?.providerInstanceId ?? parentProjection.thread.providerInstanceId,

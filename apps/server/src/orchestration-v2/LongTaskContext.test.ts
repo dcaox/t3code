@@ -126,14 +126,32 @@ it.effect(
         const turn = { ...agentTurnInput, message: { ...agentTurnInput.message, text: message } };
         assert.strictEqual(yield* on("antigravity", turn), turn);
       }
-      assert.strictEqual(yield* on("opencode", agentTurnInput), agentTurnInput);
-      assert.strictEqual(yield* on("pi", agentTurnInput), agentTurnInput);
+      assert.strictEqual(yield* on("cursor", agentTurnInput), agentTurnInput);
       yield* on("claudeAgent", { ...agentTurnInput, resume: true });
       yield* on("codex", {
         ...agentTurnInput,
         inlineContextLength: agentTurnInput.message.text.length,
       });
       assert.equal(attempts, 0);
+
+      // Text-only drivers (opencode, pi) inline one-shot /task notes into message.text without
+      // needing per-adapter appContext patches, while skipping native /slash commands.
+      for (const driver of ["opencode", "pi"] as const) {
+        const slash = { ...agentTurnInput, message: { ...agentTurnInput.message, text: "/clear" } };
+        assert.strictEqual(yield* on(driver, slash), slash);
+        const taskTurn = yield* on(driver, {
+          ...directHumanInput,
+          message: {
+            ...directHumanInput.message,
+            text: "继续实现",
+            taskContextRequest: { mode: "once" as const, action: "prompt" as const },
+          },
+        });
+        assert.include(taskTurn.message.text, "<external_t3_current_task_0>");
+        assert.include(taskTurn.message.text, "单套 32 卡");
+        assert.include(taskTurn.message.text, "继续实现");
+        assert.deepEqual(taskTurn.appContext, directHumanInput.appContext);
+      }
     }),
 );
 

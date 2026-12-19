@@ -2219,6 +2219,8 @@ interface ActiveAcpTurn {
   promptWireSettled: Deferred.Deferred<void, never>;
   /** Opens on the first dispatch of the current unsettled prompt or its replacement. */
   promptDispatched: Deferred.Deferred<void, never>;
+  /** Resolves `true` iff the current prompt was actually queued on the ACP transport; `false` if rejected pre-enqueue. */
+  promptEnqueued: Deferred.Deferred<boolean, never>;
   /** Frees the runtime for the next prompt while the agent still holds this one's response. */
   foregroundIdle: Deferred.Deferred<void>;
   /** Counts the turn's prompts; only the latest one settles the turn. */
@@ -13115,6 +13117,9 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                   // never pending ones; any other failure means its process or pipe is gone.
                   const agentAnswered =
                     Result.isSuccess(error) && error.success._tag === "AcpRequestError";
+                  if (agentAnswered) {
+                    context.promptEverDispatched = true;
+                  }
                   const resolvedFailure =
                     flavor.promptFailure?.(failure) ??
                     makeProviderFailure({
@@ -13409,6 +13414,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               workAccepted: false,
               promptWireSettled,
               promptDispatched,
+              promptEnqueued: yield* Deferred.make<boolean, never>(),
               foregroundIdle: yield* Deferred.make<void>(),
               promptSequence: 0,
               outcomeResumed: false,
@@ -13630,6 +13636,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             const promptGeneration = yield* Ref.get(runtimeCallbackGeneration);
             const promptOptions = {
               dispatched: context.promptDispatched,
+              enqueued: context.promptEnqueued,
               released: context.foregroundIdle,
             };
             context.promptSentAt = yield* Clock.currentTimeMillis;
@@ -13907,6 +13914,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                       context.pendingPromptSteers.push(pendingSteer);
                     }
                   }
+                  const enqueued = yield* Deferred.make<boolean, never>();
                   if (previousPromptSettled) {
                     context.promptWireSettled = yield* Deferred.make<void, never>();
                     // Automatic recovery returns before the steer dispatch sync below, so share
@@ -13915,6 +13923,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                       options.isAutomaticRecovery === true
                         ? dispatched
                         : yield* Deferred.make<void, never>();
+                    context.promptEnqueued = enqueued;
                   }
                   context.inactivityOutcomeCheck = checkPromptOutcome;
                   if (promptInactivityTimeoutMillis !== undefined) {
@@ -13945,6 +13954,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                     if (trackedSteer === undefined) {
                       return yield* runtime.prompt(payload, {
                         dispatched,
+                        enqueued,
                         released: releasedForSteer,
                       });
                     }
@@ -13955,7 +13965,11 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                       Effect.forkIn(sessionScope),
                     );
                     return yield* runtime
-                      .prompt(payload, { dispatched: attempt, released: releasedForSteer })
+                      .prompt(payload, {
+                        dispatched: attempt,
+                        enqueued,
+                        released: releasedForSteer,
+                      })
                       .pipe(
                         Effect.ensuring(
                           Deferred.isDone(attempt).pipe(
@@ -14118,9 +14132,8 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           if (initialNeedsReconnect && !canLoadSession && !canResumeSession) {
             return false;
           }
-          if (!context.promptEverDispatched && (yield* Deferred.isDone(context.promptDispatched))) {
-            context.promptEverDispatched = true;
-          }
+          const initialDispatched = context.promptDispatched;
+          const initialEnqueued = context.promptEnqueued;
           context.promptSettled = false;
           context.promptSettledStatus = null;
           context.replyOpen = false;
@@ -14136,6 +14149,15 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           const retryFiber = yield* Effect.gen(function* () {
             let currentFailure = initialFailure;
             let needsReconnect = initialNeedsReconnect;
+            // Snapshot pre-crash compaction baseline once outside the retry loop so a failed
+            // reconnect attempt after restartRuntimeAfterTeardownIfRequired cannot erase it.
+            let preReconnectHadCompaction = (yield* Ref.get(compactionMarkers)).has(
+              context.nativeThreadId,
+            );
+            const preReconnectHadDelivery = yield* hasCachedPromptDelivery(context.nativeThreadId);
+            const preReconnectObserved = yield* Ref.get(observedNativeContextVersions);
+            const preReconnectHasVersion = preReconnectObserved.has(context.nativeThreadId);
+            const preReconnectVersion = preReconnectObserved.get(context.nativeThreadId);
             while (!context.finalized && !context.interrupted) {
               const attemptIndex = context.autoRetryCount;
               const delayMs = autoRetryDelaysMs[attemptIndex];
@@ -14165,6 +14187,9 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                       ) {
                         return "aborted" as const;
                       }
+                      if ((yield* Ref.get(compactionMarkers)).has(context.nativeThreadId)) {
+                        preReconnectHadCompaction = true;
+                      }
                       yield* requireRuntimeRestart;
                       yield* advanceRuntimeCallbackGeneration;
                       const connected = yield* Effect.gen(function* () {
@@ -14174,7 +14199,45 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                           context.input.threadId,
                         );
                         yield* Ref.set(activeSessionId, activated.sessionId);
-                        yield* seedNativeContextVersion(activated.sessionId);
+                        if (activated.sessionId === context.nativeThreadId) {
+                          if (preReconnectHasVersion) {
+                            yield* Ref.update(observedNativeContextVersions, (current) =>
+                              new Map(current).set(
+                                activated.sessionId,
+                                preReconnectVersion ?? null,
+                              ),
+                            );
+                          }
+                          if (preReconnectHadCompaction) {
+                            yield* markSessionCompacted(activated.sessionId);
+                          } else if (preReconnectHasVersion || preReconnectHadDelivery) {
+                            const observed =
+                              flavor.readSessionContextVersion === undefined
+                                ? undefined
+                                : yield* flavor
+                                    .readSessionContextVersion(activated.sessionId)
+                                    .pipe(Effect.orElseSucceed(() => undefined));
+                            if (observed !== undefined) {
+                              yield* Ref.update(observedNativeContextVersions, (current) =>
+                                new Map(current).set(activated.sessionId, observed),
+                              );
+                              if (
+                                observed !== null &&
+                                ((preReconnectHasVersion && preReconnectVersion !== observed) ||
+                                  (!preReconnectHasVersion && preReconnectHadDelivery))
+                              ) {
+                                yield* markSessionCompacted(
+                                  activated.sessionId,
+                                  `native-context-version:${observed}`,
+                                );
+                              }
+                            }
+                          } else {
+                            yield* seedNativeContextVersion(activated.sessionId);
+                          }
+                        } else {
+                          yield* seedNativeContextVersion(activated.sessionId);
+                        }
                         yield* Ref.set(loadingSessionId, null);
                         yield* setActiveSessionSetup(activated);
                         yield* configureSession(
@@ -14234,6 +14297,20 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                 needsReconnect = false;
               }
               if (context.finalized || context.interrupted) return;
+              // Distinguish definitely-not-enqueued prompts from delivery-status-unknown prompts:
+              // only replay original text + attachments when zero updates arrived AND either
+              // dispatch never happened or ACP protocol rejected the message before queueing.
+              if (!context.promptEverDispatched) {
+                const polledEnqueued = yield* Deferred.poll(initialEnqueued);
+                const enqueuedOutcome = Option.isSome(polledEnqueued)
+                  ? yield* polledEnqueued.value
+                  : undefined;
+                const definitelyNotEnqueued =
+                  !(yield* Deferred.isDone(initialDispatched)) || enqueuedOutcome === false;
+                if (!definitelyNotEnqueued) {
+                  context.promptEverDispatched = true;
+                }
+              }
               const replayOriginalMessage =
                 !context.promptEverDispatched && customPrompt === undefined;
               const sent = yield* steerWithPrompt(

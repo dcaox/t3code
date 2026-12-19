@@ -53,11 +53,13 @@ const HUMAN_TURN_KEY = "t3_human_turn";
 const RUNTIME_EVENT_KEY = "t3_runtime_event";
 const ANCHOR_OVERFLOW_NOTICE =
   "任务快照超过宿主上下文容量。旧快照可能失效，执行前回到当前任务 state.md 核实有效约束与最新修订。";
+const TEXT_ONLY_DRIVERS: ReadonlySet<string> = new Set(["opencode", "pi"]);
 const RENDERING_DRIVERS: ReadonlySet<string> = new Set([
   "codex",
   "claudeAgent",
   "antigravity",
   "acpRegistry",
+  ...TEXT_ONLY_DRIVERS,
 ]);
 
 export function isLocallyIsolatedThread(thread: LongTaskThread, expectedId: ThreadId): boolean {
@@ -304,13 +306,26 @@ export function makeLongTaskContext(
       return Effect.succeed(input);
     }
     const id = input.threadId;
-    const attach = (notes: ReadonlyArray<Note>): T =>
-      notes.length === 0
-        ? input
-        : {
-            ...input,
-            appContext: [...(input.appContext ?? []), ...notes],
-          };
+    const isTextOnlyDriver = TEXT_ONLY_DRIVERS.has(driver);
+    const attach = (notes: ReadonlyArray<Note>): T => {
+      if (notes.length === 0) return input;
+      if (isTextOnlyDriver) {
+        const rendered = notes
+          .map((note) => `<external_${note.key}>${note.text}</external_${note.key}>`)
+          .join("\n\n");
+        return {
+          ...input,
+          message: {
+            ...input.message,
+            text: text.length > 0 ? `${rendered}\n\n${text}` : rendered,
+          },
+        };
+      }
+      return {
+        ...input,
+        appContext: [...(input.appContext ?? []), ...notes],
+      };
+    };
     const directHuman = isDirectHumanMessage(input.message);
 
     // Ordinary direct human chat defaults to OFF — short-circuit BEFORE reading task directory.
