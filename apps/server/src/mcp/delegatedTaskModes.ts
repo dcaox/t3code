@@ -174,6 +174,9 @@ export function taskPrompt(
   if (coldAuditObserver !== undefined && trimmedTask.startsWith(coldAuditObserver)) {
     return input.task;
   }
+  if (input.role === "research") {
+    return input.task;
+  }
   const defaultSlot: RuntimePromptSlot = input.role === "review" ? "review_init" : "writer_init";
   const slotText = resolveRuntimePromptSlotSync(defaultSlot, env).text;
   if (slotText === undefined || trimmedTask.startsWith(slotText)) {

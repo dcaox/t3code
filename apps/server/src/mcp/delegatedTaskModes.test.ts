@@ -15,16 +15,9 @@ describe("taskPrompt runtime-prompts slot wiring", () => {
     clearRuntimePromptsCacheForTests();
   });
 
-  it("prepends writer_init for non-review roles and review_init for review, replacing legacy Act as boilerplate", () => {
+  it("prepends writer_init for non-review/non-research roles, skips writer_init for research, and prepends review_init for review", () => {
     const env = { HOME: "/home/nonexistent-test-home" };
-    for (const role of [
-      undefined,
-      "general",
-      "implementation",
-      "research",
-      "design",
-      "test",
-    ] as const) {
+    for (const role of [undefined, "general", "implementation", "design", "test"] as const) {
       const rendered = taskPrompt(
         {
           task: "Implement feature X.",
@@ -35,6 +28,9 @@ describe("taskPrompt runtime-prompts slot wiring", () => {
       expect(rendered).toBe(`${BUILTIN_RUNTIME_PROMPTS.writer_init}\n\nImplement feature X.`);
       expect(rendered).not.toContain("Act as the ");
     }
+
+    const researchRendered = taskPrompt({ task: "Scout branches.", role: "research" }, env);
+    expect(researchRendered).toBe("Scout branches.");
 
     const reviewRendered = taskPrompt({ task: "Audit the diff.", role: "review" }, env);
     expect(reviewRendered).toBe(`${BUILTIN_RUNTIME_PROMPTS.review_init}\n\nAudit the diff.`);
