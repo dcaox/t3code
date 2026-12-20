@@ -167,6 +167,10 @@ function authSupportError(detail: string) {
 
 // The 1.5 CLI answers `authenticate` with this internal error when it has no sign-in and no display.
 const NATIVE_CLI_NO_BROWSER_PREFIX = "No browser is available here";
+const LEGACY_ANTIGRAVITY_OAUTH_TOKEN = "antigravity-oauth-token";
+const UNIFIED_ANTIGRAVITY_OAUTH_TOKEN = `${LEGACY_ANTIGRAVITY_OAUTH_TOKEN}-unified`;
+const UNIFIED_ANTIGRAVITY_SESSION_MARKER = `${UNIFIED_ANTIGRAVITY_OAUTH_TOKEN}-session`;
+const LEGACY_ACP_TOKEN_JSON = "acp_token.json";
 
 export function isAntigravitySignInRequiredError(error: unknown): boolean {
   return (
@@ -176,6 +180,43 @@ export function isAntigravitySignInRequiredError(error: unknown): boolean {
     (isAcpTransportError(error) && error.detail === ANTIGRAVITY_SIGN_IN_REQUIRED_MESSAGE)
   );
 }
+
+/**
+ * Checks whether the managed Antigravity profile already holds a non-empty active OAuth token file,
+ * matching `antigravityUsageLimits.ts` active-account selection (including `AGY_UNIFIED_LOGIN` and
+ * `antigravity-oauth-token-unified-session` marker). Used to distinguish transient `authenticate`
+ * blips (where `agy` falls back to "No browser is available here") from a genuinely signed-out
+ * profile that should fail fast.
+ */
+export const hasStoredAntigravityAuthToken = (
+  profileDirectory: string,
+  environment: NodeJS.ProcessEnv = process.env,
+) =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const acpDir = path.join(path.resolve(profileDirectory), "antigravity-acp");
+    const isNonEmptyFile = (filename: string) =>
+      fileSystem.stat(path.join(acpDir, filename)).pipe(
+        Effect.map((info) => info.type === "File" && info.size > 0),
+        Effect.orElseSucceed(() => false),
+      );
+    const allowUnified = ["", "1", "true", "on"].includes(
+      (environment.AGY_UNIFIED_LOGIN ?? "").trim().toLowerCase(),
+    );
+    if (
+      allowUnified &&
+      (yield* fileSystem
+        .exists(path.join(acpDir, UNIFIED_ANTIGRAVITY_SESSION_MARKER))
+        .pipe(Effect.orElseSucceed(() => false)))
+    ) {
+      return yield* isNonEmptyFile(UNIFIED_ANTIGRAVITY_OAUTH_TOKEN);
+    }
+    if (yield* isNonEmptyFile(LEGACY_ANTIGRAVITY_OAUTH_TOKEN)) {
+      return true;
+    }
+    return yield* isNonEmptyFile(LEGACY_ACP_TOKEN_JSON);
+  });
 
 export interface AntigravityInstanceDirectories {
   readonly profile: string;

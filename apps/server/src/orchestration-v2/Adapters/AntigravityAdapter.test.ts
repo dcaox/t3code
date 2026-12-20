@@ -1108,6 +1108,7 @@ describe("AntigravityAdapter session open", () => {
         makeRuntime: () => Effect.fail(cause),
         withProcess: (_stop, task) => task,
         defaultModel: Effect.undefined,
+        openSessionRetryDelaysMs: [],
       });
       const error = yield* adapter
         .openSession({

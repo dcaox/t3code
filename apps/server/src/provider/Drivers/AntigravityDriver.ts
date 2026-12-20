@@ -757,6 +757,7 @@ export const AntigravityDriver: ProviderDriver<
 
     const makeRuntime = Effect.fn("AntigravityDriver.makeRuntime")(function* (
       input: AntigravityAdapterRuntimeInput,
+      runtimeOptions?: { readonly reportAuthRequired?: boolean },
     ): Effect.fn.Return<
       AcpSessionRuntime.AcpSessionRuntime["Service"],
       AcpErrors.AcpError | ProviderSetupError,
@@ -810,6 +811,7 @@ export const AntigravityDriver: ProviderDriver<
         start: () =>
           startCompatible().pipe(
             Effect.tapError((cause): Effect.Effect<void> =>
+              runtimeOptions?.reportAuthRequired !== false &&
               runtimeInput.onAuthorizationUrl === undefined &&
               isAntigravitySignInRequiredError(cause)
                 ? provider.onAuthRequired
@@ -1226,7 +1228,9 @@ export const AntigravityDriver: ProviderDriver<
         return yield* makeAntigravityAdapter({
           instanceId,
           selfInvocation,
-          makeRuntime,
+          makeRuntime: (input) => makeRuntime(input, { reportAuthRequired: false }),
+          onAuthRequired: provider.onAuthRequired,
+          processEnvironment,
           withProcess: authFlow.withProcess,
           defaultModel,
           supportsNativeGoals,

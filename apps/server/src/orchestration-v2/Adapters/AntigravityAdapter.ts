@@ -76,9 +76,14 @@ import {
   antigravityPromptFailure,
   diagnoseAntigravityExit,
 } from "../../provider/acp/AntigravityPromptFailure.ts";
-import { isAntigravitySignInRequiredError } from "../../provider/antigravityAuthSupport.ts";
+import {
+  hasStoredAntigravityAuthToken,
+  isAntigravitySignInRequiredError,
+} from "../../provider/antigravityAuthSupport.ts";
 import {
   ACP_AUTO_RETRY_DELAYS_MS,
+  ACP_OPEN_SESSION_RETRY_DELAYS_MS,
+  isAutoRetryableOpenSessionError,
   makeAcpAdapter,
   type AcpAdapterFlavor,
   type AcpAdapterRuntimeInput,
@@ -131,6 +136,12 @@ export interface AntigravityAdapterOptions {
   readonly continuationRequests?: Parameters<typeof makeAcpAdapter>[0]["continuationRequests"];
   /** Override outer auto-retry backoff delays (defaults to 5 attempts: 5s/15s/30s/60s/60s). */
   readonly autoRetryDelaysMs?: ReadonlyArray<number>;
+  /** Override cold session open retry backoff delays (defaults to 5 retries: 5s/15s/30s/60s/60s). */
+  readonly openSessionRetryDelaysMs?: ReadonlyArray<number>;
+  /** Invoked when session startup exhausts retries on a sign-in-required error. */
+  readonly onAuthRequired?: Effect.Effect<void>;
+  /** Provider process environment for active login mode detection (`AGY_UNIFIED_LOGIN`). */
+  readonly processEnvironment?: NodeJS.ProcessEnv;
   /** The agent's GEMINI_HOME. Its session logs show turns that ended on an upstream error. */
   readonly profileDirectory?: string;
   readonly userHome?: string;
@@ -551,6 +562,29 @@ export function makeAntigravityAcpAdapterFlavor(
     checksVersionAtHandshake: true,
     // Bounded outer retry + crash reconnect (5 attempts: 5s -> 15s -> 30s -> 60s -> 60s).
     autoRetryDelaysMs: options.autoRetryDelaysMs ?? ACP_AUTO_RETRY_DELAYS_MS,
+    // Bounded cold session open retry (5 retries: 5s -> 15s -> 30s -> 60s -> 60s) to absorb transient proxy/auth blips.
+    openSessionRetryDelaysMs: options.openSessionRetryDelaysMs ?? ACP_OPEN_SESSION_RETRY_DELAYS_MS,
+    shouldRetryOpenSessionError: (error) =>
+      Effect.gen(function* () {
+        if (isAntigravitySignInRequiredError(error)) {
+          const hasStoredToken =
+            profileDirectory === undefined
+              ? false
+              : yield* hasStoredAntigravityAuthToken(
+                  profileDirectory,
+                  options.processEnvironment,
+                ).pipe(
+                  Effect.provideService(FileSystem.FileSystem, options.fileSystem),
+                  Effect.provideService(Path.Path, options.path),
+                );
+          return isAutoRetryableOpenSessionError(error, { retrySignInRequired: hasStoredToken });
+        }
+        return isAutoRetryableOpenSessionError(error);
+      }),
+    onOpenSessionExhausted: (error) =>
+      isAntigravitySignInRequiredError(error)
+        ? (options.onAuthRequired ?? Effect.void)
+        : Effect.void,
     // Antigravity can leave a prompt open without updates; long tools and approvals pause this.
     promptInactivityTimeout: "15 minutes",
     reportsPerTurnPromptUsage: true,

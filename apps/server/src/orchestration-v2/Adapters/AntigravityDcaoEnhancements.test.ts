@@ -28,8 +28,9 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as TestClock from "effect/testing/TestClock";
 import type * as EffectAcpSchema from "effect-acp/compat";
+import * as EffectAcpErrors from "effect-acp/errors";
 
-import { makeAntigravityAcpAdapterFlavor } from "./AntigravityAdapter.ts";
+import { makeAntigravityAcpAdapterFlavor, makeAntigravityAdapter } from "./AntigravityAdapter.ts";
 
 const layerSession = AdapterHarness.testLayer();
 const SESSION_ID = "dcao-session-1";
@@ -681,6 +682,326 @@ describe("AntigravityDcaoEnhancements", () => {
         assert.equal(runtimeCount, 3);
         assert.include(receivedPrompts[3] ?? "", "interrupted by a transient error");
         assert.notInclude(receivedPrompts[3] ?? "", "POST_ENQUEUE_SIDE_EFFECT_REQUEST");
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.live(
+    "retries transient Antigravity authenticate 'No browser is available here' when stored OAuth token exists, fails fast when signed out, and only triggers onAuthRequired when retries exhaust",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const selfInvocation = yield* resolveSelfInvocation();
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-open-retry-" });
+        const noBrowserAuthErr = new EffectAcpErrors.AcpRequestError({
+          code: -32603,
+          method: "authenticate",
+          errorMessage:
+            "No browser is available here (this is a remote (SSH) session, so the browser's sign-in redirect can't reach this machine).",
+        });
+
+        // Case 1: Stored antigravity-oauth-token exists -> attempt #1 fails authenticate, attempt #2 succeeds, onAuthRequired=0.
+        const signedInProfile = path.join(dir, "profile-signed-in");
+        yield* fs.makeDirectory(path.join(signedInProfile, "antigravity-acp"), { recursive: true });
+        yield* fs.writeFileString(
+          path.join(signedInProfile, "antigravity-acp", "antigravity-oauth-token"),
+          "stored-oauth-token-bytes",
+        );
+        let signedInAttempts = 0;
+        let signedInAuthRequiredCalls = 0;
+        const signedInInstanceId = ProviderInstanceId.make("antigravity-open-retry-ok");
+        const signedInAdapter = yield* makeAntigravityAdapter({
+          instanceId: signedInInstanceId,
+          selfInvocation,
+          profileDirectory: signedInProfile,
+          openSessionRetryDelaysMs: [1, 1],
+          onAuthRequired: Effect.sync(() => {
+            signedInAuthRequiredCalls += 1;
+          }),
+          withProcess: (_stop, task) => task,
+          defaultModel: Effect.succeed("gemini-4-neon"),
+          makeRuntime: (runtimeInput) =>
+            Effect.gen(function* () {
+              signedInAttempts += 1;
+              if (signedInAttempts === 1) {
+                return yield* Effect.fail(noBrowserAuthErr);
+              }
+              const fake = yield* makeFakeAcpRuntime({
+                sessionId: SESSION_ID,
+                initializeResult: defaultAcpInitializeResult({
+                  agentInfo: { name: "antigravity", version: "1.5.42" },
+                }),
+                configOptions: agyConfigOptions(),
+                models: AGY_MODELS,
+                onPrompt: () => Effect.succeed(END_TURN),
+              });
+              yield* Effect.addFinalizer(() => fake.controller.close());
+              return fake.attach(runtimeInput);
+            }),
+        });
+        const harness = yield* AdapterHarness.open(signedInAdapter, {
+          threadId: ThreadId.make("thread-open-retry-ok"),
+          providerSessionId: ProviderSessionId.make("provider-session-open-retry-ok"),
+          modelSelection: { instanceId: signedInInstanceId, model: "gemini-4-neon" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: dir,
+        });
+        assert.isDefined(harness.session);
+        assert.equal(signedInAttempts, 2);
+        assert.equal(signedInAuthRequiredCalls, 0);
+
+        // Case 2: No stored token on disk -> fails fast on attempt #1 (0 retries) and fires onAuthRequired once.
+        const signedOutProfile = path.join(dir, "profile-signed-out");
+        yield* fs.makeDirectory(path.join(signedOutProfile, "antigravity-acp"), {
+          recursive: true,
+        });
+        let signedOutAttempts = 0;
+        let signedOutAuthRequiredCalls = 0;
+        const signedOutInstanceId = ProviderInstanceId.make("antigravity-open-retry-signed-out");
+        const signedOutAdapter = yield* makeAntigravityAdapter({
+          instanceId: signedOutInstanceId,
+          selfInvocation,
+          profileDirectory: signedOutProfile,
+          openSessionRetryDelaysMs: [1, 1],
+          onAuthRequired: Effect.sync(() => {
+            signedOutAuthRequiredCalls += 1;
+          }),
+          withProcess: (_stop, task) => task,
+          defaultModel: Effect.succeed("gemini-4-neon"),
+          makeRuntime: () =>
+            Effect.sync(() => {
+              signedOutAttempts += 1;
+            }).pipe(Effect.andThen(Effect.fail(noBrowserAuthErr))),
+        });
+        const signedOutErr = yield* signedOutAdapter
+          .openSession({
+            threadId: ThreadId.make("thread-open-retry-signed-out"),
+            providerSessionId: ProviderSessionId.make("provider-session-open-retry-signed-out"),
+            modelSelection: { instanceId: signedOutInstanceId, model: "gemini-4-neon" },
+            runtimePolicy: ProviderAdapter.ProviderAdapterRuntimePolicy.make({
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              cwd: dir,
+            }),
+            cwd: dir,
+          })
+          .pipe(Effect.flip);
+        assert.equal(signedOutErr._tag, "ProviderAdapterOpenSessionError");
+        assert.equal(signedOutAttempts, 1);
+        assert.equal(signedOutAuthRequiredCalls, 1);
+
+        // Case 3: Stored token exists, but every attempt fails -> exhausts all 1 + 2 attempts, then fires onAuthRequired once.
+        let exhaustedAttempts = 0;
+        let exhaustedAuthRequiredCalls = 0;
+        const exhaustedInstanceId = ProviderInstanceId.make("antigravity-open-retry-exhausted");
+        const exhaustedAdapter = yield* makeAntigravityAdapter({
+          instanceId: exhaustedInstanceId,
+          selfInvocation,
+          profileDirectory: signedInProfile,
+          openSessionRetryDelaysMs: [1, 1],
+          onAuthRequired: Effect.sync(() => {
+            exhaustedAuthRequiredCalls += 1;
+          }),
+          withProcess: (_stop, task) => task,
+          defaultModel: Effect.succeed("gemini-4-neon"),
+          makeRuntime: () =>
+            Effect.sync(() => {
+              exhaustedAttempts += 1;
+            }).pipe(Effect.andThen(Effect.fail(noBrowserAuthErr))),
+        });
+        const exhaustedErr = yield* exhaustedAdapter
+          .openSession({
+            threadId: ThreadId.make("thread-open-retry-exhausted"),
+            providerSessionId: ProviderSessionId.make("provider-session-open-retry-exhausted"),
+            modelSelection: { instanceId: exhaustedInstanceId, model: "gemini-4-neon" },
+            runtimePolicy: ProviderAdapter.ProviderAdapterRuntimePolicy.make({
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              cwd: dir,
+            }),
+            cwd: dir,
+          })
+          .pipe(Effect.flip);
+        assert.equal(exhaustedErr._tag, "ProviderAdapterOpenSessionError");
+        assert.equal(exhaustedAttempts, 3);
+        assert.equal(exhaustedAuthRequiredCalls, 1);
+
+        // Case 4 (Astra P1-3): Unified login account (`antigravity-oauth-token-unified` + session marker) retries cleanly.
+        const unifiedProfile = path.join(dir, "profile-unified");
+        yield* fs.makeDirectory(path.join(unifiedProfile, "antigravity-acp"), { recursive: true });
+        yield* fs.writeFileString(
+          path.join(unifiedProfile, "antigravity-acp", "antigravity-oauth-token-unified-session"),
+          "1",
+        );
+        yield* fs.writeFileString(
+          path.join(unifiedProfile, "antigravity-acp", "antigravity-oauth-token-unified"),
+          "unified-oauth-token-bytes",
+        );
+        let unifiedAttempts = 0;
+        let unifiedAuthRequired = 0;
+        const unifiedInstanceId = ProviderInstanceId.make("antigravity-open-retry-unified");
+        const unifiedAdapter = yield* makeAntigravityAdapter({
+          instanceId: unifiedInstanceId,
+          selfInvocation,
+          profileDirectory: unifiedProfile,
+          processEnvironment: { AGY_UNIFIED_LOGIN: "1" },
+          openSessionRetryDelaysMs: [1, 1],
+          onAuthRequired: Effect.sync(() => {
+            unifiedAuthRequired += 1;
+          }),
+          withProcess: (_stop, task) => task,
+          defaultModel: Effect.succeed("gemini-4-neon"),
+          makeRuntime: (runtimeInput) =>
+            Effect.gen(function* () {
+              unifiedAttempts += 1;
+              if (unifiedAttempts === 1) {
+                return yield* Effect.fail(noBrowserAuthErr);
+              }
+              const fake = yield* makeFakeAcpRuntime({
+                sessionId: SESSION_ID,
+                initializeResult: defaultAcpInitializeResult({
+                  agentInfo: { name: "antigravity", version: "1.5.42" },
+                }),
+                configOptions: agyConfigOptions(),
+                models: AGY_MODELS,
+                onPrompt: () => Effect.succeed(END_TURN),
+              });
+              yield* Effect.addFinalizer(() => fake.controller.close());
+              return fake.attach(runtimeInput);
+            }),
+        });
+        const unifiedHarness = yield* AdapterHarness.open(unifiedAdapter, {
+          threadId: ThreadId.make("thread-open-retry-unified"),
+          providerSessionId: ProviderSessionId.make("provider-session-open-retry-unified"),
+          modelSelection: { instanceId: unifiedInstanceId, model: "gemini-4-neon" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: dir,
+        });
+        assert.isDefined(unifiedHarness.session);
+        assert.equal(unifiedAttempts, 2);
+        assert.equal(unifiedAuthRequired, 0);
+
+        // Case 5 (Astra P1-2): Failed startup attempt that fires `onTermination` must NOT poison the healthy retry's `runtimeRestartRequired`.
+        let p12RuntimeCount = 0;
+        const p12InstanceId = ProviderInstanceId.make("antigravity-open-retry-p12");
+        const p12Adapter = yield* makeAntigravityAdapter({
+          instanceId: p12InstanceId,
+          selfInvocation,
+          profileDirectory: signedInProfile,
+          openSessionRetryDelaysMs: [1, 1],
+          withProcess: (_stop, task) => task,
+          defaultModel: Effect.succeed("gemini-4-neon"),
+          makeRuntime: (runtimeInput) =>
+            Effect.gen(function* () {
+              p12RuntimeCount += 1;
+              const current = p12RuntimeCount;
+              const fake = yield* makeFakeAcpRuntime({
+                sessionId: SESSION_ID,
+                initializeResult: defaultAcpInitializeResult({
+                  agentInfo: { name: "antigravity", version: "1.5.42" },
+                }),
+                configOptions: agyConfigOptions(),
+                models: AGY_MODELS,
+                onPrompt: () => Effect.succeed(END_TURN),
+              });
+              yield* Effect.addFinalizer(() => fake.controller.close());
+              const attached = fake.attach(runtimeInput);
+              if (current === 1) {
+                return {
+                  ...attached,
+                  start: () =>
+                    fake.controller
+                      .terminate(acpTransportError("process exited during start"))
+                      .pipe(Effect.andThen(Effect.fail(acpTransportError("process exited")))),
+                };
+              }
+              return attached;
+            }),
+        });
+        const p12Harness = yield* AdapterHarness.open(p12Adapter, {
+          threadId: ThreadId.make("thread-open-retry-p12"),
+          providerSessionId: ProviderSessionId.make("provider-session-open-retry-p12"),
+          modelSelection: { instanceId: p12InstanceId, model: "gemini-4-neon" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: dir,
+        });
+        // Resuming the already-active session must reuse process #2 (NOT spawn process #3).
+        const p12Thread = yield* p12Harness.ensureThread();
+        const p12Turn = yield* p12Thread.turn("verify no spurious restart");
+        assert.equal(p12Turn.terminal.status, "completed");
+        assert.equal(p12RuntimeCount, 2);
+
+        // Case 6 (Astra P1-4): Post-crash `restartAcpRuntime` + `activateSession` implicit `authenticate` failure retries cleanly.
+        let p14RuntimeCount = 0;
+        let p14ResumeCalls = 0;
+        let p14AuthRequired = 0;
+        let p14FirstController:
+          | Awaited<Effect.Effect.Success<ReturnType<typeof makeFakeAcpRuntime>>>["controller"]
+          | undefined;
+        const p14InstanceId = ProviderInstanceId.make("antigravity-open-retry-p14");
+        const p14Adapter = yield* makeAntigravityAdapter({
+          instanceId: p14InstanceId,
+          selfInvocation,
+          profileDirectory: signedInProfile,
+          openSessionRetryDelaysMs: [1, 1],
+          onAuthRequired: Effect.sync(() => {
+            p14AuthRequired += 1;
+          }),
+          withProcess: (_stop, task) => task,
+          defaultModel: Effect.succeed("gemini-4-neon"),
+          makeRuntime: (runtimeInput) =>
+            Effect.gen(function* () {
+              p14RuntimeCount += 1;
+              const current = p14RuntimeCount;
+              const fake = yield* makeFakeAcpRuntime({
+                sessionId: SESSION_ID,
+                initializeResult: defaultAcpInitializeResult({
+                  agentInfo: { name: "antigravity", version: "1.5.42" },
+                  agentCapabilities: {
+                    sessionCapabilities: { resume: {} },
+                  },
+                }),
+                configOptions: agyConfigOptions(),
+                models: AGY_MODELS,
+                onPrompt: () => Effect.succeed(END_TURN),
+              });
+              if (current === 1) {
+                p14FirstController = fake.controller;
+              }
+              yield* Effect.addFinalizer(() => fake.controller.close());
+              const attached = fake.attach(runtimeInput);
+              if (current === 2) {
+                return {
+                  ...attached,
+                  resumeSession: () =>
+                    Effect.sync(() => {
+                      p14ResumeCalls += 1;
+                    }).pipe(Effect.andThen(Effect.fail(noBrowserAuthErr))),
+                };
+              }
+              return attached;
+            }),
+        });
+        const p14Harness = yield* AdapterHarness.open(p14Adapter, {
+          threadId: ThreadId.make("thread-open-retry-p14"),
+          providerSessionId: ProviderSessionId.make("provider-session-open-retry-p14"),
+          modelSelection: { instanceId: p14InstanceId, model: "gemini-4-neon" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: dir,
+        });
+        const p14Thread = yield* p14Harness.ensureThread();
+        // Crash process #1 -> forces `restartRuntimeAfterTeardownIfRequired` + `activateSession`.
+        yield* p14FirstController!.terminate(acpTransportError("unexpected process exit"));
+        // Next turn resumes on process #2 (fails implicit authenticate) -> retries on process #3 and succeeds!
+        const p14Turn = yield* p14Thread.turn("continue after crash");
+        assert.equal(p14Turn.terminal.status, "completed");
+        assert.equal(p14ResumeCalls, 1);
+        assert.equal(p14RuntimeCount, 3);
+        assert.equal(p14AuthRequired, 0);
       }).pipe(Effect.provide(layerSession)),
   );
 });

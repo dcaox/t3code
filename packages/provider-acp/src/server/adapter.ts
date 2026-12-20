@@ -152,6 +152,8 @@ import {
   ACP_AUTO_RETRY_PROMPT,
   ACP_AUTO_RETRY_RECONNECT_TIMEOUT,
   ACP_MAX_NATIVE_RETRY_INACTIVITY_EXTENSIONS,
+  ACP_OPEN_SESSION_RETRY_DELAYS_MS,
+  isAutoRetryableOpenSessionError,
   isAutoRetryablePromptError,
   unwrapAcpRequestError,
 } from "./acpAutoRetry.ts";
@@ -223,7 +225,12 @@ function formatAcpAppContextEntry(entry: AcpAppContextEntry): string {
   return `<external_${entry.key}${updatedAt}>${entry.text}</external_${entry.key}>`;
 }
 
-export { ACP_AUTO_RETRY_DELAYS_MS, ACP_AUTO_RETRY_PROMPT };
+export {
+  ACP_AUTO_RETRY_DELAYS_MS,
+  ACP_AUTO_RETRY_PROMPT,
+  ACP_OPEN_SESSION_RETRY_DELAYS_MS,
+  isAutoRetryableOpenSessionError,
+};
 
 function unsentAcpAppContext(
   appContext: ProviderAdapter.ProviderAdapterTurnInput["appContext"],
@@ -515,6 +522,14 @@ export interface AcpAdapterFlavor {
   readonly checksVersionAtHandshake?: boolean;
   /** Bounded backoff delays (ms) for automatic outer retries + crash reconnect; empty/undefined disables. */
   readonly autoRetryDelaysMs?: ReadonlyArray<number>;
+  /** Bounded backoff delays (ms) for retrying transient cold session open/startup errors. */
+  readonly openSessionRetryDelaysMs?: ReadonlyArray<number>;
+  /** Custom classifier for retryable cold session startup errors (defaults to `isAutoRetryableOpenSessionError`). */
+  readonly shouldRetryOpenSessionError?: (
+    error: EffectAcpErrors.AcpError,
+  ) => Effect.Effect<boolean>;
+  /** Invoked once when cold session startup fails permanently or exhausts all retries. */
+  readonly onOpenSessionExhausted?: (error: EffectAcpErrors.AcpError) => Effect.Effect<void>;
   /**
    * Runs before `session/prompt`; the check reports a failure hidden by a clean stop or a
    * retired (silent) prompt, or `completed` if the agent had finished. A failure restarts the
@@ -10642,19 +10657,66 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             );
         });
 
+        const openSessionRetryDelaysMs = flavor.openSessionRetryDelaysMs ?? [];
+        const isRetryableStartupError = (error: EffectAcpErrors.AcpError) =>
+          flavor.shouldRetryOpenSessionError !== undefined
+            ? flavor.shouldRetryOpenSessionError(error)
+            : Effect.succeed(isAutoRetryableOpenSessionError(error));
+
+        const cleanupFailedStartupAttempt = Effect.fnUntraced(function* () {
+          // Quarantine the failed generation and clear any `runtimeRestartRequired` flag set by
+          // the dead attempt's `onTermination` callback before closing its Scope so it cannot
+          // poison the subsequent healthy retry attempt.
+          const failedGeneration = yield* Ref.get(runtimeCallbackGeneration);
+          yield* runtimeCallbackPermit.withPermit(
+            Effect.gen(function* () {
+              yield* quarantineNativeTransportAtGeneration(failedGeneration);
+              yield* advanceRuntimeCallbackGeneration;
+              yield* Ref.set(runtimeRestartRequired, false);
+            }),
+          );
+          if (runtimeScope !== undefined) {
+            yield* Scope.close(runtimeScope, Exit.void).pipe(Effect.ignore);
+            runtimeScope = undefined;
+          }
+        });
+
         const startAcpRuntime = Effect.fnUntraced(function* (
           threadId: ThreadId | null,
           resumeSessionId?: string,
         ) {
-          if (resumeSessionId !== undefined) yield* Ref.set(loadingSessionId, resumeSessionId);
-          const startup = Effect.gen(function* () {
-            yield* spawnAcpRuntime(threadId, resumeSessionId);
-            yield* wireAcpRuntimeHandlers(runtime, yield* Ref.get(runtimeCallbackGeneration));
-            return yield* runtime.start();
-          });
-          return yield* (flavor.withRuntimeStartup?.(startup) ?? startup).pipe(
-            Effect.onError(() => Ref.set(loadingSessionId, null)),
-          );
+          for (let attempt = 0; ; attempt += 1) {
+            if (resumeSessionId !== undefined) yield* Ref.set(loadingSessionId, resumeSessionId);
+            const startup = Effect.gen(function* () {
+              yield* spawnAcpRuntime(threadId, resumeSessionId);
+              yield* wireAcpRuntimeHandlers(runtime, yield* Ref.get(runtimeCallbackGeneration));
+              return yield* runtime.start();
+            });
+            const attemptExit = yield* Effect.result(
+              (flavor.withRuntimeStartup?.(startup) ?? startup).pipe(
+                Effect.onError(() => Ref.set(loadingSessionId, null)),
+              ),
+            );
+            if (Result.isSuccess(attemptExit)) {
+              return attemptExit.success;
+            }
+            const error = attemptExit.failure;
+            const retryDelayMs = openSessionRetryDelaysMs[attempt];
+            if (retryDelayMs !== undefined && (yield* isRetryableStartupError(error))) {
+              yield* cleanupFailedStartupAttempt();
+              yield* Effect.logWarning("retrying ACP session startup after transient error", {
+                driver,
+                attempt: attempt + 1,
+                maxRetries: openSessionRetryDelaysMs.length,
+                delayMs: retryDelayMs,
+                error,
+              });
+              yield* Effect.sleep(Duration.millis(retryDelayMs));
+              continue;
+            }
+            yield* flavor.onOpenSessionExhausted?.(error) ?? Effect.void;
+            return yield* error;
+          }
         });
 
         const restartAcpRuntime = Effect.fnUntraced(function* (threadId: ThreadId | null) {
@@ -10673,79 +10735,125 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           yield* runtimeCallbackPermit.withPermit(awaitAdmittedNativeResponses);
 
           // Keep live callbacks active until replacement startup succeeds.
-          const replacementGeneration = yield* allocateRuntimeCallbackGeneration;
-          const replacementScope = yield* Scope.make();
-          const replacementStartedAt = yield* Clock.currentTimeMillis;
-          const replacementAgentRequests = new Set<string>();
+          let replacementGeneration!: number;
+          let replacementScope!: Scope.Closeable;
+          let replacementStartedAt!: number;
+          let replacementAgentRequests!: Set<string>;
           type CandidateLifecycle =
             | { readonly _tag: "Starting" }
             | { readonly _tag: "Terminated"; readonly error: EffectAcpErrors.AcpError }
             | { readonly _tag: "Committed" };
-          const candidateLifecycle = yield* Ref.make<CandidateLifecycle>({ _tag: "Starting" });
-          const handleCandidateTermination: AcpAdapterRuntimeInput["onTermination"] = (error) =>
-            Ref.modify(
-              candidateLifecycle,
-              (current): readonly [Effect.Effect<void>, CandidateLifecycle] => {
-                if (current._tag === "Committed") {
-                  return [handleRuntimeTerminationAtGeneration(replacementGeneration), current];
-                }
-                return [
-                  Effect.void,
-                  current._tag === "Terminated"
-                    ? current
-                    : ({ _tag: "Terminated", error } as const),
-                ];
-              },
-            ).pipe(Effect.flatten);
-          const stagedSessionUpdates: Array<EffectAcpSchema.SessionNotification> = [];
-          let handleCandidateSessionUpdate: (
+          let candidateLifecycle!: Ref.Ref<CandidateLifecycle>;
+          let stagedSessionUpdates!: Array<EffectAcpSchema.SessionNotification>;
+          let handleCandidateSessionUpdate!: (
             notification: EffectAcpSchema.SessionNotification,
-          ) => Effect.Effect<void, EffectAcpErrors.AcpError> = (notification) =>
-            Effect.sync(() => {
-              stagedSessionUpdates.push(notification);
-            });
+          ) => Effect.Effect<void, EffectAcpErrors.AcpError>;
           let replacementMcpBridge: AcpMcpOverAcpBridge | undefined;
           let replacementCarriedStaticT3Mcp = false;
-          const startup = Effect.gen(function* () {
-            const mcpContext = yield* readSessionMcpContext(threadId);
-            replacementMcpBridge = yield* makeRuntimeMcpBridge(mcpContext, replacementScope);
-            replacementCarriedStaticT3Mcp = mcpContext.endpoint !== undefined;
-            const replacementRuntime = yield* flavor
-              .makeRuntime(
-                makeRuntimeInput(
-                  replacementGeneration,
-                  replacementAgentRequests,
-                  mcpContext,
-                  undefined,
-                  handleCandidateTermination,
-                ),
-              )
-              .pipe(
-                Effect.provideService(Scope.Scope, replacementScope),
-                Effect.provideService(SecureRandom.SecureRandom, random),
-                Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, childProcessSpawner),
-                Effect.provideService(AgentScope, agentScope),
-                Effect.provideService(AgentScopeThreadId, threadId ?? undefined),
+          let replacementSuccess!: {
+            readonly replacementRuntime: AcpSessionRuntime.AcpSessionRuntime["Service"];
+            readonly started: AcpSessionRuntime.AcpSessionRuntimeStartResult;
+          };
+
+          for (let attempt = 0; ; attempt += 1) {
+            replacementGeneration = yield* allocateRuntimeCallbackGeneration;
+            replacementScope = yield* Scope.make();
+            replacementStartedAt = yield* Clock.currentTimeMillis;
+            replacementAgentRequests = new Set<string>();
+            candidateLifecycle = yield* Ref.make<CandidateLifecycle>({ _tag: "Starting" });
+            const currentGeneration = replacementGeneration;
+            const currentLifecycle = candidateLifecycle;
+            const handleCandidateTermination: AcpAdapterRuntimeInput["onTermination"] = (error) =>
+              Ref.modify(
+                currentLifecycle,
+                (current): readonly [Effect.Effect<void>, CandidateLifecycle] => {
+                  if (current._tag === "Committed") {
+                    return [handleRuntimeTerminationAtGeneration(currentGeneration), current];
+                  }
+                  return [
+                    Effect.void,
+                    current._tag === "Terminated"
+                      ? current
+                      : ({ _tag: "Terminated", error } as const),
+                  ];
+                },
+              ).pipe(Effect.flatten);
+            stagedSessionUpdates = [];
+            handleCandidateSessionUpdate = (notification) =>
+              Effect.sync(() => {
+                stagedSessionUpdates.push(notification);
+              });
+            replacementMcpBridge = undefined;
+            replacementCarriedStaticT3Mcp = false;
+            const startup = Effect.gen(function* () {
+              const mcpContext = yield* readSessionMcpContext(threadId);
+              replacementMcpBridge = yield* makeRuntimeMcpBridge(mcpContext, replacementScope);
+              replacementCarriedStaticT3Mcp = mcpContext.endpoint !== undefined;
+              const replacementRuntime = yield* flavor
+                .makeRuntime(
+                  makeRuntimeInput(
+                    replacementGeneration,
+                    replacementAgentRequests,
+                    mcpContext,
+                    undefined,
+                    handleCandidateTermination,
+                  ),
+                )
+                .pipe(
+                  Effect.provideService(Scope.Scope, replacementScope),
+                  Effect.provideService(SecureRandom.SecureRandom, random),
+                  Effect.provideService(
+                    ChildProcessSpawner.ChildProcessSpawner,
+                    childProcessSpawner,
+                  ),
+                  Effect.provideService(AgentScope, agentScope),
+                  Effect.provideService(AgentScopeThreadId, threadId ?? undefined),
+                );
+              yield* replacementRuntime.handleSessionUpdate((notification) =>
+                Effect.suspend(() => handleCandidateSessionUpdate(notification)),
               );
-            yield* replacementRuntime.handleSessionUpdate((notification) =>
-              Effect.suspend(() => handleCandidateSessionUpdate(notification)),
-            );
-            yield* wireAcpRuntimeMcpHandlers(replacementRuntime, replacementMcpBridge);
-            const started = yield* replacementRuntime.start();
-            return { replacementRuntime, started };
-          });
-          const replacementExit = yield* Effect.exit(
-            (flavor.withRuntimeStartup?.(startup) ?? startup).pipe(
-              Effect.onInterrupt(() =>
-                Scope.close(replacementScope, Exit.void).pipe(Effect.ignore),
+              yield* wireAcpRuntimeMcpHandlers(replacementRuntime, replacementMcpBridge);
+              const started = yield* replacementRuntime.start();
+              return { replacementRuntime, started };
+            });
+            const replacementExit = yield* Effect.exit(
+              (flavor.withRuntimeStartup?.(startup) ?? startup).pipe(
+                Effect.onInterrupt(() =>
+                  Scope.close(replacementScope, Exit.void).pipe(Effect.ignore),
+                ),
               ),
-            ),
-          );
-          if (Exit.isFailure(replacementExit)) {
+            );
+            if (Exit.isSuccess(replacementExit)) {
+              replacementSuccess = replacementExit.value;
+              break;
+            }
             yield* runtimeCallbackPermit.withPermit(
               quarantineNativeTransportAtGeneration(replacementGeneration),
             );
             yield* Scope.close(replacementScope, Exit.void).pipe(Effect.ignore);
+            const failureOpt = Cause.findErrorOption(replacementExit.cause);
+            const retryDelayMs = openSessionRetryDelaysMs[attempt];
+            if (
+              Option.isSome(failureOpt) &&
+              retryDelayMs !== undefined &&
+              (yield* isRetryableStartupError(failureOpt.value))
+            ) {
+              yield* Effect.logWarning(
+                "retrying ACP replacement session startup after transient error",
+                {
+                  driver,
+                  attempt: attempt + 1,
+                  maxRetries: openSessionRetryDelaysMs.length,
+                  delayMs: retryDelayMs,
+                  error: failureOpt.value,
+                },
+              );
+              yield* Effect.sleep(Duration.millis(retryDelayMs));
+              continue;
+            }
+            if (Option.isSome(failureOpt)) {
+              yield* flavor.onOpenSessionExhausted?.(failureOpt.value) ?? Effect.void;
+            }
             return yield* Effect.failCause(replacementExit.cause);
           }
 
@@ -10755,7 +10863,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                 Effect.gen(function* () {
                   yield* awaitAdmittedNativeResponses;
                   yield* wireAcpRuntimeHandlers(
-                    replacementExit.value.replacementRuntime,
+                    replacementSuccess.replacementRuntime,
                     replacementGeneration,
                     {
                       sessionUpdates: false,
@@ -10775,7 +10883,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                     return yield* lifecycle.error;
                   }
                   yield* quarantineNativeTransportAtGeneration(previousGeneration);
-                  runtime = replacementExit.value.replacementRuntime;
+                  runtime = replacementSuccess.replacementRuntime;
                   runtimeScope = replacementScope;
                   runtimeStartedAt = replacementStartedAt;
                   runtimeThreadId = threadId;
@@ -10785,10 +10893,10 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                   yield* Ref.set(runtimeCallbackGeneration, replacementGeneration);
                   prepareTerminalEnvironment(
                     yield* readSessionTerminalEnvironment(threadId),
-                    replacementExit.value.started.sessionId,
+                    replacementSuccess.started.sessionId,
                   );
-                  yield* wireAcpRuntimeTerminalHandlers(replacementExit.value.replacementRuntime);
-                  yield* commitSessionState(replacementExit.value.started);
+                  yield* wireAcpRuntimeTerminalHandlers(replacementSuccess.replacementRuntime);
+                  yield* commitSessionState(replacementSuccess.started);
                   while (true) {
                     const buffered = stagedSessionUpdates.splice(0, stagedSessionUpdates.length);
                     if (buffered.length === 0) {
@@ -10835,7 +10943,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                 ),
               ),
             );
-          return replacementExit.value.started;
+          return replacementSuccess.started;
         });
 
         const commitReplacementSession = Effect.fn("AcpAdapter.commitReplacementSession")(
@@ -10998,9 +11106,35 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             yield* reportStartupPhase("resume");
             const usedResume =
               canResumeSession && (flavor.preferResumeSession === true || !canLoadSession);
-            const activatedSession = usedResume
-              ? yield* runtime.resumeSession(sessionId, activationOptions)
-              : yield* runtime.loadSession(sessionId, activationOptions);
+            let activatedSession!: AcpSessionRuntime.AcpSessionRuntimeStartResult;
+            for (let attempt = 0; ; attempt += 1) {
+              const attemptExit = yield* Effect.result(
+                usedResume
+                  ? runtime.resumeSession(sessionId, activationOptions)
+                  : runtime.loadSession(sessionId, activationOptions),
+              );
+              if (Result.isSuccess(attemptExit)) {
+                activatedSession = attemptExit.success;
+                break;
+              }
+              const error = attemptExit.failure;
+              const retryDelayMs = openSessionRetryDelaysMs[attempt];
+              if (retryDelayMs !== undefined && (yield* isRetryableStartupError(error))) {
+                yield* cleanupFailedStartupAttempt();
+                yield* Effect.logWarning("retrying ACP session activation after transient error", {
+                  driver,
+                  attempt: attempt + 1,
+                  maxRetries: openSessionRetryDelaysMs.length,
+                  delayMs: retryDelayMs,
+                  error,
+                });
+                yield* Effect.sleep(Duration.millis(retryDelayMs));
+                yield* restartAcpRuntime(threadId);
+                continue;
+              }
+              yield* flavor.onOpenSessionExhausted?.(error) ?? Effect.void;
+              return yield* error;
+            }
             yield* Ref.set(
               resumedSessionAwaitingFirstPrompt,
               usedResume ? activatedSession.sessionId : null,
