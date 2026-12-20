@@ -279,6 +279,7 @@ import { turnScopedSelectionTransition } from "@t3tools/provider-core/server/sel
 import { providerMessageTextWithAttachmentPaths } from "@t3tools/provider-core/server/attachmentPrompt";
 import {
   hasRetiredTaskAppContextKeys,
+  isLeadingSlashCommandText,
   isPersistentAppContextEntry,
   type AppContextEntry,
 } from "@t3tools/provider-core/server/appContextDelivery";
@@ -3767,7 +3768,7 @@ const withClaudeAppContext = (
     (!allowLeadingSlash &&
       !message.client_composed &&
       typeof content === "string" &&
-      content.startsWith("/"))
+      isLeadingSlashCommandText(content))
   ) {
     return message;
   }
@@ -15996,7 +15997,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             const appContextRetired =
               promptUuid !== null &&
               !turnInput.resume &&
-              (allowTaskLeadingSlash || !promptText.startsWith("/")) &&
+              (allowTaskLeadingSlash || !isLeadingSlashCommandText(promptText)) &&
               hasRetiredTaskAppContextKeys(delivered?.keys(), appContext);
             let appContextSent = false;
             const userMessage =
@@ -16664,7 +16665,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               !allowTaskLeadingSlash &&
               !steerMessage.client_composed &&
               typeof steerMessage.message.content === "string" &&
-              steerMessage.message.content.startsWith("/");
+              isLeadingSlashCommandText(steerMessage.message.content);
             const appContextChanged =
               userMessage !== steerMessage ||
               (!isSlashSteer && hasRetiredTaskAppContextKeys(seenAppContext?.keys(), appContext));

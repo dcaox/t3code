@@ -1,8 +1,25 @@
 import type { ProviderAdapterTurnInput } from "./ProviderAdapter.ts";
 
 export const CURRENT_TASK_APP_CONTEXT_KEY_PREFIX = "t3_current_task_";
+export const ROLE_INIT_APP_CONTEXT_KEY = "t3_role_init";
+export const ROLE_INIT_APP_CONTEXT_KEY_PREFIX = "t3_role_init_";
+
+// A first word with a second slash is a filesystem path (e.g. `/home/user/file.ts`), not a slash command.
+const LEADING_SLASH_COMMAND_RE = /^\s*\/[^\s/]+(?:\s|$)/u;
+
+export function isLeadingSlashCommandText(text: string): boolean {
+  return LEADING_SLASH_COMMAND_RE.test(text);
+}
 
 export type AppContextEntry = NonNullable<ProviderAdapterTurnInput["appContext"]>[number];
+
+export function isManagedPersistentAppContextKey(key: string): boolean {
+  return (
+    key.startsWith(CURRENT_TASK_APP_CONTEXT_KEY_PREFIX) ||
+    key === ROLE_INIT_APP_CONTEXT_KEY ||
+    key.startsWith(ROLE_INIT_APP_CONTEXT_KEY_PREFIX)
+  );
+}
 
 export function isPersistentAppContextEntry(entry: AppContextEntry): boolean {
   return entry.delivery !== "current";
@@ -26,14 +43,13 @@ export function retiredTaskAppContextKeys(
     (appContext ?? [])
       .filter(
         (entry) =>
-          isPersistentAppContextEntry(entry) &&
-          entry.key.startsWith(CURRENT_TASK_APP_CONTEXT_KEY_PREFIX),
+          isPersistentAppContextEntry(entry) && isManagedPersistentAppContextKey(entry.key),
       )
       .map((entry) => entry.key),
   );
   const retired: Array<string> = [];
   for (const key of seenKeys) {
-    if (key.startsWith(CURRENT_TASK_APP_CONTEXT_KEY_PREFIX) && !activeTaskKeys.has(key)) {
+    if (isManagedPersistentAppContextKey(key) && !activeTaskKeys.has(key)) {
       retired.push(key);
     }
   }
@@ -54,15 +70,12 @@ export function mergePersistentAppContext(
   const incomingPersistent = (incoming ?? []).filter(isPersistentAppContextEntry);
   const activeTaskKeys = new Set(
     incomingPersistent
-      .filter((entry) => entry.key.startsWith(CURRENT_TASK_APP_CONTEXT_KEY_PREFIX))
+      .filter((entry) => isManagedPersistentAppContextKey(entry.key))
       .map((entry) => entry.key),
   );
   const merged = new Map<string, AppContextEntry>();
   for (const entry of (base ?? []).filter(isPersistentAppContextEntry)) {
-    if (
-      entry.key.startsWith(CURRENT_TASK_APP_CONTEXT_KEY_PREFIX) &&
-      !activeTaskKeys.has(entry.key)
-    ) {
+    if (isManagedPersistentAppContextKey(entry.key) && !activeTaskKeys.has(entry.key)) {
       continue;
     }
     merged.set(entry.key, entry);

@@ -8,8 +8,10 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import type { ProjectionStoreV2Error } from "./ProjectionStore.ts";
 import { MCP_APP_MODEL_CONTEXT_MAX_BYTES } from "../mcpApps/McpAppModelContext.ts";
+import { isSlashCommandMessage } from "./ContextHandoffDelivery.ts";
 import { readLongTaskContext, type ReadLongTaskContextResult } from "./LongTaskContextSource.ts";
 import {
+  parseLeadingRuntimePromptMarker,
   resolveRuntimePromptSlot,
   shouldLogRuntimePromptWarning,
   type RuntimePromptSlot,
@@ -44,15 +46,28 @@ type Store = {
     Pick<OrchestrationV2ThreadShell, "latestUserAuthoredMessageAt"> | null,
     ProjectionStoreV2Error
   >;
+  readonly getThreadRecords?: (
+    threadId: ThreadId,
+    fields: ReadonlyArray<"messages">,
+    filter?: { readonly messageRoles?: ReadonlyArray<"user"> },
+  ) => Effect.Effect<
+    { readonly messages: ReadonlyArray<{ readonly text: string }> },
+    ProjectionStoreV2Error
+  >;
 };
 
 const CODEX_SINGLE_NOTE_MAX_BYTES = 4000;
 const ANCHOR_KEY_PREFIX = "t3_current_task_";
+const ROLE_INIT_KEY = "t3_role_init";
 const SIGNAL_KEY = "t3_task_signal";
 const HUMAN_TURN_KEY = "t3_human_turn";
 const RUNTIME_EVENT_KEY = "t3_runtime_event";
 const ANCHOR_OVERFLOW_NOTICE =
   "任务快照超过宿主上下文容量。旧快照可能失效，执行前回到当前任务 state.md 核实有效约束与最新修订。";
+const ANCHOR_OVERFLOW_ESCAPED = escapeNoteXml(ANCHOR_OVERFLOW_NOTICE);
+const ANCHOR_OVERFLOW_BYTES = Buffer.byteLength(ANCHOR_OVERFLOW_ESCAPED);
+const MAX_ROLE_INIT_BYTES = MCP_APP_MODEL_CONTEXT_MAX_BYTES - ANCHOR_OVERFLOW_BYTES;
+const LEADING_SENDER_NOTE_RE = /^(\[T3 Code: [^\n]*\.\]\n\n)([\s\S]*)$/;
 const TEXT_ONLY_DRIVERS: ReadonlySet<string> = new Set(["opencode", "pi"]);
 const RENDERING_DRIVERS: ReadonlySet<string> = new Set([
   "codex",
@@ -61,6 +76,21 @@ const RENDERING_DRIVERS: ReadonlySet<string> = new Set([
   "acpRegistry",
   ...TEXT_ONLY_DRIVERS,
 ]);
+
+export function isLongTaskContextRenderingDriver(driver: string): boolean {
+  return RENDERING_DRIVERS.has(driver);
+}
+
+function splitLeadingSenderNote(body: string): {
+  readonly senderNotePrefix: string;
+  readonly body: string;
+} {
+  const match = LEADING_SENDER_NOTE_RE.exec(body);
+  if (match === null) {
+    return { senderNotePrefix: "", body };
+  }
+  return { senderNotePrefix: match[1]!, body: match[2]! };
+}
 
 export function isLocallyIsolatedThread(thread: LongTaskThread, expectedId: ThreadId): boolean {
   return (
@@ -158,17 +188,17 @@ function splitIntoChunkNotes(
 function taskSnapshotNotes(
   anchorText: string,
   delivery: "anchor" | "current",
+  maxBytes = MCP_APP_MODEL_CONTEXT_MAX_BYTES,
 ): {
   readonly notes: ReadonlyArray<Note>;
   readonly usedBytes: number;
 } {
   const escaped = escapeNoteXml(anchorText);
   const bytes = Buffer.byteLength(escaped);
-  if (bytes > MCP_APP_MODEL_CONTEXT_MAX_BYTES) {
-    const overflowEscaped = escapeNoteXml(ANCHOR_OVERFLOW_NOTICE);
+  if (bytes > maxBytes) {
     return {
-      notes: [{ key: `${ANCHOR_KEY_PREFIX}0`, text: overflowEscaped, delivery }],
-      usedBytes: Buffer.byteLength(overflowEscaped),
+      notes: [{ key: `${ANCHOR_KEY_PREFIX}0`, text: ANCHOR_OVERFLOW_ESCAPED, delivery }],
+      usedBytes: ANCHOR_OVERFLOW_BYTES,
     };
   }
   return {
@@ -214,6 +244,11 @@ export function makeLongTaskContext(
       readonly anchorChunkCount: number;
     }
   >();
+  // Remember the resolved persistent role slot per subagent thread (including explicit `[slot:*]`
+  // overrides and `"none"` for unmarked research subagents) so compaction and follow-ups re-inject
+  // the same slot without re-reading SQLite; on cold server restart, recover from Turn 1's stored
+  // user message via `store.getThreadRecords`.
+  const roleAnchorSlotByThread = new Map<ThreadId, RuntimePromptSlot | "none">();
 
   const loadSlot = (slot: RuntimePromptSlot) =>
     Effect.promise(() => resolveRuntimePromptSlot(slot, env)).pipe(
@@ -223,6 +258,107 @@ export function makeLongTaskContext(
           : Effect.void,
       ),
     );
+
+  type RoleInitBodyTransform =
+    | { readonly kind: "replace_body"; readonly body: string }
+    | { readonly kind: "strip_prefix"; readonly prefix: string };
+
+  const resolveRoleInitAnchor = (
+    thread: LongTaskThread,
+    bodyAfterSenderNote: string,
+    isInitialTurn: boolean,
+  ): Effect.Effect<{
+    readonly notes: ReadonlyArray<Note>;
+    readonly usedBytes: number;
+    readonly bodyTransform?: RoleInitBodyTransform;
+    readonly explicitDisabled?: boolean;
+  }> =>
+    Effect.gen(function* () {
+      if (thread.lineage.relationshipToParent !== "subagent") {
+        return { notes: [], usedBytes: 0 };
+      }
+
+      let slot: RuntimePromptSlot | "none" | undefined = roleAnchorSlotByThread.get(thread.id);
+      let markerRemainder: string | undefined;
+
+      if (slot === undefined) {
+        let initialBody = "";
+        if (isInitialTurn) {
+          initialBody = bodyAfterSenderNote;
+        } else if (store.getThreadRecords !== undefined) {
+          const records = yield* store
+            .getThreadRecords(thread.id, ["messages"], { messageRoles: ["user"] })
+            .pipe(Effect.orElseSucceed(() => ({ messages: [] })));
+          const firstUserMessage = records.messages[0]?.text;
+          if (firstUserMessage !== undefined) {
+            initialBody = splitLeadingSenderNote(firstUserMessage).body;
+          }
+        }
+
+        const parsedMarker = parseLeadingRuntimePromptMarker(initialBody);
+        if (parsedMarker.matched) {
+          slot = parsedMarker.slot;
+          if (isInitialTurn && parsedMarker.remainder.length > 0) {
+            markerRemainder = parsedMarker.remainder;
+          }
+        } else {
+          const trimmedInitial = initialBody.trimStart();
+          for (const candidate of ["cold_audit_observer", "review_init", "writer_init"] as const) {
+            const candidateSlot = yield* loadSlot(candidate);
+            if (candidateSlot.text !== undefined && trimmedInitial.startsWith(candidateSlot.text)) {
+              slot = candidate;
+              break;
+            }
+          }
+          if (slot === undefined) {
+            if (thread.delegatedRole === "review") {
+              slot = "review_init";
+            } else if (thread.delegatedRole === "research") {
+              slot = "none";
+            } else {
+              slot = "writer_init";
+            }
+          }
+        }
+        roleAnchorSlotByThread.set(thread.id, slot);
+      } else if (isInitialTurn) {
+        const parsedMarker = parseLeadingRuntimePromptMarker(bodyAfterSenderNote);
+        if (parsedMarker.matched && parsedMarker.remainder.length > 0) {
+          markerRemainder = parsedMarker.remainder;
+        }
+      }
+
+      if (slot === "none") {
+        return { notes: [], usedBytes: 0 };
+      }
+
+      const resolved = yield* loadSlot(slot);
+      if (resolved.text === undefined) {
+        return {
+          notes: [],
+          usedBytes: 0,
+          explicitDisabled: true,
+          ...(markerRemainder !== undefined
+            ? { bodyTransform: { kind: "replace_body" as const, body: markerRemainder } }
+            : {}),
+        };
+      }
+      const escaped = escapeNoteXml(resolved.text);
+      const notes = splitIntoChunkNotes(escaped, "anchor", (index) =>
+        index === 0 ? ROLE_INIT_KEY : `${ROLE_INIT_KEY}_${index}`,
+      );
+      const bodyTransform: RoleInitBodyTransform | undefined =
+        markerRemainder !== undefined
+          ? { kind: "replace_body", body: markerRemainder }
+          : isInitialTurn
+            ? { kind: "strip_prefix", prefix: resolved.text }
+            : undefined;
+      return {
+        notes,
+        usedBytes: Buffer.byteLength(escaped),
+        ...(bodyTransform === undefined ? {} : { bodyTransform }),
+      };
+    });
 
   const resolveBoundWithAncestorFallback = (thread: LongTaskThread, allowReviewer: boolean) =>
     Effect.gen(function* () {
@@ -298,85 +434,139 @@ export function makeLongTaskContext(
     }
     const taskRequest = input.message.taskContextRequest;
     const hasTaskContextRequest = taskRequest !== undefined;
-    const text = input.message.text.slice(input.inlineContextLength ?? 0);
+    const prefixLen = input.inlineContextLength ?? 0;
+    const inlineHead = input.message.text.slice(0, prefixLen);
+    const text = input.message.text.slice(prefixLen);
     if (
       !hasTaskContextRequest &&
-      (text.trimStart().startsWith("/") || (!text.trim() && !input.message.attachments.length))
+      (isSlashCommandMessage({ role: "user", text, taskContextRequest: taskRequest }) ||
+        (!text.trim() && !input.message.attachments.length))
     ) {
       return Effect.succeed(input);
     }
     const id = input.threadId;
     const isTextOnlyDriver = TEXT_ONLY_DRIVERS.has(driver);
-    const attach = (notes: ReadonlyArray<Note>): T => {
-      if (notes.length === 0) return input;
+    const directHuman = isDirectHumanMessage(input.message);
+    const { senderNotePrefix, body: textBody } = directHuman
+      ? { senderNotePrefix: "", body: text }
+      : splitLeadingSenderNote(text);
+    const applyBodyTransform = (
+      body: string,
+      transform: RoleInitBodyTransform | undefined,
+    ): string => {
+      if (transform === undefined) return body;
+      if (transform.kind === "replace_body") {
+        return transform.body;
+      }
+      if (transform.prefix.length === 0) return body;
+      const trimmedStartOffset = body.length - body.trimStart().length;
+      const trimmedBody = body.slice(trimmedStartOffset);
+      if (trimmedBody.startsWith(`${transform.prefix}\n\n`)) {
+        return trimmedBody.slice(transform.prefix.length + 2);
+      }
+      return body;
+    };
+    const attach = (notes: ReadonlyArray<Note>, bodyTransform?: RoleInitBodyTransform): T => {
+      const nextBody = applyBodyTransform(textBody, bodyTransform);
+      const reassembledText = senderNotePrefix + nextBody;
+      const textChanged = reassembledText !== text;
+      if (notes.length === 0 && !textChanged) return input;
       if (isTextOnlyDriver) {
         const rendered = notes
           .map((note) => `<external_${note.key}>${note.text}</external_${note.key}>`)
           .join("\n\n");
+        const nextRenderedText =
+          rendered.length > 0
+            ? reassembledText.length > 0
+              ? `${rendered}\n\n${reassembledText}`
+              : rendered
+            : reassembledText;
         return {
           ...input,
           message: {
             ...input.message,
-            text: text.length > 0 ? `${rendered}\n\n${text}` : rendered,
+            text: inlineHead + nextRenderedText,
           },
         };
       }
       return {
         ...input,
-        appContext: [...(input.appContext ?? []), ...notes],
+        ...(textChanged
+          ? {
+              message: {
+                ...input.message,
+                text: inlineHead + reassembledText,
+              },
+            }
+          : {}),
+        ...(notes.length > 0 ? { appContext: [...(input.appContext ?? []), ...notes] } : {}),
       };
     };
-    const directHuman = isDirectHumanMessage(input.message);
 
     // Ordinary direct human chat defaults to OFF — short-circuit BEFORE reading task directory.
-    // Inject only the single unified `human_turn` short reminder (empty slot disables).
+    // Inject only the single unified `human_turn` short reminder (empty slot disables), plus the
+    // persistent subagent `t3_role_init` anchor when a human messages a delegated subagent directly.
     if (directHuman && !hasTaskContextRequest) {
       return Effect.gen(function* () {
         const thread = yield* store.getThread(id);
         if (!isLocallyIsolatedThread(thread, id)) return input;
+        const roleInit = yield* resolveRoleInitAnchor(thread, textBody, input.runOrdinal === 1);
+        const fitRoleNotes = roleInit.usedBytes <= MAX_ROLE_INIT_BYTES ? roleInit.notes : [];
         const humanTurnSlot = yield* loadSlot("human_turn");
-        if (humanTurnSlot.text === undefined) {
-          return input;
-        }
-        return attach([
-          {
-            key: HUMAN_TURN_KEY,
-            text: escapeNoteXml(humanTurnSlot.text),
-            delivery: "current",
-          },
-        ]);
+        const humanNotes: ReadonlyArray<Note> =
+          humanTurnSlot.text === undefined
+            ? []
+            : [
+                {
+                  key: HUMAN_TURN_KEY,
+                  text: escapeNoteXml(humanTurnSlot.text),
+                  delivery: "current",
+                },
+              ];
+        const effectiveTransform =
+          fitRoleNotes.length > 0 || roleInit.explicitDisabled ? roleInit.bodyTransform : undefined;
+        return attach([...fitRoleNotes, ...humanNotes], effectiveTransform);
       }).pipe(Effect.orElseSucceed(() => input));
     }
 
     // Explicit one-shot `/task` (or `/t3-task`) — inject `state.md` + `task_resume` once with
     // `delivery: "current"` so the very next ordinary message returns to OFF and compaction never
-    // replays a stale persistent anchor.
+    // replays a stale persistent anchor. Preserve any persistent `t3_role_init` on subagents.
     if (hasTaskContextRequest) {
       return Effect.gen(function* () {
         const thread = yield* store.getThread(id);
         if (!isLocallyIsolatedThread(thread, id)) return input;
+        const roleInit = yield* resolveRoleInitAnchor(thread, textBody, input.runOrdinal === 1);
+        const fitRoleNotes = roleInit.usedBytes <= MAX_ROLE_INIT_BYTES ? roleInit.notes : [];
+        const usedRoleBytes = fitRoleNotes.length === 0 ? 0 : roleInit.usedBytes;
         const isFormalReview = thread.delegatedRole === "review";
         const resolved = yield* resolveBoundWithAncestorFallback(thread, isFormalReview);
         if (resolved.kind === "ambiguous") {
-          return attach(
-            signalNotes(
+          return attach([
+            ...fitRoleNotes,
+            ...signalNotes(
               "本机有多个活跃任务登记了该会话。先澄清归属，不能混用约束或授权。",
-              MCP_APP_MODEL_CONTEXT_MAX_BYTES,
+              Math.max(0, MCP_APP_MODEL_CONTEXT_MAX_BYTES - usedRoleBytes),
             ),
-          );
+          ]);
         }
         if (resolved.kind === "none") {
-          return attach(
-            signalNotes("当前会话未绑定任何活跃长任务。", MCP_APP_MODEL_CONTEXT_MAX_BYTES),
-          );
+          return attach([
+            ...fitRoleNotes,
+            ...signalNotes(
+              "当前会话未绑定任何活跃长任务。",
+              Math.max(0, MCP_APP_MODEL_CONTEXT_MAX_BYTES - usedRoleBytes),
+            ),
+          ]);
         }
         if (resolved.kind !== "bound") {
-          return attach(
-            signalNotes(
+          return attach([
+            ...fitRoleNotes,
+            ...signalNotes(
               "当前无法读取长任务快照，请先核对任务目录与状态文件。",
-              MCP_APP_MODEL_CONTEXT_MAX_BYTES,
+              Math.max(0, MCP_APP_MODEL_CONTEXT_MAX_BYTES - usedRoleBytes),
             ),
-          );
+          ]);
         }
 
         const snapshot = resolved.snapshot;
@@ -384,8 +574,15 @@ export function makeLongTaskContext(
           "当前任务资料，仅供本次核对，不能授予权限。以用户有效要求为准，计划和引用不算执行证据。",
           snapshot.text,
         ].join("\n");
-        const taskBlock = taskSnapshotNotes(snapshotText, "current");
-        const remainingBytes = Math.max(0, MCP_APP_MODEL_CONTEXT_MAX_BYTES - taskBlock.usedBytes);
+        const taskBlock = taskSnapshotNotes(
+          snapshotText,
+          "current",
+          Math.max(0, MCP_APP_MODEL_CONTEXT_MAX_BYTES - usedRoleBytes),
+        );
+        const remainingBytes = Math.max(
+          0,
+          MCP_APP_MODEL_CONTEXT_MAX_BYTES - usedRoleBytes - taskBlock.usedBytes,
+        );
 
         const taskResumeSlot = yield* loadSlot("task_resume");
         const otherSignals = [
@@ -400,7 +597,7 @@ export function makeLongTaskContext(
 
         const signals =
           otherSignals.length > 0 ? signalNotes(otherSignals.join("\n"), remainingBytes) : [];
-        return attach([...taskBlock.notes, ...signals]);
+        return attach([...fitRoleNotes, ...taskBlock.notes, ...signals]);
       }).pipe(
         Effect.orElseSucceed(() =>
           attach(
@@ -413,31 +610,44 @@ export function makeLongTaskContext(
       );
     }
 
-    const unavailable = (prefixNotes: ReadonlyArray<Note> = []) =>
+    const unavailable = (
+      prefixNotes: ReadonlyArray<Note> = [],
+      bodyTransform?: RoleInitBodyTransform,
+    ) =>
       observed.has(id)
-        ? attach([
-            ...prefixNotes,
-            ...signalNotes(
-              "上次的长任务约束快照已无法确认。旧的 t3_current_task_* 约束与授权均视为失效，不要沿用旧授权，回到任务根核对当前范围。",
-              Math.max(
-                0,
-                MCP_APP_MODEL_CONTEXT_MAX_BYTES -
-                  prefixNotes.reduce((sum, note) => sum + Buffer.byteLength(note.text), 0),
+        ? attach(
+            [
+              ...prefixNotes,
+              ...signalNotes(
+                "上次的长任务约束快照已无法确认。旧的 t3_current_task_* 约束与授权均视为失效，不要沿用旧授权，回到任务根核对当前范围。",
+                Math.max(
+                  0,
+                  MCP_APP_MODEL_CONTEXT_MAX_BYTES -
+                    prefixNotes.reduce((sum, note) => sum + Buffer.byteLength(note.text), 0),
+                ),
               ),
-            ),
-          ])
-        : attach(prefixNotes);
+            ],
+            bodyTransform,
+          )
+        : attach(prefixNotes, bodyTransform);
 
     // Non-direct-human turns (child callbacks, scheduled patrols, delegated owners, formal reviewers).
-    let resolvedEventNotes: ReadonlyArray<Note> = [];
+    let resolvedFallbackNotes: ReadonlyArray<Note> = [];
+    let resolvedBodyTransform: RoleInitBodyTransform | undefined;
     return Effect.gen(function* () {
       const thread = yield* store.getThread(id);
       if (!isLocallyIsolatedThread(thread, id)) return input;
 
-      // Hot-reloaded collaboration event slots fire BEFORE meta.md binding checks so unbound
-      // threads still receive callback_milestone / review_followup / writer_revision.
+      // Hot-reloaded persistent role anchor (`t3_role_init`) and collaboration event slots fire
+      // BEFORE meta.md binding checks so bound AND unbound local subagents survive context
+      // compaction and pick up live runtime-prompts.md edits without restarting.
       const isCallbackMilestone = input.message.delegatedCompletion === true;
       const isInitialTurn = input.runOrdinal === 1;
+      const roleInit = yield* resolveRoleInitAnchor(thread, textBody, isInitialTurn);
+      const fitRoleNotes = roleInit.usedBytes <= MAX_ROLE_INIT_BYTES ? roleInit.notes : [];
+      const usedRoleBytes = fitRoleNotes.length === 0 ? 0 : roleInit.usedBytes;
+      const effectiveRoleTransform =
+        fitRoleNotes.length > 0 || roleInit.explicitDisabled ? roleInit.bodyTransform : undefined;
       const isAgentFollowup =
         !isCallbackMilestone && input.message.senderThreadId != null && !isInitialTurn;
       const eventSlot: RuntimePromptSlot | undefined = isCallbackMilestone
@@ -458,7 +668,10 @@ export function makeLongTaskContext(
                 delivery: "current",
               },
             ];
-      resolvedEventNotes = eventNotes;
+      const baseNotes: ReadonlyArray<Note> = [...fitRoleNotes, ...eventNotes];
+      resolvedFallbackNotes = baseNotes;
+      resolvedBodyTransform = effectiveRoleTransform;
+      const baseBytes = baseNotes.reduce((sum, note) => sum + Buffer.byteLength(note.text), 0);
       const eventBytes = eventNotes.reduce((sum, note) => sum + Buffer.byteLength(note.text), 0);
 
       // Formal `role="review"` threads inherit `state.md` via verified 1-2 hop lineage with zero
@@ -467,38 +680,49 @@ export function makeLongTaskContext(
       if (thread.delegatedRole === "review") {
         const resolved = yield* resolveBoundWithAncestorFallback(thread, true);
         if (resolved.kind === "ambiguous") {
-          return attach([
-            ...eventNotes,
-            ...signalNotes(
-              "本机有多个活跃任务登记了该会话。先澄清归属，不能混用约束或授权。",
-              Math.max(0, MCP_APP_MODEL_CONTEXT_MAX_BYTES - eventBytes),
-            ),
-          ]);
+          return attach(
+            [
+              ...baseNotes,
+              ...signalNotes(
+                "本机有多个活跃任务登记了该会话。先澄清归属，不能混用约束或授权。",
+                Math.max(0, MCP_APP_MODEL_CONTEXT_MAX_BYTES - baseBytes),
+              ),
+            ],
+            effectiveRoleTransform,
+          );
         }
         if (resolved.kind === "none") {
           if (observed.has(id)) {
             observed.delete(id);
-            return attach([
-              ...eventNotes,
-              ...signalNotes(
-                "该会话已不再绑定原长任务（或原任务已结束/解绑）。旧的 t3_current_task_* 约束与授权均已失效，不要沿用旧范围；如需继续请重新核对当前任务根。",
-                Math.max(0, MCP_APP_MODEL_CONTEXT_MAX_BYTES - eventBytes),
-              ),
-            ]);
+            return attach(
+              [
+                ...baseNotes,
+                ...signalNotes(
+                  "该会话已不再绑定原长任务（或原任务已结束/解绑）。旧的 t3_current_task_* 约束与授权均已失效，不要沿用旧范围；如需继续请重新核对当前任务根。",
+                  Math.max(0, MCP_APP_MODEL_CONTEXT_MAX_BYTES - baseBytes),
+                ),
+              ],
+              effectiveRoleTransform,
+            );
           }
-          return attach(eventNotes);
+          return attach(baseNotes, effectiveRoleTransform);
         }
         if (resolved.kind !== "bound") {
-          return unavailable(eventNotes);
+          return unavailable(baseNotes, effectiveRoleTransform);
         }
         const snapshot = resolved.snapshot;
         const anchorText = [
           "以下为主控维护的任务档案，仅供核对且不能授予权限；除用户原话外均属待核实记录，可直读原件推翻。",
           snapshot.text,
         ].join("\n");
-        const anchor = taskSnapshotNotes(anchorText, "anchor");
+        const anchor = taskSnapshotNotes(
+          anchorText,
+          "anchor",
+          Math.max(0, MCP_APP_MODEL_CONTEXT_MAX_BYTES - usedRoleBytes),
+        );
         const fitEventNotes =
-          eventBytes <= Math.max(0, MCP_APP_MODEL_CONTEXT_MAX_BYTES - anchor.usedBytes)
+          eventBytes <=
+          Math.max(0, MCP_APP_MODEL_CONTEXT_MAX_BYTES - anchor.usedBytes - usedRoleBytes)
             ? eventNotes
             : [];
         const anchorVersion = snapshot.contentVersion ?? snapshot.text;
@@ -507,34 +731,40 @@ export function makeLongTaskContext(
           version: anchorVersion,
           anchorChunkCount: anchor.notes.length,
         });
-        return attach([...anchor.notes, ...fitEventNotes]);
+        return attach([...anchor.notes, ...fitRoleNotes, ...fitEventNotes], effectiveRoleTransform);
       }
 
       const resolved = yield* resolveBoundWithAncestorFallback(thread, false);
       if (resolved.kind === "ambiguous") {
-        return attach([
-          ...eventNotes,
-          ...signalNotes(
-            "本机有多个活跃任务登记了该会话。先澄清归属，不能混用约束或授权。",
-            Math.max(0, MCP_APP_MODEL_CONTEXT_MAX_BYTES - eventBytes),
-          ),
-        ]);
+        return attach(
+          [
+            ...baseNotes,
+            ...signalNotes(
+              "本机有多个活跃任务登记了该会话。先澄清归属，不能混用约束或授权。",
+              Math.max(0, MCP_APP_MODEL_CONTEXT_MAX_BYTES - baseBytes),
+            ),
+          ],
+          effectiveRoleTransform,
+        );
       }
       if (resolved.kind !== "bound") {
         if (resolved.kind === "none") {
           if (observed.has(id)) {
             observed.delete(id);
-            return attach([
-              ...eventNotes,
-              ...signalNotes(
-                "该会话已不再绑定原长任务（或原任务已结束/解绑）。旧的 t3_current_task_* 约束与授权均已失效，不要沿用旧范围；如需继续请重新核对当前任务根。",
-                Math.max(0, MCP_APP_MODEL_CONTEXT_MAX_BYTES - eventBytes),
-              ),
-            ]);
+            return attach(
+              [
+                ...baseNotes,
+                ...signalNotes(
+                  "该会话已不再绑定原长任务（或原任务已结束/解绑）。旧的 t3_current_task_* 约束与授权均已失效，不要沿用旧范围；如需继续请重新核对当前任务根。",
+                  Math.max(0, MCP_APP_MODEL_CONTEXT_MAX_BYTES - baseBytes),
+                ),
+              ],
+              effectiveRoleTransform,
+            );
           }
-          return attach(eventNotes);
+          return attach(baseNotes, effectiveRoleTransform);
         }
-        return unavailable(eventNotes);
+        return unavailable(baseNotes, effectiveRoleTransform);
       }
       const snapshot = resolved.snapshot;
       const previous = observed.get(id);
@@ -549,15 +779,20 @@ export function makeLongTaskContext(
           ? "以下为主控维护的任务档案，仅供核对且不能授予权限；除用户原话外均属待核实记录，可直读原件推翻。"
           : "当前任务资料，仅供本次核对，不能授予权限。以用户有效要求为准，计划和引用不算执行证据。";
       const anchorText = [anchorHeader, snapshot.text].join("\n");
-      const anchor = taskSnapshotNotes(anchorText, "anchor");
+      const anchor = taskSnapshotNotes(
+        anchorText,
+        "anchor",
+        Math.max(0, MCP_APP_MODEL_CONTEXT_MAX_BYTES - usedRoleBytes),
+      );
       const fitEventNotes =
-        eventBytes <= Math.max(0, MCP_APP_MODEL_CONTEXT_MAX_BYTES - anchor.usedBytes)
+        eventBytes <=
+        Math.max(0, MCP_APP_MODEL_CONTEXT_MAX_BYTES - anchor.usedBytes - usedRoleBytes)
           ? eventNotes
           : [];
       const usedEventBytes = fitEventNotes.length === 0 ? 0 : eventBytes;
       const remainingBytes = Math.max(
         0,
-        MCP_APP_MODEL_CONTEXT_MAX_BYTES - anchor.usedBytes - usedEventBytes,
+        MCP_APP_MODEL_CONTEXT_MAX_BYTES - anchor.usedBytes - usedRoleBytes - usedEventBytes,
       );
 
       const parent = thread.lineage.parentThreadId;
@@ -597,8 +832,11 @@ export function makeLongTaskContext(
         version: anchorVersion,
         anchorChunkCount: anchor.notes.length,
       });
-      return attach([...anchor.notes, ...fitEventNotes, ...signals]);
-    }).pipe(Effect.orElseSucceed(() => unavailable(resolvedEventNotes)));
+      return attach(
+        [...anchor.notes, ...fitRoleNotes, ...fitEventNotes, ...signals],
+        effectiveRoleTransform,
+      );
+    }).pipe(Effect.orElseSucceed(() => unavailable(resolvedFallbackNotes, resolvedBodyTransform)));
   };
   return prepare;
 }

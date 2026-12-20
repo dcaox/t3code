@@ -153,6 +153,10 @@ import * as SpawnGroup from "./spawnGroup.ts";
 import * as Metrics from "../observability/Metrics.ts";
 import * as HistoryReads from "../diagnostics/HistoryReads.ts";
 import {
+  isLocallyIsolatedThread,
+  isLongTaskContextRenderingDriver,
+} from "../orchestration-v2/LongTaskContext.ts";
+import {
   interactionModeRank,
   refuseAgentModePick,
   resolveInteractionMode,
@@ -212,6 +216,7 @@ function promptTitle(prompt: string): string {
 }
 
 interface ResolvedTarget {
+  readonly driver: ProviderDriverKind;
   readonly modelSelection: ModelSelection;
   readonly supportedRuntimeModes: ReadonlyArray<RuntimeMode> | undefined;
 }
@@ -2153,6 +2158,7 @@ const make = Effect.gen(function* () {
       descriptors,
     });
     return {
+      driver: provider.driver,
       modelSelection: { instanceId, model, ...(options === undefined ? {} : { options }) },
       supportedRuntimeModes: provider.supportedRuntimeModes,
     };
@@ -3499,6 +3505,14 @@ const make = Effect.gen(function* () {
         };
       }
       const parentNodeId = parentRun.rootNodeId;
+      // When LongTaskContext is enabled on a locally isolated rendering-driver child, deliver the
+      // role-init slot via `t3_role_init` (`delivery: "anchor"`) instead of baking it into Turn 1's
+      // persisted user message (preserving `[slot:*]` markers cleanly for compaction and restarts).
+      const useLongTaskContextRoleAnchor =
+        process.env.T3CODE_LONG_TASK_CONTEXT?.trim() === "1" &&
+        process.env.HOME?.startsWith("/") === true &&
+        isLongTaskContextRenderingDriver(target.driver) &&
+        isLocallyIsolatedThread(parent.thread, parent.thread.id);
       // The command commits the child's preparing run, which only this call
       // prepares, so a caller that goes away must not stop it in between.
       return yield* Effect.uninterruptibleMask((restore) =>
@@ -3515,7 +3529,7 @@ const make = Effect.gen(function* () {
               parentThreadId: scope.thread.threadId,
               parentRunId: parentRun.id,
               parentNodeId,
-              task: taskPrompt(input),
+              task: useLongTaskContextRoleAnchor ? input.task : taskPrompt(input),
               ...(title === undefined ? {} : { title }),
               ...(input.role === undefined ? {} : { role: input.role }),
               modelSelection: target.modelSelection,

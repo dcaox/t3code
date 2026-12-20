@@ -5048,6 +5048,23 @@ describe("ClaudeAdapter MCP apps, startup status & elicitations", () => {
           (yield* sendWithNote("Created Jira issue PROJ-43")).text,
           `<external_mcp_app_item-1 updated_at="${noteSetAt}">Created Jira issue PROJ-43`,
         );
+        yield* h.finishTurn();
+
+        // Leading absolute path is NOT a slash command -> delivers t3_role_init; `/compact` still skips it.
+        yield* h.startTurn("/home/user/project/test.ts 请审查这个文件", {
+          appContext: [{ key: "t3_role_init", text: "ROLE_ANCHOR_CLAUDE", delivery: "anchor" }],
+        });
+        assert.include(
+          lastOffered(),
+          "<external_t3_role_init>ROLE_ANCHOR_CLAUDE</external_t3_role_init>",
+        );
+        yield* h.finishTurn();
+
+        yield* h.startTurn("/compact", {
+          appContext: [{ key: "t3_role_init", text: "ROLE_ANCHOR_CLAUDE_V2", delivery: "anchor" }],
+        });
+        assert.notInclude(lastOffered(), "ROLE_ANCHOR_CLAUDE_V2");
+        yield* h.finishTurn();
       }).pipe(Effect.provide(layerAdapterTest)),
   );
 

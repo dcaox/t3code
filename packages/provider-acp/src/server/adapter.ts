@@ -158,6 +158,7 @@ import {
   unwrapAcpRequestError,
 } from "./acpAutoRetry.ts";
 import {
+  isLeadingSlashCommandText,
   isPersistentAppContextEntry,
   persistentAppContext,
   retiredTaskAppContextKeys,
@@ -12772,7 +12773,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           });
           const isNativeSlashCommand =
             turnInput.message.taskContextRequest === undefined &&
-            userText.trimStart().startsWith("/");
+            isLeadingSlashCommandText(userText);
           const attachmentBlocks = yield* promptAttachmentBlocks(
             messageText,
             turnInput.message.attachments,
@@ -13879,7 +13880,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                   );
           const isNativeSlashCommand =
             turnInput.message.taskContextRequest === undefined &&
-            steerUserText.trimStart().startsWith("/");
+            isLeadingSlashCommandText(steerUserText);
           const text = yield* providerMessageTextWithAttachmentPaths({
             text: steerUserText,
             attachments: turnInput.message.attachments,
@@ -14876,7 +14877,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               const images = yield* imageAttachmentBlocks(turnInput.message.attachments);
               const isNativeSlashCommand =
                 turnInput.message.taskContextRequest === undefined &&
-                turnInput.message.text.trimStart().startsWith("/");
+                isLeadingSlashCommandText(turnInput.message.text);
               context.latestAppContext = persistentAppContext(turnInput.appContext);
               yield* syncNativeContextVersion(context.nativeThreadId);
               const compactionMarker = (yield* Ref.get(compactionMarkers)).get(

@@ -17,6 +17,10 @@ import {
   makeFakeAcpRuntime,
 } from "@t3tools/provider-acp/testing";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import {
+  mergePersistentAppContext,
+  retiredTaskAppContextKeys,
+} from "@t3tools/provider-core/server/appContextDelivery";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as AdapterHarness from "@t3tools/provider-testing/adapterHarness";
 import { resolveSelfInvocation } from "@t3tools/shared/nodeRuntime";
@@ -257,24 +261,28 @@ describe("AntigravityDcaoEnhancements", () => {
         });
         const thread = yield* harness.ensureThread();
 
-        // Turn 1: persistent anchor + one-shot current entry
+        // Turn 1: persistent task anchor + persistent role init anchor + one-shot current entry
         yield* thread.turn("Turn 1", {
           appContext: [
             { key: "t3_current_task_0", text: "ANCHOR_STATE_V1", delivery: "anchor" },
+            { key: "t3_role_init", text: "WRITER_INIT_V1", delivery: "anchor" },
             { key: "t3_task_signal", text: "ONESHOT_RESUME", delivery: "current" },
           ],
         });
         assert.include(prompts[0] ?? "", "ANCHOR_STATE_V1");
+        assert.include(prompts[0] ?? "", "WRITER_INIT_V1");
         assert.include(prompts[0] ?? "", "ONESHOT_RESUME");
 
-        // Turn 2: no compaction yet -> same anchor deduplicated, new current cue delivered once
+        // Turn 2: no compaction yet -> same anchors deduplicated, new current cue delivered once
         yield* thread.turn("Turn 2", {
           appContext: [
             { key: "t3_current_task_0", text: "ANCHOR_STATE_V1", delivery: "anchor" },
+            { key: "t3_role_init", text: "WRITER_INIT_V1", delivery: "anchor" },
             { key: "t3_human_turn", text: "HUMAN_TURN_CUE", delivery: "current" },
           ],
         });
         assert.notInclude(prompts[1] ?? "", "ANCHOR_STATE_V1");
+        assert.notInclude(prompts[1] ?? "", "WRITER_INIT_V1");
         assert.notInclude(prompts[1] ?? "", "ONESHOT_RESUME");
         assert.include(prompts[1] ?? "", "HUMAN_TURN_CUE");
 
@@ -284,29 +292,41 @@ describe("AntigravityDcaoEnhancements", () => {
           [3, PLANNER_RESPONSE_STEP, STATUS_DONE],
         ]);
 
-        // Turn 3: anchor re-injected after compaction; previous current entries never replay
+        // Turn 3: both task anchor and role_init anchor re-injected after compaction; current entries never replay
         yield* thread.turn("Turn 3 after compaction", {
-          appContext: [{ key: "t3_current_task_0", text: "ANCHOR_STATE_V1", delivery: "anchor" }],
+          appContext: [
+            { key: "t3_current_task_0", text: "ANCHOR_STATE_V1", delivery: "anchor" },
+            { key: "t3_role_init", text: "WRITER_INIT_V1", delivery: "anchor" },
+          ],
         });
         assert.include(prompts[2] ?? "", "ANCHOR_STATE_V1");
+        assert.include(prompts[2] ?? "", "WRITER_INIT_V1");
         assert.notInclude(prompts[2] ?? "", "ONESHOT_RESUME");
         assert.notInclude(prompts[2] ?? "", "HUMAN_TURN_CUE");
 
-        // Turn 4: ordinary OFF turn omits anchor -> retires old persistent anchor before next compaction
-        yield* thread.turn("Turn 4 OFF", {
-          appContext: [{ key: "t3_human_turn", text: "HUMAN_TURN_CUE", delivery: "current" }],
+        // Turn 4: ordinary OFF turn omits task anchor (retiring it) while hot-reloading t3_role_init V2
+        yield* thread.turn("Turn 4 OFF + role_init hot-reload", {
+          appContext: [
+            { key: "t3_role_init", text: "WRITER_INIT_V2", delivery: "anchor" },
+            { key: "t3_human_turn", text: "HUMAN_TURN_CUE", delivery: "current" },
+          ],
         });
         assert.notInclude(prompts[3] ?? "", "ANCHOR_STATE_V1");
+        assert.include(prompts[3] ?? "", "WRITER_INIT_V2");
 
-        // Another compaction lands -> retired anchor MUST NOT resurrect!
+        // Another compaction lands -> retired task anchor MUST NOT resurrect, while live role_init V2 DOES!
         appendNativeSteps(dbPath, [
           [4, CHECKPOINT_STEP, STATUS_DONE],
           [5, PLANNER_RESPONSE_STEP, STATUS_DONE],
         ]);
         yield* thread.turn("Turn 5 after second compaction", {
-          appContext: [{ key: "t3_human_turn", text: "HUMAN_TURN_CUE", delivery: "current" }],
+          appContext: [
+            { key: "t3_role_init", text: "WRITER_INIT_V2", delivery: "anchor" },
+            { key: "t3_human_turn", text: "HUMAN_TURN_CUE", delivery: "current" },
+          ],
         });
         assert.notInclude(prompts[4] ?? "", "ANCHOR_STATE_V1");
+        assert.include(prompts[4] ?? "", "WRITER_INIT_V2");
         assert.include(prompts[4] ?? "", "HUMAN_TURN_CUE");
       }).pipe(Effect.provide(layerSession)),
   );
@@ -1002,6 +1022,130 @@ describe("AntigravityDcaoEnhancements", () => {
         assert.equal(p14ResumeCalls, 1);
         assert.equal(p14RuntimeCount, 3);
         assert.equal(p14AuthRequired, 0);
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect(
+    "retires disabled t3_role_init / t3_role_init_* anchors cleanly across compaction and steer-retry merge (Astra P1-3)",
+    () =>
+      Effect.sync(() => {
+        const prev = [
+          { key: "t3_current_task_0", text: "TASK_V1", delivery: "anchor" as const },
+          { key: "t3_role_init", text: "ROLE_CHUNK_0", delivery: "anchor" as const },
+          { key: "t3_role_init_1", text: "ROLE_CHUNK_1", delivery: "anchor" as const },
+          { key: "custom_other", text: "KEEP_ME", delivery: "anchor" as const },
+        ];
+        // Shrinking from 2 role chunks to 1 retires t3_role_init_1 only.
+        const shrunk = [
+          { key: "t3_current_task_0", text: "TASK_V1", delivery: "anchor" as const },
+          { key: "t3_role_init", text: "ROLE_SHORT", delivery: "anchor" as const },
+        ];
+        assert.deepEqual(
+          retiredTaskAppContextKeys(
+            prev.map((e) => e.key),
+            shrunk,
+          ),
+          ["t3_role_init_1"],
+        );
+        const mergedShrunk = mergePersistentAppContext(prev, shrunk);
+        assert.deepEqual(
+          mergedShrunk.map((e) => e.key),
+          ["t3_current_task_0", "t3_role_init", "custom_other"],
+        );
+        assert.equal(mergedShrunk.find((e) => e.key === "t3_role_init")?.text, "ROLE_SHORT");
+
+        // Disabling role slot completely omits t3_role_init -> retires both chunks and prevents resurrection.
+        const disabled = [
+          { key: "t3_current_task_0", text: "TASK_V1", delivery: "anchor" as const },
+        ];
+        assert.deepEqual(
+          retiredTaskAppContextKeys(
+            prev.map((e) => e.key),
+            disabled,
+          ),
+          ["t3_role_init", "t3_role_init_1"],
+        );
+        const mergedDisabled = mergePersistentAppContext(prev, disabled);
+        assert.deepEqual(
+          mergedDisabled.map((e) => e.key),
+          ["t3_current_task_0", "custom_other"],
+        );
+      }),
+  );
+
+  it.effect(
+    "delivers t3_role_init on absolute-path-prefixed ACP turns while still skipping genuine slash commands",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const selfInvocation = yield* resolveSelfInvocation();
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-acp-abspath-" });
+        const instanceId = ProviderInstanceId.make("acp-abspath-test");
+        const receivedPrompts: Array<string> = [];
+
+        const adapter = yield* makeAcpAdapter({
+          instanceId,
+          selfInvocation,
+          flavor: makeAntigravityAcpAdapterFlavor({
+            instanceId,
+            selfInvocation,
+            defaultModel: Effect.succeed("gemini-4-neon"),
+            withProcess: (_close, effect) => effect,
+            random: yield* SecureRandom.SecureRandom,
+            fileSystem: fs,
+            path,
+            host: yield* ProviderHost.ProviderHost,
+            makeRuntime: (runtimeInput) =>
+              Effect.gen(function* () {
+                const fake = yield* makeFakeAcpRuntime({
+                  initializeResult: agyInit(),
+                  sessionId: SESSION_ID,
+                  configOptions: agyConfigOptions(),
+                  modes: agyModes(),
+                  models: agyModels(),
+                  onPrompt: (request, _promptOptions, controller) =>
+                    Effect.gen(function* () {
+                      receivedPrompts.push(
+                        request.prompt
+                          .map((part) => (part.type === "text" ? part.text : ""))
+                          .join("\n"),
+                      );
+                      yield* controller.emitSessionUpdate(AGY_USAGE);
+                      yield* controller.emitSessionUpdate({
+                        sessionUpdate: "agent_message_chunk",
+                        content: { type: "text", text: "ok" },
+                      });
+                      return END_TURN;
+                    }),
+                });
+                yield* Effect.addFinalizer(() => fake.controller.close());
+                return fake.attach(runtimeInput);
+              }),
+          }),
+        });
+
+        const harness = yield* AdapterHarness.open(adapter, {
+          threadId: ThreadId.make("thread-acp-abspath"),
+          providerSessionId: ProviderSessionId.make("provider-session-acp-abspath"),
+          modelSelection: { instanceId, model: "gemini-4-neon" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: dir,
+        });
+        const thread = yield* harness.ensureThread();
+
+        // Turn 1: leading absolute path is NOT a slash command -> delivers t3_role_init.
+        yield* thread.turn("/home/user/project/test.ts 请审查这个文件", {
+          appContext: [{ key: "t3_role_init", text: "ROLE_ANCHOR_ACP", delivery: "anchor" }],
+        });
+        assert.include(receivedPrompts[0] ?? "", "ROLE_ANCHOR_ACP");
+
+        // Turn 2: genuine slash command `/help` skips appContext delivery.
+        yield* thread.turn("/help", {
+          appContext: [{ key: "t3_role_init", text: "ROLE_ANCHOR_ACP_V2", delivery: "anchor" }],
+        });
+        assert.notInclude(receivedPrompts[1] ?? "", "ROLE_ANCHOR_ACP_V2");
       }).pipe(Effect.provide(layerSession)),
   );
 });
