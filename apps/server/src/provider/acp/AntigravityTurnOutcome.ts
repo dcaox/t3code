@@ -246,7 +246,13 @@ function resetAtFrom(text: string, now: DateTime.Utc | undefined): string | unde
 // Reorders STATUS_ERROR's groups to API_ERROR's: HTTP status, message, status name.
 function statusError(text: string) {
   const match = STATUS_ERROR.exec(text);
-  return match === null ? null : ([match[0], match[2], match[3], match[1]] as const);
+  if (match === null) return null;
+  // Protobuf field 2's length can be an uppercase ASCII byte, e.g. 0x4f before FAILED_PRECONDITION.
+  const includesLength =
+    text[match.index - 1] === "\u0012" &&
+    match[0].charCodeAt(0) === new TextEncoder().encode(match[0]).length - 1;
+  const status = includesLength ? match[1]!.slice(1) : match[1];
+  return [match[0], match[2], match[3], status] as const;
 }
 
 function httpStatusError(text: string) {
@@ -333,6 +339,7 @@ function turnFailure(
       readonly failure: OrchestrationV2ProviderFailure;
       readonly threadDisposition: "reusable" | "broken";
       readonly resumeWith?: string;
+      readonly restartRuntime?: boolean;
     }
   | undefined {
   const errorText = stepErrorText(step);
@@ -421,12 +428,13 @@ function turnFailure(
     status === "PERMISSION_DENIED";
   // A 404 before the model answered is an unknown or unentitled model; after, a transient edge error.
   const transientNotFound = httpStatus === "404" && step?.reachedModel === true;
-  // A 400 after the model already started answering (without permanent schema/context/signature causes)
-  // is a transient mid-stream truncation/disconnect, whereas pre-model or permanent 400 fails fast.
+  // A transient egress change can leave agy's HTTP/2 pool on the wrong route even on the first call.
+  const locationError = httpStatus === "400" && /^User location is not supported\b/i.test(message!);
   const isBadRequest = httpStatus === "400" || status === "INVALID_ARGUMENT";
-  const transientMidStreamBadRequest =
-    isBadRequest && step?.reachedModel === true && !PERMANENT_INVALID_ARGUMENT.test(text);
-  const permanentBadRequest = isBadRequest && !transientMidStreamBadRequest;
+  const transientBadRequest =
+    locationError ||
+    (isBadRequest && step?.reachedModel === true && !PERMANENT_INVALID_ARGUMENT.test(text));
+  const permanentBadRequest = isBadRequest && !transientBadRequest;
   const failure = makeProviderFailure({
     class: rateLimited
       ? "usage_limit"
@@ -438,9 +446,10 @@ function turnFailure(
     retryable:
       !authOrPermissionFailed &&
       !permanentBadRequest &&
-      (rateLimited || transientNotFound || transientMidStreamBadRequest || statusCode >= 500),
+      (rateLimited || transientNotFound || transientBadRequest || statusCode >= 500),
     resetAt: resetAtFrom(text, now) ?? null,
   });
+  if (locationError) return { ...reusable(failure), restartRuntime: true };
   return transientNotFound
     ? { failure, threadDisposition: "reusable", resumeWith: "continue" }
     : reusable(failure);

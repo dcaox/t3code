@@ -1774,6 +1774,70 @@ describe("AntigravityAdapter html_render pages", () => {
 });
 
 describe("AntigravityAdapter work after the prompt ends", () => {
+  it.effect.each(["immediate", "deferred", "running child", "child during backoff"] as const)(
+    "recovers a location error in the same session ($0)",
+    (scenario) =>
+      Effect.gen(function* () {
+        const profile = yield* makeAgyProfile();
+        const locationError =
+          "FAILED_PRECONDITION (code 400): User location is not supported for the API use.";
+        const child = u.tc("call_research", "Run invoke_subagent", "other", "in_progress", {
+          Role: "Researcher",
+          Prompt: "Read it",
+        });
+        const withChild = scenario === "running child" || scenario === "child during backoff";
+        const resumed: Array<string> = [];
+        const attempts: Array<number> = [];
+        const agy = yield* openAgyHarness({
+          profileDirectory: profile.dir,
+          flavorOverrides: { autoRetryDelaysMs: [scenario === "deferred" ? 0 : 5_000] },
+          runtime: (index) => ({
+            onResumeSession: (id) => {
+              resumed.push(id);
+              return Effect.succeed(agyStartResult(id));
+            },
+            onPrompt: Effect.fn("location.onPrompt")(function* (_request, _options, ctrl) {
+              attempts.push(index);
+              if (attempts.length === 1) {
+                yield* profile.appendStep(14, 3, "Work");
+                if (scenario !== "immediate") yield* profile.appendStep(15, 3, "partial");
+                if (scenario === "running child") yield* ctrl.emitSessionUpdate(child);
+                yield* profile.appendStep(
+                  17,
+                  3,
+                  scenario === "deferred" ? "API error (attempt 1): retrying in 4s" : locationError,
+                );
+              } else {
+                if (withChild) yield* ctrl.emitSessionUpdate(u.tcu("call_research", "completed"));
+                yield* ctrl.emitSessionUpdate(u.msg("Recovered."));
+                yield* ctrl.emitSessionUpdate(AGY_USAGE);
+              }
+              return END_TURN;
+            }),
+          }),
+        });
+        const turn = yield* agy.thread.startTurn("Work");
+        yield* Queue.take(agy.promptCallbacks);
+        if (scenario === "deferred") {
+          const delay = yield* Queue.take(agy.scheduledFinalizes);
+          yield* profile.appendStep(17, 3, locationError);
+          yield* TestClock.adjust(delay);
+        }
+        if (scenario === "child during backoff") yield* agy.send(child);
+        if (withChild) {
+          yield* agy.harness.awaitEventOf(
+            "subagent.updated",
+            (e) => e.subagent.status === "running",
+          );
+        }
+        if (scenario !== "deferred") yield* TestClock.adjust("5 seconds");
+        assert.equal((yield* turn.awaitTerminal()).status, "completed");
+        assert.deepEqual(attempts, withChild ? [0, 0] : [0, 1]);
+        assert.deepEqual(resumed, withChild ? [] : [SESSION_ID]);
+        assert.equal(agy.spawnCount(), withChild ? 1 : 2);
+      }).pipe(Effect.provide(layerSession)),
+  );
+
   it.effect("continues in one run when a finished daemon wakes the agent", () =>
     Effect.gen(function* () {
       const agy = yield* openRunningCommand({ IsDaemon: true, WaitMsBeforeAsync: 500 });

@@ -497,6 +497,8 @@ export interface AcpPromptBackgroundActivity {
 interface AcpPromptOutcomeFailure {
   readonly failure: OrchestrationV2ProviderFailure;
   readonly threadDisposition: "reusable" | "broken";
+  /** Prefer a fresh process on retry if no work depends on the live one. */
+  readonly restartRuntime?: boolean;
   /** The native session can carry on: the turn resends this prompt once before failing. */
   readonly resumeWith?: string;
 }
@@ -4026,7 +4028,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
         let scheduleAutoRecovery: (
           context: ActiveAcpTurn,
           initialFailure: OrchestrationV2ProviderFailure,
-          initialNeedsReconnect: boolean,
+          initialNeedsReconnect: boolean | "ifIdle",
           customPrompt?: string,
         ) => Effect.Effect<boolean> = () => Effect.succeed(false);
         // Each runtime owns its unanswered agent requests, so a dead process's leftovers
@@ -12062,7 +12064,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                       (yield* scheduleAutoRecovery(
                         context,
                         recorded.failure,
-                        false,
+                        recorded.restartRuntime ? "ifIdle" : false,
                         recorded.resumeWith,
                       ))
                     ) {
@@ -13079,7 +13081,12 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                       hiddenFailure.failure,
                       true,
                     ) &&
-                    (yield* scheduleAutoRecovery(context, hiddenFailure.failure, false, resumeWith))
+                    (yield* scheduleAutoRecovery(
+                      context,
+                      hiddenFailure.failure,
+                      hiddenFailure.restartRuntime ? "ifIdle" : false,
+                      resumeWith,
+                    ))
                   ) {
                     return;
                   }
@@ -14252,7 +14259,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
         scheduleAutoRecovery = Effect.fn("AcpAdapter.scheduleAutoRecovery")(function* (
           context: ActiveAcpTurn,
           initialFailure: OrchestrationV2ProviderFailure,
-          initialNeedsReconnect: boolean,
+          initialNeedsReconnect: boolean | "ifIdle",
           customPrompt?: string,
         ) {
           if (
@@ -14264,7 +14271,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           ) {
             return false;
           }
-          if (initialNeedsReconnect && !canLoadSession && !canResumeSession) {
+          if (initialNeedsReconnect === true && !canLoadSession && !canResumeSession) {
             return false;
           }
           const initialDispatched = context.promptDispatched;
@@ -14283,7 +14290,10 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           let self: Fiber.Fiber<void> | undefined;
           const retryFiber = yield* Effect.gen(function* () {
             let currentFailure = initialFailure;
-            let needsReconnect = initialNeedsReconnect;
+            let needsReconnect =
+              initialNeedsReconnect === "ifIdle" && !canLoadSession && !canResumeSession
+                ? false
+                : initialNeedsReconnect;
             // Snapshot pre-crash compaction baseline once outside the retry loop so a failed
             // reconnect attempt after restartRuntimeAfterTeardownIfRequired cannot erase it.
             let preReconnectHadCompaction = (yield* Ref.get(compactionMarkers)).has(
@@ -14321,6 +14331,16 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                         (yield* Ref.get(activeTurn)) !== context
                       ) {
                         return "aborted" as const;
+                      }
+                      // Work can arrive during backoff. Only a live runtime can be reused.
+                      if (
+                        needsReconnect === "ifIdle" &&
+                        !(yield* Ref.get(runtimeRestartRequired)) &&
+                        (hasSurvivingBackgroundWork(context) ||
+                          hasDeferredBackgroundWork(context) ||
+                          (yield* sessionHasPendingBackgroundWork))
+                      ) {
+                        return "reuse" as const;
                       }
                       if ((yield* Ref.get(compactionMarkers)).has(context.nativeThreadId)) {
                         preReconnectHadCompaction = true;

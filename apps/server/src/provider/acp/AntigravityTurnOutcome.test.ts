@@ -785,6 +785,7 @@ describe("readAntigravityContextVersion & native 4-state verdict", () => {
         );
         assert.equal(midStream400?.failure.class, "provider_error");
         assert.equal(midStream400?.failure.retryable, true);
+        assert.isUndefined(midStream400?.restartRuntime);
 
         const preModel400 = failureOf(
           yield* runCase([
@@ -797,6 +798,38 @@ describe("readAntigravityContextVersion & native 4-state verdict", () => {
           ]),
         );
         assert.equal(preModel400?.failure.retryable, false);
+
+        for (const reachedModel of [false, true]) {
+          const steps: Array<readonly [number, number, Uint8Array]> = [
+            [USER_INPUT, STATUS_DONE, Buffer.from("Work")],
+          ];
+          if (reachedModel) steps.push([PLANNER_RESPONSE, STATUS_DONE, Buffer.from("partial")]);
+          // Native error step, including the length byte that looks like a leading 'O'.
+          const locationError = Buffer.concat([
+            Buffer.from([0x12, 0x4f]),
+            Buffer.from(
+              "FAILED_PRECONDITION (code 400): User location is not supported for the API use.",
+            ),
+          ]);
+          const location = failureOf(
+            yield* runCase([...steps, [ERROR_MESSAGE, STATUS_DONE, locationError]]),
+          );
+          assert.equal(location?.failure.retryable, true);
+          assert.equal(location?.failure.code, "FAILED_PRECONDITION");
+          assert.equal(location?.threadDisposition, "reusable");
+          assert.equal(location?.restartRuntime, true);
+
+          for (const message of [
+            "FAILED_PRECONDITION (code 400): Invalid schema",
+            "INVALID_ARGUMENT (code 400): Maximum context length exceeded",
+          ]) {
+            const permanent = failureOf(
+              yield* runCase([...steps, [ERROR_MESSAGE, STATUS_DONE, Buffer.from(message)]]),
+            );
+            assert.equal(permanent?.failure.retryable, false);
+            assert.isUndefined(permanent?.restartRuntime);
+          }
+        }
 
         const auth401 = failureOf(
           yield* runCase([
