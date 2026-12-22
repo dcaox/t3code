@@ -334,7 +334,14 @@ it.layer(layerOrchestrator, { excludeTestServices: true })("AssetAccess", (it) =
           kind: "file",
           path: canonicalFile,
           mimeType,
+          ...(mimeType === "text/html" ? { renderIntent: "file-preview" } : {}),
         });
+        if (mimeType !== "text/html") {
+          const resolved = yield* resolveAsset(token, suffix.slice(separator + 1));
+          expect(
+            resolved && "renderIntent" in resolved ? resolved.renderIntent : undefined,
+          ).toBeUndefined();
+        }
         yield* fs.writeFileString(path.join(outside, "sibling.png"), "private sibling");
         expect(yield* resolveAsset(token, "sibling.png")).toBeNull();
         expect(yield* resolveAsset(token, `../${name}`)).toBeNull();
