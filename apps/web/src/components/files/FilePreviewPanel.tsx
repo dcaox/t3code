@@ -1,6 +1,7 @@
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { type FileTabMode, useRightPanelStore } from "~/rightPanelStore";
 import {
+  ActivityIcon,
   DownloadIcon,
   CopyIcon,
   CheckIcon,
@@ -25,6 +26,7 @@ import {
   type ScopedThreadRef,
 } from "@t3tools/contracts";
 import { filePreviewDelimiter } from "@t3tools/shared/delimitedPreview";
+import { isOptionalPerfettoTracePath, isPerfettoTracePath } from "@t3tools/shared/perfetto";
 import { AuthFilesystemWriteScope } from "@t3tools/contracts";
 import {
   isWorkspaceAudioPreviewPath,
@@ -203,11 +205,13 @@ interface FilePreviewPanelProps {
 const MermaidFilePreview = lazy(() =>
   import("./MermaidFilePreview").then((module) => ({ default: module.MermaidFilePreview })),
 );
+const PerfettoTracePreview = lazy(() => import("./PerfettoTracePreview"));
 
 const FILE_EXPLORER_STORAGE_KEY = "t3code.fileExplorerOpen";
 const RENDER_MARKDOWN_STORAGE_KEY = "t3code.renderMarkdown";
 const RENDER_BROWSER_FILE_STORAGE_KEY = "t3code.renderBrowserFile";
 const RENDER_TABLE_STORAGE_KEY = "t3code.renderTable";
+const RENDER_PERFETTO_STORAGE_KEY = "t3code.renderPerfetto";
 type FilePostRender = <LAnnotation>(
   fileContainer: HTMLElement,
   instance: FileInstance<LAnnotation, undefined>,
@@ -1443,10 +1447,12 @@ function RenderedMarkdownSurface({
 }
 
 function renderedToggleLabel(
-  mode: "markdown" | "mermaid" | "html" | "table",
+  mode: "markdown" | "mermaid" | "html" | "table" | "perfetto",
   rendered: boolean,
   resolve: MessageResolver,
 ): string {
+  if (mode === "perfetto")
+    return rendered ? resolve(msg("Show raw file")) : resolve(msg("Open in Perfetto"));
   if (mode === "mermaid")
     return rendered ? resolve(msg("Show Mermaid source")) : resolve(msg("Show rendered diagram"));
   if (mode === "markdown")
@@ -1554,6 +1560,18 @@ function FilePreviewPanelContent({
   const isImage = relativePath !== null && !isVideo && isWorkspaceImagePreviewPath(relativePath);
   const isMedia = isImage || isVideo || isAudio;
   const isPdf = relativePath !== null && isPdfPreviewFile(relativePath);
+  const isPerfettoAuto =
+    relativePath !== null && attachment === undefined && isPerfettoTracePath(relativePath);
+  const isPerfettoOptional =
+    relativePath !== null && attachment === undefined && isOptionalPerfettoTracePath(relativePath);
+  const [renderPerfettoPreferred, setRenderPerfettoPreferred] = useLocalStorage(
+    RENDER_PERFETTO_STORAGE_KEY,
+    true,
+    Schema.Boolean,
+  );
+  const [optionalPerfettoPaths, setOptionalPerfettoPaths] = useState<
+    Readonly<Record<string, boolean>>
+  >({});
   const isDocument =
     relativePath !== null &&
     ((isAudioPath && !isAudio) ||
@@ -1637,30 +1655,43 @@ function FilePreviewPanelContent({
   const markdownRenderable = isMarkdown && (file.data?.byteLength ?? 0) <= FULL_TEXT_MAX_BYTES;
   const renderMarkdown = markdownRenderable && renderMarkdownPreferred && revealHandled;
   const renderMermaid = isMermaid && renderMermaidPreferred && revealHandled;
+  const renderPerfetto =
+    previewPath !== null &&
+    attachment === undefined &&
+    revealHandled &&
+    ((isPerfettoAuto && renderPerfettoPreferred) ||
+      (isPerfettoOptional && optionalPerfettoPaths[previewPath] === true));
   const renderBrowserFile = isPdf || (isHtml && renderBrowserFilePreferred && revealHandled);
   const renderTable = tableDelimiter !== null && renderTablePreferred && revealHandled;
-  const renderedMode = isMermaid
-    ? ("mermaid" as const)
-    : isMarkdown
-      ? ("markdown" as const)
-      : tableDelimiter
-        ? ("table" as const)
-        : isHtml
-          ? ("html" as const)
-          : null;
+  const renderedMode =
+    isPerfettoAuto || isPerfettoOptional
+      ? ("perfetto" as const)
+      : isMermaid
+        ? ("mermaid" as const)
+        : isMarkdown
+          ? ("markdown" as const)
+          : tableDelimiter
+            ? ("table" as const)
+            : isHtml
+              ? ("html" as const)
+              : null;
   // Document and binary file previews render their own actions, including the rendered toggle.
   const rendersDocumentPreview =
-    !isMedia && !renderBrowserFile && (isDocument || file.readError?.failure === "binary_file");
+    !isMedia &&
+    !renderBrowserFile &&
+    !renderPerfetto &&
+    (isDocument || file.readError?.failure === "binary_file");
   const canToggleRendered =
     previewPath !== null &&
     attachment === undefined &&
     renderedMode !== null &&
-    // HTML keeps it: it swaps in the browser preview, which the document preview cannot.
-    (isHtml || !rendersDocumentPreview) &&
+    // HTML and Perfetto keep their toggle even when raw fallback uses the document preview (e.g. .gz).
+    (isHtml || isPerfettoAuto || isPerfettoOptional || !rendersDocumentPreview) &&
     (!isMarkdown || markdownRenderable);
   const showsRawText =
     previewPath !== null &&
     !isMedia &&
+    !renderPerfetto &&
     file.data !== null &&
     !(isMarkdown && renderMarkdown) &&
     !renderMermaid &&
@@ -1676,6 +1707,7 @@ function FilePreviewPanelContent({
     !file.data?.readOnly &&
     !isMedia &&
     !isDocument &&
+    !renderPerfetto &&
     !renderBrowserFile &&
     !renderMermaid &&
     !(isMarkdown && renderMarkdown) &&
@@ -1685,6 +1717,7 @@ function FilePreviewPanelContent({
     !isMedia &&
     !isDocument &&
     !isPdf &&
+    !renderPerfetto &&
     file.data &&
     !file.data.truncated &&
     file.data.contents.length > 0
@@ -1694,6 +1727,7 @@ function FilePreviewPanelContent({
     previewPath !== null &&
     attachment === undefined &&
     !isMedia &&
+    !renderPerfetto &&
     !renderBrowserFile &&
     !isDocument &&
     !renderMermaid &&
@@ -1752,20 +1786,30 @@ function FilePreviewPanelContent({
       row?.ownerDocument,
     );
   };
-  const rendered = isMermaid
-    ? renderMermaid
-    : isMarkdown
-      ? renderMarkdown
-      : tableDelimiter
-        ? renderTable
-        : renderBrowserFile;
-  const setRenderedPreferred = isMermaid
-    ? setRenderMermaidPreferred
-    : isMarkdown
-      ? setRenderMarkdownPreferred
-      : tableDelimiter
-        ? setRenderTablePreferred
-        : setRenderBrowserFilePreferred;
+  const rendered =
+    isPerfettoAuto || isPerfettoOptional
+      ? renderPerfetto
+      : isMermaid
+        ? renderMermaid
+        : isMarkdown
+          ? renderMarkdown
+          : tableDelimiter
+            ? renderTable
+            : renderBrowserFile;
+  const setRenderedPreferred = isPerfettoAuto
+    ? setRenderPerfettoPreferred
+    : isPerfettoOptional
+      ? (next: boolean) => {
+          if (previewPath === null) return;
+          setOptionalPerfettoPaths((current) => ({ ...current, [previewPath]: next }));
+        }
+      : isMermaid
+        ? setRenderMermaidPreferred
+        : isMarkdown
+          ? setRenderMarkdownPreferred
+          : tableDelimiter
+            ? setRenderTablePreferred
+            : setRenderBrowserFilePreferred;
   const canOpenInBrowser =
     canOperatePreview &&
     previewPath !== null &&
@@ -1801,8 +1845,8 @@ function FilePreviewPanelContent({
     canReadFiles &&
       attachment === undefined &&
       relativePath !== null &&
-      // Skip mutation reads for media and documents; folders still detect conversion to files.
-      (isFolder || (!isMedia && !isPdf && !isDocument)) &&
+      // Skip mutation reads for media, documents, and Perfetto traces; folders still detect conversion to files.
+      (isFolder || (!isMedia && !isPdf && !isDocument && !renderPerfetto)) &&
       !selectedFilePending
       ? revisionedQuery(
           getProjectFileQueryAtom(environmentId, cwd, relativePath),
@@ -1970,6 +2014,8 @@ function FilePreviewPanelContent({
             >
               {rendered ? (
                 <Code2Icon className="size-3.5" />
+              ) : renderedMode === "perfetto" ? (
+                <ActivityIcon className="size-3.5" />
               ) : renderedMode === "table" ? (
                 <Table2Icon className="size-3.5" />
               ) : (
@@ -2105,6 +2151,20 @@ function FilePreviewPanelContent({
               workspaceMutationId={workspaceMutationId}
               refreshRevision={fileRefreshRevision}
             />
+          ) : relativePath && renderPerfetto && absolutePath ? (
+            <Suspense fallback={<FileSurfaceLoading />}>
+              <PerfettoTracePreview
+                key={`${environmentId}:${threadRef.threadId}:${absolutePath}`}
+                environmentId={environmentId}
+                threadRef={threadRef}
+                draft={draft}
+                absolutePath={absolutePath}
+                workspaceRoot={cwd}
+                name={relativePath}
+                workspaceMutationId={workspaceMutationId}
+                refreshRevision={fileRefreshRevision}
+              />
+            </Suspense>
           ) : relativePath && renderBrowserFile && absolutePath ? (
             <WorkspaceBrowserPreview
               key={absolutePath}
@@ -2285,7 +2345,7 @@ function FilePreviewPanelContent({
                 {...(previewPath
                   ? {
                       onRefreshSelectedFile: () => {
-                        if (!isDocument && !isPdf && !isMedia) file.refresh();
+                        if (!isDocument && !isPdf && !isMedia && !renderPerfetto) file.refresh();
                         setFileRefreshRevision((value) => value + 1);
                       },
                     }
