@@ -2521,6 +2521,7 @@ describe("AntigravityAdapter work after the prompt ends", () => {
             [steerId, "completed", true],
           ],
         );
+        yield* agy.send(u.msg("Integration suite passed."));
         yield* agy.releaseSteer;
         yield* turn.awaitTerminal();
       }).pipe(Effect.provide(layerSession)),
@@ -3882,6 +3883,90 @@ describe("AntigravityAdapter forwarded child tool calls", () => {
             : [],
         );
         assert.deepEqual(rootReadStatuses, ["running", "completed"]);
+      }).pipe(Effect.provide(layerSession)),
+  );
+});
+
+describe("AntigravityAdapter empty assistant response auto-retry", () => {
+  it.effect(
+    "retries whitespace-only empty responses after tool calls and thinking without emitting a blank bubble",
+    () =>
+      Effect.gen(function* () {
+        let attempts = 0;
+        const agy = yield* openAgyHarness({
+          flavorOverrides: { autoRetryDelaysMs: [0, 0, 0, 0, 0] },
+          runtime: {
+            onPrompt: Effect.fn("emptyReplyRecover.onPrompt")(function* (_p, _o, ctrl) {
+              attempts += 1;
+              if (attempts === 1) {
+                yield* ctrl.emitSessionUpdate(
+                  u.tc("call_1", "Run check", "execute", "in_progress"),
+                );
+                yield* ctrl.emitSessionUpdate(u.tcu("call_1", "completed"));
+                yield* ctrl.emitSessionUpdate(u.thought("Deep reasoning about the fix."));
+                yield* ctrl.emitSessionUpdate(u.msg("\n"));
+                yield* ctrl.emitSessionUpdate(AGY_USAGE);
+                return END_TURN;
+              }
+              if (attempts === 2) {
+                yield* ctrl.emitSessionUpdate(u.thought("Still thinking."));
+                yield* ctrl.emitSessionUpdate(u.msg("   \n"));
+                yield* ctrl.emitSessionUpdate(AGY_USAGE);
+                return END_TURN;
+              }
+              yield* ctrl.emitSessionUpdate(u.msg("Complete visible answer."));
+              yield* ctrl.emitSessionUpdate(AGY_USAGE);
+              return END_TURN;
+            }),
+          },
+        });
+
+        const turn = yield* agy.thread.startTurn("diagnose the issue");
+        const terminal = yield* turn.awaitTerminal();
+        assert.equal(terminal.status, "completed");
+        assert.equal(attempts, 3);
+
+        const events = agy.harness.events();
+        const assistantMessages = events.flatMap((event) =>
+          event.type === "turn_item.updated" &&
+          event.turnItem.type === "assistant_message" &&
+          event.turnItem.status === "completed"
+            ? [event.turnItem.text]
+            : [],
+        );
+        assert.deepEqual(assistantMessages, ["Complete visible answer."]);
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect(
+    "exhausts all 5 auto-retry attempts when every attempt returns empty whitespace text",
+    () =>
+      Effect.gen(function* () {
+        let attempts = 0;
+        const agy = yield* openAgyHarness({
+          flavorOverrides: { autoRetryDelaysMs: [0, 0, 0, 0, 0] },
+          runtime: {
+            onPrompt: Effect.fn("emptyReplyExhaust.onPrompt")(function* (_p, _o, ctrl) {
+              attempts += 1;
+              yield* ctrl.emitSessionUpdate(u.thought(`Attempt ${attempts} thinking.`));
+              yield* ctrl.emitSessionUpdate(u.msg("\n"));
+              yield* ctrl.emitSessionUpdate(AGY_USAGE);
+              return END_TURN;
+            }),
+          },
+        });
+
+        const turn = yield* agy.thread.startTurn("diagnose the issue");
+        const terminal = yield* turn.awaitTerminal();
+        assert.equal(terminal.status, "completed");
+        assert.equal(attempts, 6);
+        const events = agy.harness.events();
+        const assistantMessages = events.flatMap((event) =>
+          event.type === "turn_item.updated" && event.turnItem.type === "assistant_message"
+            ? [event.turnItem.text]
+            : [],
+        );
+        assert.deepEqual(assistantMessages, []);
       }).pipe(Effect.provide(layerSession)),
   );
 });

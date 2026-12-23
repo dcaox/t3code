@@ -10,6 +10,8 @@ export const ACP_OPEN_SESSION_RETRY_DELAYS_MS: ReadonlyArray<number> = [
 ];
 export const ACP_AUTO_RETRY_PROMPT =
   "The previous response was interrupted by a transient error. Check what has already been completed or executed in this session to avoid repeating side effects, then continue from where you left off.";
+export const ACP_EMPTY_RESPONSE_RETRY_PROMPT =
+  "Your previous response ended with empty visible text. Do not re-run already-completed tools with side effects; directly provide your complete visible response now.";
 export const ACP_MAX_NATIVE_RETRY_INACTIVITY_EXTENSIONS = 4;
 export const ACP_AUTO_RETRY_RECONNECT_TIMEOUT = Duration.seconds(30);
 

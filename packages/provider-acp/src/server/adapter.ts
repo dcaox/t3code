@@ -150,6 +150,7 @@ import * as AcpSessionRuntime from "./AcpSessionRuntime.ts";
 import {
   ACP_AUTO_RETRY_DELAYS_MS,
   ACP_AUTO_RETRY_PROMPT,
+  ACP_EMPTY_RESPONSE_RETRY_PROMPT,
   ACP_AUTO_RETRY_RECONNECT_TIMEOUT,
   ACP_MAX_NATIVE_RETRY_INACTIVITY_EXTENSIONS,
   ACP_OPEN_SESSION_RETRY_DELAYS_MS,
@@ -2169,6 +2170,9 @@ interface ActiveAcpTurn {
   readonly reasoning: ActiveTextStream;
   /** Assistant segments closed since the last tool call: the replies that end the turn. */
   readonly closingAssistantSegments: Array<ActiveTextSegment>;
+  /** True when the current closing step emitted whitespace-only assistant text or reasoning. */
+  observedBlankAssistantSinceTool: boolean;
+  observedReasoningSinceTool: boolean;
   providerRetry?:
     | {
         readonly failure: OrchestrationV2ProviderFailure;
@@ -4030,6 +4034,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           initialFailure: OrchestrationV2ProviderFailure,
           initialNeedsReconnect: boolean | "ifIdle",
           customPrompt?: string,
+          maxDelayMs?: number,
         ) => Effect.Effect<boolean> = () => Effect.succeed(false);
         // Each runtime owns its unanswered agent requests, so a dead process's leftovers
         // and late callbacks never reach its replacement.
@@ -4749,6 +4754,9 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
         ) {
           const segment = textStreamFor(context, kind).current;
           if (segment === null) return;
+          if (kind === "assistant" && !segment.emitted && segment.text.trim().length === 0) {
+            return;
+          }
           if (!segment.emitted) return yield* emitTextSegment(context, kind, false);
           if (segment.dirty) return;
           segment.dirty = true;
@@ -4765,6 +4773,10 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           const stream = textStreamFor(context, kind);
           const segment = stream.current;
           if (segment === null) return;
+          if (kind === "assistant" && !segment.emitted && segment.text.trim().length === 0) {
+            stream.current = null;
+            return;
+          }
           yield* emitTextSegment(context, kind, true);
           if (segment.sourceMessageId !== null) {
             stream.closedNamedSegments.set(segment.sourceMessageId, segment);
@@ -4980,6 +4992,8 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           }
           yield* closeTextStream(context, "user");
           context.closingAssistantSegments.length = 0;
+          context.observedBlankAssistantSinceTool = false;
+          context.observedReasoningSinceTool = false;
         });
 
         const openTextSegment = Effect.fnUntraced(function* (
@@ -5017,6 +5031,11 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           messageId?: string | null,
         ) {
           if (text.length === 0) return;
+          if (kind === "reasoning") {
+            context.observedReasoningSinceTool = true;
+          } else if (kind === "assistant" && text.trim().length === 0) {
+            context.observedBlankAssistantSinceTool = true;
+          }
           for (const other of ["user", "reasoning", "assistant"] as const) {
             if (other !== kind) yield* closeTextStream(context, other);
           }
@@ -5047,6 +5066,11 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           text: string,
           messageId: string,
         ) {
+          if (kind === "reasoning" && text.length > 0) {
+            context.observedReasoningSinceTool = true;
+          } else if (kind === "assistant" && text.length > 0 && text.trim().length === 0) {
+            context.observedBlankAssistantSinceTool = true;
+          }
           for (const other of ["user", "reasoning", "assistant"] as const) {
             if (other !== kind) yield* closeTextStream(context, other);
           }
@@ -13225,6 +13249,49 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                     );
                     return;
                   }
+                  const hasNonEmptyClosingAssistantReply =
+                    (context.assistant.current?.text.trim().length ?? 0) > 0 ||
+                    context.closingAssistantSegments.some(
+                      (segment) => segment.text.trim().length > 0,
+                    );
+                  const observedEmptyModelTurn =
+                    context.observedBlankAssistantSinceTool ||
+                    context.observedReasoningSinceTool ||
+                    (result.usage?.outputTokens ?? 0) > 0;
+                  const isNativeSlashTurn =
+                    context.input.message.taskContextRequest === undefined &&
+                    isLeadingSlashCommandText(context.input.message.text);
+                  if (
+                    status === "completed" &&
+                    !context.interrupted &&
+                    settle.compactSession === undefined &&
+                    !isNativeSlashTurn &&
+                    autoRetryDelaysMs.length > 0 &&
+                    !hasNonEmptyClosingAssistantReply &&
+                    observedEmptyModelTurn &&
+                    !hasSurvivingBackgroundWork(context) &&
+                    !hasDeferredBackgroundWork(context) &&
+                    context.plans.size === 0 &&
+                    context.input.message.taskContextRequest === undefined
+                  ) {
+                    const emptyReplyFailure = makeProviderFailure({
+                      class: "provider_error",
+                      message: "The agent ended the turn with an empty response.",
+                      code: "EMPTY_ASSISTANT_RESPONSE",
+                      retryable: true,
+                    });
+                    if (
+                      yield* scheduleAutoRecovery(
+                        context,
+                        emptyReplyFailure,
+                        false,
+                        ACP_EMPTY_RESPONSE_RETRY_PROMPT,
+                        5_000,
+                      )
+                    ) {
+                      return;
+                    }
+                  }
                   yield* finalizeTurn(context, status);
                 }),
               ).pipe(
@@ -13526,6 +13593,8 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               assistant: { current: null, nextSegment: 0, closedNamedSegments: new Map() },
               reasoning: { current: null, nextSegment: 0, closedNamedSegments: new Map() },
               closingAssistantSegments: [],
+              observedBlankAssistantSinceTool: false,
+              observedReasoningSinceTool: false,
               contextUsage: rememberedContextUsage ?? turnInput.providerThread.contextUsage ?? null,
               nativeMetadata: initialNativeMetadata,
               tools: new Map(),
@@ -14261,6 +14330,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           initialFailure: OrchestrationV2ProviderFailure,
           initialNeedsReconnect: boolean | "ifIdle",
           customPrompt?: string,
+          maxDelayMs?: number,
         ) {
           if (
             context.finalized ||
@@ -14305,8 +14375,10 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             const preReconnectVersion = preReconnectObserved.get(context.nativeThreadId);
             while (!context.finalized && !context.interrupted) {
               const attemptIndex = context.autoRetryCount;
-              const delayMs = autoRetryDelaysMs[attemptIndex];
-              if (delayMs === undefined) break;
+              const rawDelayMs = autoRetryDelaysMs[attemptIndex];
+              if (rawDelayMs === undefined) break;
+              const delayMs =
+                maxDelayMs === undefined ? rawDelayMs : Math.min(rawDelayMs, maxDelayMs);
               context.autoRetryCount = attemptIndex + 1;
               yield* reportProviderRetry({
                 sessionId: context.nativeThreadId,
@@ -14468,6 +14540,9 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               }
               const replayOriginalMessage =
                 !context.promptEverDispatched && customPrompt === undefined;
+              yield* closeTextStreams(context);
+              context.observedBlankAssistantSinceTool = false;
+              context.observedReasoningSinceTool = false;
               const sent = yield* steerWithPrompt(
                 {
                   threadId: context.input.threadId,
