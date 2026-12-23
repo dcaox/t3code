@@ -391,271 +391,271 @@ const readBoundedRequestBytes = Effect.fn("PerfettoHttp.readBoundedRequestBytes"
   return { _tag: "Ok" as const, bytes: merged };
 });
 
-const createSessionHandler = Effect.gen(function* () {
-  const request = yield* HttpServerRequest.HttpServerRequest;
-  const bodyRead = yield* readBoundedRequestBytes(request, MAX_SESSION_CREATE_BODY_BYTES);
-  if (bodyRead._tag === "TooLarge") {
-    return HttpServerResponse.jsonUnsafe(
-      { error: "Request body exceeds 16 KiB limit" },
-      { status: 413, headers: { "cache-control": "no-store" } },
-    );
-  }
-  if (bodyRead._tag === "ReadError") {
-    return HttpServerResponse.jsonUnsafe(
-      { error: "Failed to read request body" },
-      { status: 400, headers: { "cache-control": "no-store" } },
-    );
-  }
-  let rawBody: unknown = null;
-  try {
-    rawBody = JSON.parse(new TextDecoder().decode(bodyRead.bytes));
-  } catch {
-    return HttpServerResponse.jsonUnsafe({ error: "Invalid JSON body" }, { status: 400 });
-  }
-  const parsed = decodeCreateBody(rawBody);
-  if (Option.isNone(parsed)) {
-    return HttpServerResponse.jsonUnsafe({ error: "Invalid request body" }, { status: 400 });
-  }
-  const assetParts = parseAssetRouteParts(parsed.value.assetPath);
-  if (!assetParts) {
-    return HttpServerResponse.jsonUnsafe({ error: "Invalid assetPath" }, { status: 400 });
-  }
+const makeCreateSessionHandler = (manager: PerfettoManager.PerfettoManager["Service"]) =>
+  Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    const bodyRead = yield* readBoundedRequestBytes(request, MAX_SESSION_CREATE_BODY_BYTES);
+    if (bodyRead._tag === "TooLarge") {
+      return HttpServerResponse.jsonUnsafe(
+        { error: "Request body exceeds 16 KiB limit" },
+        { status: 413, headers: { "cache-control": "no-store" } },
+      );
+    }
+    if (bodyRead._tag === "ReadError") {
+      return HttpServerResponse.jsonUnsafe(
+        { error: "Failed to read request body" },
+        { status: 400, headers: { "cache-control": "no-store" } },
+      );
+    }
+    let rawBody: unknown = null;
+    try {
+      rawBody = JSON.parse(new TextDecoder().decode(bodyRead.bytes));
+    } catch {
+      return HttpServerResponse.jsonUnsafe({ error: "Invalid JSON body" }, { status: 400 });
+    }
+    const parsed = decodeCreateBody(rawBody);
+    if (Option.isNone(parsed)) {
+      return HttpServerResponse.jsonUnsafe({ error: "Invalid request body" }, { status: 400 });
+    }
+    const assetParts = parseAssetRouteParts(parsed.value.assetPath);
+    if (!assetParts) {
+      return HttpServerResponse.jsonUnsafe({ error: "Invalid assetPath" }, { status: 400 });
+    }
 
-  const manager = yield* PerfettoManager.PerfettoManager;
-  const capabilities = manager.getCapabilities();
-  const localUiAvailable = capabilities.uiDir !== null;
-  const rpcAvailable = capabilities.traceProcessorBin !== null && localUiAvailable;
-  const preferredMode = parsed.value.preferredMode ?? "auto";
+    const capabilities = manager.getCapabilities();
+    const localUiAvailable = capabilities.uiDir !== null;
+    const rpcAvailable = capabilities.traceProcessorBin !== null && localUiAvailable;
+    const preferredMode = parsed.value.preferredMode ?? "auto";
 
-  // Keep the kernel-validated file descriptor alive across session creation (spawn inherits dup),
-  // eliminating TOCTOU path replacement between resolveAsset verification and trace_processor_shell open.
-  return yield* Effect.scoped(
-    Effect.gen(function* () {
-      const asset = yield* resolveAsset(assetParts.token, assetParts.relativePath);
-      if (!asset || asset.kind !== "file") {
-        return HttpServerResponse.jsonUnsafe(
-          { error: "Trace file asset could not be authorized or found" },
-          { status: 404, headers: { "cache-control": "no-store" } },
-        );
-      }
+    // Keep the kernel-validated file descriptor alive across session creation (spawn inherits dup),
+    // eliminating TOCTOU path replacement between resolveAsset verification and trace_processor_shell open.
+    return yield* Effect.scoped(
+      Effect.gen(function* () {
+        const asset = yield* resolveAsset(assetParts.token, assetParts.relativePath);
+        if (!asset || asset.kind !== "file") {
+          return HttpServerResponse.jsonUnsafe(
+            { error: "Trace file asset could not be authorized or found" },
+            { status: 404, headers: { "cache-control": "no-store" } },
+          );
+        }
 
-      const openFile =
-        asset.file ?? (yield* openMediaFile(asset.path).pipe(Effect.orElseSucceed(() => null)));
-      if (!openFile) {
-        return HttpServerResponse.jsonUnsafe(
-          { error: "Trace file could not be opened safely" },
-          { status: 404, headers: { "cache-control": "no-store" } },
-        );
-      }
+        const openFile =
+          asset.file ?? (yield* openMediaFile(asset.path).pipe(Effect.orElseSucceed(() => null)));
+        if (!openFile) {
+          return HttpServerResponse.jsonUnsafe(
+            { error: "Trace file could not be opened safely" },
+            { status: 404, headers: { "cache-control": "no-store" } },
+          );
+        }
 
-      const sizeBytes = Number(openFile.info.size);
-      const fileName = asset.fileName ?? Path.basename(asset.path);
-      const exceedsWasmLimit = shouldPreferServerTraceProcessor(asset.path, sizeBytes);
-      const wantsRpc = preferredMode === "rpc" || (preferredMode === "auto" && exceedsWasmLimit);
+        const sizeBytes = Number(openFile.info.size);
+        const fileName = asset.fileName ?? Path.basename(asset.path);
+        const exceedsWasmLimit = shouldPreferServerTraceProcessor(asset.path, sizeBytes);
+        const wantsRpc = preferredMode === "rpc" || (preferredMode === "auto" && exceedsWasmLimit);
 
-      if (wantsRpc && !rpcAvailable) {
-        if (preferredMode === "rpc" || exceedsWasmLimit) {
+        if (wantsRpc && !rpcAvailable) {
+          if (preferredMode === "rpc" || exceedsWasmLimit) {
+            return HttpServerResponse.jsonUnsafe(
+              {
+                mode: "unavailable",
+                status: "error",
+                uiUrl: localUiAvailable
+                  ? `${PERFETTO_ROUTE_PREFIX}/ui/?t3_mode=wasm`
+                  : PERFETTO_PUBLIC_UI_ORIGIN,
+                sizeBytes,
+                fileName,
+                rpcAvailable: false,
+                localUiAvailable,
+                error:
+                  "Trace exceeds browser WASM safety limit and server trace_processor_shell or local Perfetto UI is not installed on this host.",
+              },
+              { status: 200, headers: { "cache-control": "no-store" } },
+            );
+          }
+        }
+
+        if (!wantsRpc || !rpcAvailable) {
+          const uiUrl = localUiAvailable
+            ? `${PERFETTO_ROUTE_PREFIX}/ui/?t3_mode=wasm`
+            : PERFETTO_PUBLIC_UI_ORIGIN;
           return HttpServerResponse.jsonUnsafe(
             {
-              mode: "unavailable",
-              status: "error",
-              uiUrl: localUiAvailable
-                ? `${PERFETTO_ROUTE_PREFIX}/ui/?t3_mode=wasm`
-                : PERFETTO_PUBLIC_UI_ORIGIN,
+              mode: "wasm",
+              status: "ready",
+              uiUrl,
               sizeBytes,
               fileName,
-              rpcAvailable: false,
+              rpcAvailable,
               localUiAvailable,
-              error:
-                "Trace exceeds browser WASM safety limit and server trace_processor_shell or local Perfetto UI is not installed on this host.",
             },
             { status: 200, headers: { "cache-control": "no-store" } },
           );
         }
-      }
 
-      if (!wantsRpc || !rpcAvailable) {
-        const uiUrl = localUiAvailable
-          ? `${PERFETTO_ROUTE_PREFIX}/ui/?t3_mode=wasm`
-          : PERFETTO_PUBLIC_UI_ORIGIN;
+        const session = yield* manager
+          .createSession({
+            filePath: asset.path,
+            fileName,
+            sizeBytes,
+            validatedFd: openFile.handle.fd,
+          })
+          .pipe(
+            Effect.catch((error) =>
+              Effect.succeed({
+                error: error.message,
+              } as const),
+            ),
+          );
+
+        if ("error" in session && !("sessionId" in session)) {
+          return HttpServerResponse.jsonUnsafe(
+            { error: session.error },
+            { status: 500, headers: { "cache-control": "no-store" } },
+          );
+        }
+
+        // Never embed sessionId or token in uiUrl; delivered strictly via postMessage handshake.
+        const uiUrl = `${PERFETTO_ROUTE_PREFIX}/ui/?t3_mode=rpc`;
+
         return HttpServerResponse.jsonUnsafe(
           {
-            mode: "wasm",
-            status: "ready",
+            mode: "rpc",
+            sessionId: session.sessionId,
+            token: session.token,
+            status: session.status,
             uiUrl,
-            sizeBytes,
-            fileName,
-            rpcAvailable,
-            localUiAvailable,
+            sizeBytes: session.sizeBytes,
+            fileName: session.fileName,
+            rpcAvailable: true,
+            localUiAvailable: true,
+            ...(session.error !== undefined ? { error: session.error } : {}),
+            ...(session.stderrTail !== undefined ? { stderrTail: session.stderrTail } : {}),
           },
           { status: 200, headers: { "cache-control": "no-store" } },
         );
-      }
+      }),
+    );
+  });
 
-      const session = yield* manager
-        .createSession({
-          filePath: asset.path,
-          fileName,
-          sizeBytes,
-          validatedFd: openFile.handle.fd,
-        })
-        .pipe(
-          Effect.catch((error) =>
-            Effect.succeed({
-              error: error.message,
-            } as const),
-          ),
-        );
+const makeSessionControlHandler = (manager: PerfettoManager.PerfettoManager["Service"]) =>
+  Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    const url = requestUrl(request);
+    if (Option.isNone(url)) {
+      return HttpServerResponse.text("Bad Request", { status: 400 });
+    }
+    const parsed = parseSessionCredentialsFromPath(
+      url.value.pathname,
+      `${PERFETTO_ROUTE_PREFIX}/sessions/`,
+    );
+    if (!parsed) {
+      return HttpServerResponse.text("Not Found", { status: 404 });
+    }
 
-      if ("error" in session && !("sessionId" in session)) {
+    if (request.method === "GET" && parsed.rest === "/status") {
+      const session = manager.touchSession(parsed.sessionId, parsed.token);
+      if (!session) {
         return HttpServerResponse.jsonUnsafe(
-          { error: session.error },
-          { status: 500, headers: { "cache-control": "no-store" } },
+          { status: "closed", error: "Session not found" },
+          { status: 404, headers: { "cache-control": "no-store" } },
         );
       }
-
-      // Never embed sessionId or token in uiUrl; delivered strictly via postMessage handshake.
-      const uiUrl = `${PERFETTO_ROUTE_PREFIX}/ui/?t3_mode=rpc`;
-
       return HttpServerResponse.jsonUnsafe(
         {
-          mode: "rpc",
-          sessionId: session.sessionId,
-          token: session.token,
           status: session.status,
-          uiUrl,
-          sizeBytes: session.sizeBytes,
-          fileName: session.fileName,
-          rpcAvailable: true,
-          localUiAvailable: true,
+          elapsedMs: Date.now() - session.createdAt,
           ...(session.error !== undefined ? { error: session.error } : {}),
           ...(session.stderrTail !== undefined ? { stderrTail: session.stderrTail } : {}),
         },
         { status: 200, headers: { "cache-control": "no-store" } },
       );
-    }),
-  );
-});
+    }
 
-const sessionControlHandler = Effect.gen(function* () {
-  const request = yield* HttpServerRequest.HttpServerRequest;
-  const url = requestUrl(request);
-  if (Option.isNone(url)) {
-    return HttpServerResponse.text("Bad Request", { status: 400 });
-  }
-  const parsed = parseSessionCredentialsFromPath(
-    url.value.pathname,
-    `${PERFETTO_ROUTE_PREFIX}/sessions/`,
-  );
-  if (!parsed) {
-    return HttpServerResponse.text("Not Found", { status: 404 });
-  }
-  const manager = yield* PerfettoManager.PerfettoManager;
-
-  if (request.method === "GET" && parsed.rest === "/status") {
-    const session = manager.touchSession(parsed.sessionId, parsed.token);
-    if (!session) {
+    if (request.method === "POST" && parsed.rest === "/close") {
+      const closed = manager.closeSession(parsed.sessionId, parsed.token);
       return HttpServerResponse.jsonUnsafe(
-        { status: "closed", error: "Session not found" },
-        { status: 404, headers: { "cache-control": "no-store" } },
+        { closed },
+        { status: closed ? 200 : 404, headers: { "cache-control": "no-store" } },
       );
     }
-    return HttpServerResponse.jsonUnsafe(
-      {
-        status: session.status,
-        elapsedMs: Date.now() - session.createdAt,
-        ...(session.error !== undefined ? { error: session.error } : {}),
-        ...(session.stderrTail !== undefined ? { stderrTail: session.stderrTail } : {}),
-      },
-      { status: 200, headers: { "cache-control": "no-store" } },
-    );
-  }
 
-  if (request.method === "POST" && parsed.rest === "/close") {
-    const closed = manager.closeSession(parsed.sessionId, parsed.token);
-    return HttpServerResponse.jsonUnsafe(
-      { closed },
-      { status: closed ? 200 : 404, headers: { "cache-control": "no-store" } },
-    );
-  }
-
-  return HttpServerResponse.text("Not Found", { status: 404 });
-});
-
-const uiStaticHandler = Effect.gen(function* () {
-  const request = yield* HttpServerRequest.HttpServerRequest;
-  const url = requestUrl(request);
-  if (Option.isNone(url)) {
-    return HttpServerResponse.text("Bad Request", { status: 400 });
-  }
-  const manager = yield* PerfettoManager.PerfettoManager;
-  const { uiDir } = manager.getCapabilities();
-  if (!uiDir) {
-    return HttpServerResponse.text("Local Perfetto UI is not installed on this host.", {
-      status: 404,
-      headers: { "cache-control": "no-store" },
-    });
-  }
-
-  const base = `${PERFETTO_ROUTE_PREFIX}/ui`;
-  const pathname = url.value.pathname;
-  if (pathname === base) {
-    const query = url.value.search;
-    return HttpServerResponse.empty({
-      status: 302,
-      headers: { location: `${base}/${query}` },
-    });
-  }
-
-  const relativePath = pathname.startsWith(`${base}/`) ? pathname.slice(base.length + 1) : "";
-  const filePath = resolveStaticUiFile(uiDir, relativePath);
-  if (!filePath) {
     return HttpServerResponse.text("Not Found", { status: 404 });
-  }
+  });
 
-  const ext = Path.extname(filePath).toLowerCase();
-  const contentType = STATIC_MIME_TYPES[ext] ?? "application/octet-stream";
+const makeUiStaticHandler = (manager: PerfettoManager.PerfettoManager["Service"]) =>
+  Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    const url = requestUrl(request);
+    if (Option.isNone(url)) {
+      return HttpServerResponse.text("Bad Request", { status: 400 });
+    }
+    const { uiDir } = manager.getCapabilities();
+    if (!uiDir) {
+      return HttpServerResponse.text("Local Perfetto UI is not installed on this host.", {
+        status: 404,
+        headers: { "cache-control": "no-store" },
+      });
+    }
 
-  if (Path.basename(filePath) === "index.html" && Path.dirname(filePath) === uiDir) {
-    const rawHtml = yield* Effect.try(() => Fs.readFileSync(filePath, "utf8")).pipe(
+    const base = `${PERFETTO_ROUTE_PREFIX}/ui`;
+    const pathname = url.value.pathname;
+    if (pathname === base) {
+      const query = url.value.search;
+      return HttpServerResponse.empty({
+        status: 302,
+        headers: { location: `${base}/${query}` },
+      });
+    }
+
+    const relativePath = pathname.startsWith(`${base}/`) ? pathname.slice(base.length + 1) : "";
+    const filePath = resolveStaticUiFile(uiDir, relativePath);
+    if (!filePath) {
+      return HttpServerResponse.text("Not Found", { status: 404 });
+    }
+
+    const ext = Path.extname(filePath).toLowerCase();
+    const contentType = STATIC_MIME_TYPES[ext] ?? "application/octet-stream";
+
+    if (Path.basename(filePath) === "index.html" && Path.dirname(filePath) === uiDir) {
+      const rawHtml = yield* Effect.try(() => Fs.readFileSync(filePath, "utf8")).pipe(
+        Effect.orElseSucceed(() => null),
+      );
+      if (rawHtml === null) {
+        return HttpServerResponse.text("Failed to read Perfetto UI index.html", { status: 500 });
+      }
+      const patchedHtml = injectPerfettoShimIntoHtml(rawHtml);
+      return HttpServerResponse.text(patchedHtml, {
+        status: 200,
+        contentType,
+        headers: {
+          "cache-control": "no-store",
+          "x-content-type-options": "nosniff",
+          "referrer-policy": "no-referrer",
+          "content-security-policy": PERFETTO_UI_CONTENT_SECURITY_POLICY,
+        },
+      });
+    }
+
+    const bytes = yield* Effect.try(() => Fs.readFileSync(filePath)).pipe(
       Effect.orElseSucceed(() => null),
     );
-    if (rawHtml === null) {
-      return HttpServerResponse.text("Failed to read Perfetto UI index.html", { status: 500 });
+    if (bytes === null) {
+      return HttpServerResponse.text("Failed to read Perfetto UI asset", { status: 500 });
     }
-    const patchedHtml = injectPerfettoShimIntoHtml(rawHtml);
-    return HttpServerResponse.text(patchedHtml, {
+
+    const isVersionedAsset = /^v\d+\./.test(relativePath);
+    return HttpServerResponse.uint8Array(bytes, {
       status: 200,
       contentType,
       headers: {
-        "cache-control": "no-store",
+        "cache-control": isVersionedAsset
+          ? "public, max-age=31536000, immutable"
+          : "private, max-age=300",
         "x-content-type-options": "nosniff",
         "referrer-policy": "no-referrer",
-        "content-security-policy": PERFETTO_UI_CONTENT_SECURITY_POLICY,
       },
     });
-  }
-
-  const bytes = yield* Effect.try(() => Fs.readFileSync(filePath)).pipe(
-    Effect.orElseSucceed(() => null),
-  );
-  if (bytes === null) {
-    return HttpServerResponse.text("Failed to read Perfetto UI asset", { status: 500 });
-  }
-
-  const isVersionedAsset = /^v\d+\./.test(relativePath);
-  return HttpServerResponse.uint8Array(bytes, {
-    status: 200,
-    contentType,
-    headers: {
-      "cache-control": isVersionedAsset
-        ? "public, max-age=31536000, immutable"
-        : "private, max-age=300",
-      "x-content-type-options": "nosniff",
-      "referrer-policy": "no-referrer",
-    },
   });
-});
 
 // Backpressure on the upgraded client TCP socket (same mechanism as PreviewTunnel.ts)
 // so large trace query results do not queue unboundedly in memory over slow links.
@@ -688,166 +688,185 @@ const pumpFrames = Effect.fnUntraced(function* (
   }
 });
 
-const rpcProxyHandler = Effect.gen(function* () {
-  const request = yield* HttpServerRequest.HttpServerRequest;
-  const url = requestUrl(request);
-  if (Option.isNone(url)) {
-    return HttpServerResponse.text("Bad Request", { status: 400 });
-  }
-  const parsed = parseSessionCredentialsFromPath(
-    url.value.pathname,
-    `${PERFETTO_ROUTE_PREFIX}/rpc/`,
-  );
-  if (!parsed) {
-    return HttpServerResponse.text("Not Found", { status: 404 });
-  }
-
-  const manager = yield* PerfettoManager.PerfettoManager;
-  const session = manager.touchSession(parsed.sessionId, parsed.token);
-  if (!session) {
-    return HttpServerResponse.text("Perfetto session not found or unauthorized", { status: 404 });
-  }
-  if (session.status !== "ready") {
-    return HttpServerResponse.text(`Perfetto session is ${session.status}`, { status: 503 });
-  }
-
-  const isUpgrade = request.headers.upgrade?.toLowerCase() === "websocket";
-  if (isUpgrade) {
-    if (parsed.rest !== "/websocket") {
+const makeRpcProxyHandler = (manager: PerfettoManager.PerfettoManager["Service"]) =>
+  Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    const url = requestUrl(request);
+    if (Option.isNone(url)) {
+      return HttpServerResponse.text("Bad Request", { status: 400 });
+    }
+    const parsed = parseSessionCredentialsFromPath(
+      url.value.pathname,
+      `${PERFETTO_ROUTE_PREFIX}/rpc/`,
+    );
+    if (!parsed) {
       return HttpServerResponse.text("Not Found", { status: 404 });
     }
-    const transport = NodeHttpServerRequest.toIncomingMessage(request).socket;
-    const upstreamUrl = `ws://127.0.0.1:${session.port}/websocket`;
-    const upstream = yield* Socket.makeWebSocket(upstreamUrl, {
-      openTimeout: "10 seconds",
-      headers: { origin: PERFETTO_TRUSTED_ORIGIN },
-    }).pipe(
-      Effect.provide(upstreamWebSocketConstructor),
-      Effect.catch(() => Effect.succeed(null)),
+
+    const session = manager.touchSession(parsed.sessionId, parsed.token);
+    if (!session) {
+      return HttpServerResponse.text("Perfetto session not found or unauthorized", { status: 404 });
+    }
+    if (session.status !== "ready") {
+      return HttpServerResponse.text(`Perfetto session is ${session.status}`, { status: 503 });
+    }
+
+    const isUpgrade = request.headers.upgrade?.toLowerCase() === "websocket";
+    if (isUpgrade) {
+      if (parsed.rest !== "/websocket") {
+        return HttpServerResponse.text("Not Found", { status: 404 });
+      }
+      const transport = NodeHttpServerRequest.toIncomingMessage(request).socket;
+      const upstreamUrl = `ws://127.0.0.1:${session.port}/websocket`;
+      const upstream = yield* Socket.makeWebSocket(upstreamUrl, {
+        openTimeout: "10 seconds",
+        headers: { origin: PERFETTO_TRUSTED_ORIGIN },
+      }).pipe(
+        Effect.provide(upstreamWebSocketConstructor),
+        Effect.catch(() => Effect.succeed(null)),
+      );
+      if (!upstream) {
+        return HttpServerResponse.text("Perfetto trace_processor websocket unavailable", {
+          status: 502,
+          headers: { "cache-control": "no-store" },
+        });
+      }
+      const client = yield* request.upgrade;
+
+      let lastTouchAt = Date.now();
+      const touchThrottled = () => {
+        const now = Date.now();
+        if (now - lastTouchAt > 10_000) {
+          lastTouchAt = now;
+          manager.touchSession(parsed.sessionId, parsed.token);
+        }
+      };
+
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const writeToClient = yield* client.writer;
+          const writeToUpstream = yield* upstream.writer;
+          return yield* Effect.raceFirst(
+            pumpFrames(upstream, writeToClient, touchThrottled, drained(transport)),
+            pumpFrames(client, writeToUpstream, touchThrottled),
+          );
+        }),
+      ).pipe(
+        Effect.onInterrupt(() => Effect.sync(() => transport.destroy())),
+        Effect.ignoreCause,
+      );
+      return HttpServerResponse.empty();
+    }
+
+    if (!ALLOWED_RPC_HTTP_PATHS.has(parsed.rest)) {
+      return HttpServerResponse.text("Not Found", { status: 404 });
+    }
+
+    const method = request.method;
+    if (!HttpMethod.isHttpMethod(method)) {
+      return HttpServerResponse.text("Method Not Allowed", { status: 405 });
+    }
+
+    // Allowlist headers and always enforce trusted Origin LAST so browser Origin/Referer cannot leak or override.
+    const forwardHeaders: Record<string, string> = {};
+    for (const [name, value] of Object.entries(request.headers)) {
+      const lower = name.toLowerCase();
+      if (!ALLOWED_RPC_REQUEST_HEADERS.has(lower) || value === undefined) continue;
+      forwardHeaders[lower] = value;
+    }
+    forwardHeaders.origin = PERFETTO_TRUSTED_ORIGIN;
+
+    let bodyBytes: Uint8Array | undefined;
+    if (method !== "GET" && method !== "HEAD") {
+      const read = yield* readBoundedRequestBytes(request, MAX_RPC_REQUEST_BODY_BYTES);
+      if (read._tag === "TooLarge") {
+        return HttpServerResponse.text("RPC request body too large", {
+          status: 413,
+          headers: { "cache-control": "no-store" },
+        });
+      }
+      if (read._tag === "ReadError") {
+        return HttpServerResponse.text("Failed to read RPC request body", {
+          status: 400,
+          headers: { "cache-control": "no-store" },
+        });
+      }
+      bodyBytes = read.bytes;
+    }
+
+    const upstreamUrl = `http://127.0.0.1:${session.port}${parsed.rest}${url.value.search}`;
+    const httpClient = HttpClient.withScope(yield* HttpClient.HttpClient);
+    const upstreamRequest = HttpClientRequest.make(method)(upstreamUrl).pipe(
+      HttpClientRequest.setHeaders(forwardHeaders),
+      bodyBytes === undefined
+        ? (self) => self
+        : HttpClientRequest.bodyUint8Array(
+            bodyBytes,
+            forwardHeaders["content-type"] ?? "application/octet-stream",
+          ),
     );
-    if (!upstream) {
-      return HttpServerResponse.text("Perfetto trace_processor websocket unavailable", {
+
+    const upstreamResponse = yield* httpClient
+      .execute(upstreamRequest)
+      .pipe(Effect.catch(() => Effect.succeed(null)));
+    if (!upstreamResponse) {
+      return HttpServerResponse.text("Perfetto trace_processor upstream unavailable", {
         status: 502,
         headers: { "cache-control": "no-store" },
       });
     }
-    const client = yield* request.upgrade;
 
-    let lastTouchAt = Date.now();
-    const touchThrottled = () => {
-      const now = Date.now();
-      if (now - lastTouchAt > 10_000) {
-        lastTouchAt = now;
-        manager.touchSession(parsed.sessionId, parsed.token);
-      }
-    };
-
-    yield* Effect.scoped(
-      Effect.gen(function* () {
-        const writeToClient = yield* client.writer;
-        const writeToUpstream = yield* upstream.writer;
-        return yield* Effect.raceFirst(
-          pumpFrames(upstream, writeToClient, touchThrottled, drained(transport)),
-          pumpFrames(client, writeToUpstream, touchThrottled),
-        );
-      }),
-    ).pipe(
-      Effect.onInterrupt(() => Effect.sync(() => transport.destroy())),
-      Effect.ignoreCause,
-    );
-    return HttpServerResponse.empty();
-  }
-
-  if (!ALLOWED_RPC_HTTP_PATHS.has(parsed.rest)) {
-    return HttpServerResponse.text("Not Found", { status: 404 });
-  }
-
-  const method = request.method;
-  if (!HttpMethod.isHttpMethod(method)) {
-    return HttpServerResponse.text("Method Not Allowed", { status: 405 });
-  }
-
-  // Allowlist headers and always enforce trusted Origin LAST so browser Origin/Referer cannot leak or override.
-  const forwardHeaders: Record<string, string> = {};
-  for (const [name, value] of Object.entries(request.headers)) {
-    const lower = name.toLowerCase();
-    if (!ALLOWED_RPC_REQUEST_HEADERS.has(lower) || value === undefined) continue;
-    forwardHeaders[lower] = value;
-  }
-  forwardHeaders.origin = PERFETTO_TRUSTED_ORIGIN;
-
-  let bodyBytes: Uint8Array | undefined;
-  if (method !== "GET" && method !== "HEAD") {
-    const read = yield* readBoundedRequestBytes(request, MAX_RPC_REQUEST_BODY_BYTES);
-    if (read._tag === "TooLarge") {
-      return HttpServerResponse.text("RPC request body too large", {
-        status: 413,
-        headers: { "cache-control": "no-store" },
-      });
+    const responseHeaders: Record<string, string> = {};
+    for (const [name, value] of Object.entries(upstreamResponse.headers)) {
+      if (DROPPED_RESPONSE_HEADERS.has(name.toLowerCase()) || value === undefined) continue;
+      responseHeaders[name] = value;
     }
-    if (read._tag === "ReadError") {
-      return HttpServerResponse.text("Failed to read RPC request body", {
-        status: 400,
-        headers: { "cache-control": "no-store" },
-      });
-    }
-    bodyBytes = read.bytes;
-  }
+    responseHeaders["cache-control"] = "no-store, no-transform";
+    responseHeaders["x-content-type-options"] = "nosniff";
+    responseHeaders["content-security-policy"] = "default-src 'none'; sandbox";
 
-  const upstreamUrl = `http://127.0.0.1:${session.port}${parsed.rest}${url.value.search}`;
-  const httpClient = HttpClient.withScope(yield* HttpClient.HttpClient);
-  const upstreamRequest = HttpClientRequest.make(method)(upstreamUrl).pipe(
-    HttpClientRequest.setHeaders(forwardHeaders),
-    bodyBytes === undefined
-      ? (self) => self
-      : HttpClientRequest.bodyUint8Array(
-          bodyBytes,
-          forwardHeaders["content-type"] ?? "application/octet-stream",
-        ),
-  );
-
-  const upstreamResponse = yield* httpClient
-    .execute(upstreamRequest)
-    .pipe(Effect.catch(() => Effect.succeed(null)));
-  if (!upstreamResponse) {
-    return HttpServerResponse.text("Perfetto trace_processor upstream unavailable", {
-      status: 502,
-      headers: { "cache-control": "no-store" },
+    return HttpServerResponse.stream(upstreamResponse.stream, {
+      status: upstreamResponse.status,
+      headers: responseHeaders,
+      ...(responseHeaders["content-type"] ? { contentType: responseHeaders["content-type"] } : {}),
     });
-  }
-
-  const responseHeaders: Record<string, string> = {};
-  for (const [name, value] of Object.entries(upstreamResponse.headers)) {
-    if (DROPPED_RESPONSE_HEADERS.has(name.toLowerCase()) || value === undefined) continue;
-    responseHeaders[name] = value;
-  }
-  responseHeaders["cache-control"] = "no-store, no-transform";
-  responseHeaders["x-content-type-options"] = "nosniff";
-  responseHeaders["content-security-policy"] = "default-src 'none'; sandbox";
-
-  return HttpServerResponse.stream(upstreamResponse.stream, {
-    status: upstreamResponse.status,
-    headers: responseHeaders,
-    ...(responseHeaders["content-type"] ? { contentType: responseHeaders["content-type"] } : {}),
   });
-});
 
-export const routeLayer = Layer.mergeAll(
-  HttpRouter.add("POST", `${PERFETTO_ROUTE_PREFIX}/sessions`, createSessionHandler),
-  HttpRouter.add(
-    "GET",
-    `${PERFETTO_ROUTE_PREFIX}/sessions/*`,
-    sessionControlHandler,
-    REDACTED_ROUTE_OPTIONS,
-  ),
-  HttpRouter.add(
-    "POST",
-    `${PERFETTO_ROUTE_PREFIX}/sessions/*`,
-    sessionControlHandler,
-    REDACTED_ROUTE_OPTIONS,
-  ),
-  HttpRouter.add("GET", `${PERFETTO_ROUTE_PREFIX}/ui`, uiStaticHandler),
-  HttpRouter.add("GET", `${PERFETTO_ROUTE_PREFIX}/ui/*`, uiStaticHandler),
-  HttpRouter.add("GET", `${PERFETTO_ROUTE_PREFIX}/rpc/*`, rpcProxyHandler, REDACTED_ROUTE_OPTIONS),
-  HttpRouter.add("POST", `${PERFETTO_ROUTE_PREFIX}/rpc/*`, rpcProxyHandler, REDACTED_ROUTE_OPTIONS),
+export const routeLayer = Layer.unwrap(
+  Effect.gen(function* () {
+    const manager = yield* PerfettoManager.PerfettoManager;
+    const createSessionHandler = makeCreateSessionHandler(manager);
+    const sessionControlHandler = makeSessionControlHandler(manager);
+    const uiStaticHandler = makeUiStaticHandler(manager);
+    const rpcProxyHandler = makeRpcProxyHandler(manager);
+    return Layer.mergeAll(
+      HttpRouter.add("POST", `${PERFETTO_ROUTE_PREFIX}/sessions`, createSessionHandler),
+      HttpRouter.add(
+        "GET",
+        `${PERFETTO_ROUTE_PREFIX}/sessions/*`,
+        sessionControlHandler,
+        REDACTED_ROUTE_OPTIONS,
+      ),
+      HttpRouter.add(
+        "POST",
+        `${PERFETTO_ROUTE_PREFIX}/sessions/*`,
+        sessionControlHandler,
+        REDACTED_ROUTE_OPTIONS,
+      ),
+      HttpRouter.add("GET", `${PERFETTO_ROUTE_PREFIX}/ui`, uiStaticHandler),
+      HttpRouter.add("GET", `${PERFETTO_ROUTE_PREFIX}/ui/*`, uiStaticHandler),
+      HttpRouter.add(
+        "GET",
+        `${PERFETTO_ROUTE_PREFIX}/rpc/*`,
+        rpcProxyHandler,
+        REDACTED_ROUTE_OPTIONS,
+      ),
+      HttpRouter.add(
+        "POST",
+        `${PERFETTO_ROUTE_PREFIX}/rpc/*`,
+        rpcProxyHandler,
+        REDACTED_ROUTE_OPTIONS,
+      ),
+    );
+  }),
 );
