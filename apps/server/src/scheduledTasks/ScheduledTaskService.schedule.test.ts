@@ -664,7 +664,7 @@ it.effect("a dispatch that never returns does not stop other due tasks", () =>
   }),
 );
 
-it.effect.each(["AUDIT_OK", "BLOCK: check measurements", "", null])(
+it.effect.each(["AUDIT_OK", "BLOCK: check measurements", "", null, "no-options", "empty-options"])(
   "keeps the audit owned by its coordinator and handles %s",
   (answer) =>
     Effect.gen(function* () {
@@ -672,7 +672,15 @@ it.effect.each(["AUDIT_OK", "BLOCK: check measurements", "", null])(
       const other = ThreadId.make("other");
       const child = ThreadId.make("observer");
       const projectId = ProjectId.make("project-audit");
-      const target = { instanceId: ProviderInstanceId.make("antigravity"), model: "gemini-helium" };
+      const target = {
+        instanceId: ProviderInstanceId.make("antigravity"),
+        model: "gemini-helium",
+        ...(answer === "no-options"
+          ? {}
+          : {
+              options: answer === "empty-options" ? [] : [{ id: "thought_level", value: "high" }],
+            }),
+      };
       const sessions: ThreadManagementService.ThreadManagementSendInput[] = [];
       const captured = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
       const fake = makeCapturingCodexAdapter(captured, {
@@ -810,6 +818,10 @@ it.effect.each(["AUDIT_OK", "BLOCK: check measurements", "", null])(
         expect((yield* Effect.exit(scheduler.upsert({ ...input, threadId: other })))._tag).toBe(
           "Failure",
         );
+        if (answer === "no-options" || answer === "empty-options") {
+          expect((yield* Effect.exit(scheduler.upsert(input)))._tag).toBe("Failure");
+          return;
+        }
         const { task } = yield* scheduler.upsert(input);
         expect(task.threadId).toBe(owner);
         expect(task.coldAuditThreadId).toBe(child);

@@ -1144,9 +1144,9 @@ export const layer = Layer.effect(
           ) ||
         thread.worktreePath !== parent.worktreePath ||
         thread.forkedFrom?.type !== "node" ||
-        thread.modelSelection.options?.some(
-          (o) => o.id !== "thought_level" || o.value !== "high",
-        ) ||
+        thread.modelSelection.options?.length !== 1 ||
+        thread.modelSelection.options[0]?.id !== "thought_level" ||
+        thread.modelSelection.options[0]?.value !== "high" ||
         !subagents.some((sa) => sa.prompt.trimStart().startsWith("[slot:cold_audit_observer]")) ||
         subagents.some(
           (sa) =>
