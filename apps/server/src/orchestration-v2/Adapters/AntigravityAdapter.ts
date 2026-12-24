@@ -88,6 +88,7 @@ import {
   type AcpAdapterFlavor,
   type AcpAdapterRuntimeInput,
 } from "@t3tools/provider-acp/server/adapter";
+import * as Config from "effect/Config";
 import { resolveRuntimePromptSlotSync } from "../RuntimePrompts.ts";
 
 import { AntigravityProviderCapabilities } from "../../provider/acp/AntigravityConfig.ts";
@@ -220,7 +221,12 @@ export function makeAntigravityAcpAdapterFlavor(
       let profileMcpChecked = false;
       let stopProfileMcpWait: Deferred.Deferred<void> | undefined;
       const delegateSenderText =
-        input.t3StaticInstructions !== undefined && input.t3StaticInstructions.trim().length > 0
+        (yield* Config.String("T3CODE_DECISION_PILOT").pipe(
+          Config.withDefault("0"),
+          Effect.orDie,
+        )) !== "1" &&
+        input.t3StaticInstructions !== undefined &&
+        input.t3StaticInstructions.trim().length > 0
           ? resolveRuntimePromptSlotSync("delegate_sender").text
           : undefined;
       const runtime = yield* options
@@ -564,8 +570,8 @@ export function makeAntigravityAcpAdapterFlavor(
     autoRetryDelaysMs: options.autoRetryDelaysMs ?? ACP_AUTO_RETRY_DELAYS_MS,
     // Bounded cold session open retry (5 retries: 5s -> 15s -> 30s -> 60s -> 60s) to absorb transient proxy/auth blips.
     openSessionRetryDelaysMs: options.openSessionRetryDelaysMs ?? ACP_OPEN_SESSION_RETRY_DELAYS_MS,
-    shouldRetryOpenSessionError: (error) =>
-      Effect.gen(function* () {
+    shouldRetryOpenSessionError: Effect.fn("AntigravityAdapter.shouldRetryOpenSessionError")(
+      function* (error: Parameters<typeof isAutoRetryableOpenSessionError>[0]) {
         if (isAntigravitySignInRequiredError(error)) {
           const hasStoredToken =
             profileDirectory === undefined
@@ -580,7 +586,8 @@ export function makeAntigravityAcpAdapterFlavor(
           return isAutoRetryableOpenSessionError(error, { retrySignInRequired: hasStoredToken });
         }
         return isAutoRetryableOpenSessionError(error);
-      }),
+      },
+    ),
     onOpenSessionExhausted: (error) =>
       isAntigravitySignInRequiredError(error)
         ? (options.onAuthRequired ?? Effect.void)

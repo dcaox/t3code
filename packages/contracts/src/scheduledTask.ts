@@ -271,6 +271,8 @@ export const ScheduledTask = Schema.Struct({
   projectId: ProjectId,
   threadId: Schema.NullOr(ThreadId),
   threadMode: Schema.optional(ScheduledTaskThreadMode),
+  /** Dedicated research child. threadId remains the owning coordinator. */
+  coldAuditThreadId: Schema.optional(ThreadId),
   // Older servers omit it; they always queue.
   sendMode: ScheduledTaskSendMode.pipe(
     Schema.withDecodingDefault(Effect.succeed("queue" as const)),
@@ -340,6 +342,8 @@ export const ScheduledTaskUpsertInput = Schema.Struct({
   unbindThread: Schema.optional(Schema.Boolean),
   /** Omitted: keep the stored mode, or derive it from `threadId` for a new or rebound task. */
   threadMode: Schema.optional(ScheduledTaskThreadMode),
+  /** Dedicated research child. threadId remains the owning coordinator. */
+  coldAuditThreadId: Schema.optional(ThreadId),
   sendMode: Schema.optional(ScheduledTaskSendMode),
   workspaceStrategy: OrchestrationV2ThreadLaunchWorkspaceStrategy,
   modelSelection: ModelSelection,

@@ -36,7 +36,7 @@ export function parseOneShotTaskCommand(
 interface ProjectWorkspaceLookup {
   readonly get: (
     projectId: ProjectId,
-  ) => Effect.Effect<Option.Option<{ readonly workspaceRoot: string }>, unknown>;
+  ) => Effect.Effect<Option.Option<{ readonly workspaceRoot: string }>, object>;
 }
 
 /** Checks whether the target provider instance advertises a native `/task` slash command. */
@@ -45,6 +45,7 @@ export const providerDeclaresNativeTaskCommand = Effect.fn(
 )(function* (input: {
   readonly providerRegistry: Option.Option<ProviderRegistry.ProviderRegistry["Service"]>;
   readonly projects: ProjectWorkspaceLookup;
+  readonly keyword?: string;
   readonly providerInstanceId: ProviderInstanceId;
   readonly thread: Pick<OrchestrationV2AppThread, "projectId" | "worktreePath">;
 }) {
@@ -56,7 +57,8 @@ export const providerDeclaresNativeTaskCommand = Effect.fn(
   if (provider === undefined) return false;
   const hasTask = (commands: ReadonlyArray<{ readonly name: string }> | undefined) =>
     commands?.some(
-      (command) => command.name.trim().replace(/^\/+/, "").toLowerCase() === "task",
+      (command) =>
+        command.name.trim().replace(/^\/+/, "").toLowerCase() === (input.keyword ?? "task"),
     ) === true;
   if (hasTask(provider.slashCommands)) return true;
   const cwd =
@@ -90,6 +92,22 @@ export const resolveDirectHumanOneShotTaskCommand = Effect.fn(
   readonly env?: Readonly<Record<string, string | undefined>>;
 }) {
   const env = input.env ?? process.env;
+  if (
+    input.isDirectHuman &&
+    env.T3CODE_LONG_TASK_CONTEXT === "1" &&
+    env.T3CODE_DECISION_PILOT === "1" &&
+    /^\/check(?:\s|$)/i.test(input.text.trimStart())
+  ) {
+    // Keep an existing provider-native command. This request is deliberately
+    // an ordinary human turn; unlike /task it does not load the state anchor.
+    if (yield* providerDeclaresNativeTaskCommand({ ...input, keyword: "check" })) return null;
+    return {
+      taskContextRequest: undefined,
+      text:
+        "只读独立复核用户原始目标、当前动作和一手证据。先判断最值得做的下一步，再比较当前路线，指出最能推翻判断的事实。不要启动、修改或停止业务。\n" +
+        input.text.trimStart().slice(6).trim(),
+    };
+  }
   if (
     !input.isDirectHuman ||
     env.T3CODE_LONG_TASK_CONTEXT?.trim() !== "1" ||

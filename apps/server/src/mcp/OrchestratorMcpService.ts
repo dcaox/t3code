@@ -94,6 +94,7 @@ import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
+import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
@@ -350,6 +351,7 @@ function scheduledTaskSummary(task: ScheduledTask, mayRun: boolean): Orchestrato
     enabled: task.enabled,
     projectId: task.projectId,
     boundThreadId: task.threadId,
+    ...(task.coldAuditThreadId ? { coldAuditThreadId: task.coldAuditThreadId } : {}),
     freshSession: scheduledTaskThreadMode(task) === "fresh_session",
     // A fresh-session or new-thread task always queues; the stored mode returns with `continue`.
     sendMode: scheduledTaskEffectiveSendMode(task),
@@ -1604,6 +1606,11 @@ function threadListRowsWithinBudget(
 }
 
 const make = Effect.gen(function* () {
+  const flag = (name: string) => Config.String(name).pipe(Config.withDefault(""), Effect.orDie);
+  const decisionPilot = (yield* flag("T3CODE_DECISION_PILOT")) === "1";
+  const roleAnchors =
+    (yield* flag("T3CODE_LONG_TASK_CONTEXT")).trim() === "1" &&
+    (yield* flag("HOME")).startsWith("/");
   const observe = yield* HistoryReads.HistoryReads;
   const random = yield* SecureRandom.SecureRandom;
   const digest = yield* Digest.Digest;
@@ -2804,6 +2811,19 @@ const make = Effect.gen(function* () {
       }
       const modelSelection =
         parent?.thread.modelSelection ?? (yield* projectDefaultModelSelection(project));
+      if (
+        input.coldAuditThreadId &&
+        (!decisionPilot ||
+          !roleAnchors ||
+          !bindToCurrentThread ||
+          !parent ||
+          input.freshSession === false)
+      ) {
+        return yield* failure(
+          "invalid_request",
+          "Cold audit requires the decision pilot, long-task context, current owner and fresh research session.",
+        );
+      }
       const derivedTitle = promptTitle(input.prompt);
       const title =
         firstLineTitle(input.title) ?? (derivedTitle.length > 0 ? derivedTitle : "Scheduled task");
@@ -2824,11 +2844,13 @@ const make = Effect.gen(function* () {
         schedule: input.schedule,
         projectId,
         threadId: bindToCurrentThread && parent !== undefined ? parent.thread.id : null,
-        threadMode: input.freshSession
-          ? "fresh_session"
-          : bindToCurrentThread
-            ? "continue"
-            : "new_thread",
+        ...(input.coldAuditThreadId ? { coldAuditThreadId: input.coldAuditThreadId } : {}),
+        threadMode:
+          input.coldAuditThreadId || input.freshSession
+            ? "fresh_session"
+            : bindToCurrentThread
+              ? "continue"
+              : "new_thread",
         workspaceStrategy: yield* scheduledTaskWorkspaceStrategy(bindToCurrentThread, projectId),
         modelSelection,
         runtimeMode: limits.runtimeMode,
@@ -2893,6 +2915,8 @@ const make = Effect.gen(function* () {
         const { parent, limits } = yield* loadCaller(scope, ["runs"]);
         const existing = yield* loadScheduledTask(input.scheduledTaskId, limits);
         yield* assertLiveCallerForOtherProject(scope, parent, existing.projectId);
+        if (existing.coldAuditThreadId && parent?.thread.id !== existing.threadId)
+          return yield* failure("invalid_request", "Only the coordinator can edit this audit.");
         if (
           input.bindToCurrentThread === true &&
           (parent === undefined || parent.thread.projectId !== existing.projectId)
@@ -2972,6 +2996,8 @@ const make = Effect.gen(function* () {
         const { parent, limits } = yield* loadCaller(scope, ["runs"]);
         const existing = yield* loadScheduledTask(input.scheduledTaskId, limits);
         yield* assertLiveCallerForOtherProject(scope, parent, existing.projectId);
+        if (existing.coldAuditThreadId && parent?.thread.id !== existing.threadId)
+          return yield* failure("invalid_request", "Only the coordinator can delete this audit.");
         yield* scheduledTasks
           .delete({ id: existing.id })
           .pipe(
@@ -3350,6 +3376,7 @@ const make = Effect.gen(function* () {
           maxBatchThreads: 20,
         },
         ...(() => {
+          if (decisionPilot) return {};
           const guidance = resolveRuntimePromptSlotSync("delegate_sender").text;
           return guidance === undefined ? {} : { delegationGuidance: guidance };
         })(),
@@ -3509,8 +3536,7 @@ const make = Effect.gen(function* () {
       // role-init slot via `t3_role_init` (`delivery: "anchor"`) instead of baking it into Turn 1's
       // persisted user message (preserving `[slot:*]` markers cleanly for compaction and restarts).
       const useLongTaskContextRoleAnchor =
-        process.env.T3CODE_LONG_TASK_CONTEXT?.trim() === "1" &&
-        process.env.HOME?.startsWith("/") === true &&
+        roleAnchors &&
         isLongTaskContextRenderingDriver(target.driver) &&
         isLocallyIsolatedThread(parent.thread, parent.thread.id);
       // The command commits the child's preparing run, which only this call

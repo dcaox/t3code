@@ -135,11 +135,17 @@ const handlers = {
         schedule,
         enabled,
         freshSession,
+        coldAuditThreadId,
         bindToCurrentThread,
         sendMode,
       }) =>
         Effect.gen(function* () {
           if (scheduledTaskId === undefined) return yield* Effect.die("unreachable");
+          if (coldAuditThreadId !== undefined)
+            return yield* new OrchestratorMcpFailure({
+              code: "invalid_request",
+              message: "Cold audit target is fixed at creation.",
+            });
           const scope = yield* McpInvocationContext.McpInvocationContext;
           const service = yield* OrchestratorMcpService.OrchestratorMcpService;
           return yield* service.updateScheduledTask(scope, {

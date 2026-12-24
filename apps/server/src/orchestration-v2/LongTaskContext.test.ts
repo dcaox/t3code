@@ -3,7 +3,8 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
-import { MessageId, ThreadId } from "@t3tools/contracts";
+import * as Option from "effect/Option";
+import { ProjectId, ProviderInstanceId, MessageId, ThreadId } from "@t3tools/contracts";
 import type {
   ProviderAdapterSteerInput,
   ProviderAdapterTurnInput,
@@ -15,7 +16,11 @@ import { assert, it } from "@effect/vitest";
 import { MCP_APP_MODEL_CONTEXT_MAX_BYTES } from "../mcpApps/McpAppModelContext.ts";
 import { makeLongTaskContext } from "./LongTaskContext.ts";
 import type { ReadLongTaskContextResult } from "./LongTaskContextSource.ts";
-import { ONE_SHOT_TASK_INSPECT_PROMPT, parseOneShotTaskCommand } from "./OneShotTaskCommand.ts";
+import {
+  ONE_SHOT_TASK_INSPECT_PROMPT,
+  parseOneShotTaskCommand,
+  resolveDirectHumanOneShotTaskCommand,
+} from "./OneShotTaskCommand.ts";
 import { BUILTIN_RUNTIME_PROMPTS, clearRuntimePromptsCacheForTests } from "./RuntimePrompts.ts";
 
 const threadId = ThreadId.make("executor");
@@ -97,6 +102,76 @@ const baseStore = {
       latestUserAuthoredMessageAt: DateTime.makeUnsafe("2026-12-15T06:00:00.000Z"),
     }),
 };
+
+it.effect(
+  "isolates independent decisions from the coordinator narrative, preserves the writer and routes incoming reports",
+  () =>
+    Effect.gen(function* () {
+      const pilot = { ...enabled, T3CODE_DECISION_PILOT: "1" };
+      for (const delegatedRole of ["review", "research", "implementation"] as const) {
+        const ctx = makeLongTaskContext(
+          {
+            ...baseStore,
+            getThread: () => Effect.succeed({ id: threadId, lineage, delegatedRole }),
+          },
+          pilot,
+          async () => bound,
+        );
+        const input = {
+          ...agentTurnInput,
+          runOrdinal: 1,
+          message: {
+            ...agentTurnInput.message,
+            text:
+              delegatedRole === "research"
+                ? "[slot:cold_audit_observer]\nLook at the evidence."
+                : "Read the brief.",
+          },
+        };
+        const first = yield* ctx("antigravity", input);
+        const second = yield* ctx("antigravity", { ...agentTurnInput, runOrdinal: 2 });
+        for (const turn of [first, second]) {
+          assert.equal(
+            renderNotes(turn).includes("单套 32 卡"),
+            delegatedRole === "implementation",
+          );
+          assert.include(renderNotes(turn), "t3_role_init");
+          if (delegatedRole !== "implementation")
+            assert.include(renderNotes(turn), bound.directory);
+        }
+      }
+      const owner = makeLongTaskContext(
+        {
+          ...baseStore,
+          getThread: () => Effect.succeed({ id: threadId, lineage: topLevelLineage }),
+        },
+        pilot,
+        async () => ({ status: "none" }),
+      );
+      const report = yield* owner("antigravity", { ...agentTurnInput, runOrdinal: 3 });
+      assert.include(renderNotes(report), BUILTIN_RUNTIME_PROMPTS.callback_milestone.slice(0, 12));
+    }),
+);
+
+it.effect("keeps an explicit /check separate from state injection and non-human dispatch", () =>
+  Effect.gen(function* () {
+    const input = {
+      env: { ...enabled, T3CODE_DECISION_PILOT: "1" },
+      text: "/check status",
+      isDirectHuman: true,
+      attachments: [],
+      providerInstanceId: ProviderInstanceId.make("codex"),
+      providerRegistry: Option.none(),
+      projects: { get: () => Effect.succeedNone },
+      thread: { projectId: ProjectId.make("project"), worktreePath: null },
+    };
+    const check = yield* resolveDirectHumanOneShotTaskCommand(input);
+    assert.include(check?.text ?? "", "status");
+    assert.isUndefined(check?.taskContextRequest);
+    assert.isNull(yield* resolveDirectHumanOneShotTaskCommand({ ...input, isDirectHuman: false }));
+    assert.isNull(yield* resolveDirectHumanOneShotTaskCommand({ ...input, env: enabled }));
+  }),
+);
 
 it("parseOneShotTaskCommand handles /task, /t3-task, bare inspect, and native /task fallback", () => {
   assert.deepEqual(parseOneShotTaskCommand("/task", [], false), {

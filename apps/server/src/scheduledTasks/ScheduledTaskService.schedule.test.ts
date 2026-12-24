@@ -1,6 +1,8 @@
 import { expect, it } from "@effect/vitest";
 import {
   CommandId,
+  ContextTransferId,
+  NodeId,
   EventId,
   MessageId,
   ProjectId,
@@ -660,4 +662,214 @@ it.effect("a dispatch that never returns does not stop other due tasks", () =>
       expect(yield* Ref.get(launched)).toContain("Healthy");
     }).pipe(Effect.provide(serviceLayer));
   }),
+);
+
+it.effect.each(["AUDIT_OK", "BLOCK: check measurements", "", null])(
+  "keeps the audit owned by its coordinator and handles %s",
+  (answer) =>
+    Effect.gen(function* () {
+      const owner = ThreadId.make("owner");
+      const other = ThreadId.make("other");
+      const child = ThreadId.make("observer");
+      const projectId = ProjectId.make("project-audit");
+      const target = { instanceId: ProviderInstanceId.make("antigravity"), model: "gemini-helium" };
+      const sessions: ThreadManagementService.ThreadManagementSendInput[] = [];
+      const captured = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+      const fake = makeCapturingCodexAdapter(captured, {
+        response: "AUDIT_OK",
+        modelSelection: target,
+      });
+      const layer = makeScheduledTaskServiceLayer({
+        settings: {
+          providerInstances: {
+            [target.instanceId]: { driver: ProviderDriverKind.make("codex"), enabled: true },
+          },
+        },
+        adapters: [fake, { ...fake, instanceId: target.instanceId }],
+        decorateLaunch: (real) => ({ ...real, isNonGitProject: () => Effect.succeed(false) }),
+        decorateThreadManagement: (real) => ({
+          ...real,
+          sendToThread: (request) => {
+            sessions.push(request);
+            return real.sendToThread(request);
+          },
+        }),
+      });
+      yield* Effect.gen(function* () {
+        const sink = yield* EventSink.EventSinkV2;
+        const node = NodeId.make("observer-seed");
+        const now = yield* DateTime.now;
+        const scheduler = yield* ScheduledTaskService.ScheduledTaskService;
+        yield* sink.write({
+          events: [owner, other, child].map((id) => ({
+            id: EventId.make("seed:" + id),
+            type: "thread.created" as const,
+            threadId: id,
+            occurredAt: now,
+            payload: makeThread(
+              id,
+              now,
+              id === child
+                ? {
+                    projectId,
+                    createdBy: "agent",
+                    creationSource: "mcp",
+                    delegatedRole: "research",
+                    forkedFrom: { type: "node", nodeId: node },
+                    lineage: {
+                      parentThreadId: owner,
+                      rootThreadId: owner,
+                      relationshipToParent: "subagent",
+                    },
+                    modelSelection: target,
+                    providerInstanceId: target.instanceId,
+                  }
+                : { projectId },
+            ),
+          })),
+        });
+        const input = yield* decodeUpsertInput({
+          id: "scheduled-task:cold",
+          title: "Independent review",
+          prompt: "[slot:cold_audit_observer]\nRead the evidence.",
+          enabled: true,
+          schedule: { type: "interval", everyMs: 3600000 },
+          projectId,
+          threadId: owner,
+          coldAuditThreadId: child,
+          threadMode: "fresh_session",
+          workspaceStrategy: { type: "root" },
+          modelSelection: target,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+        });
+        expect((yield* Effect.exit(scheduler.upsert(input)))._tag).toBe("Failure");
+        yield* sink.write({
+          events: [
+            {
+              id: EventId.make("seed:task"),
+              type: "subagent.updated",
+              threadId: owner,
+              occurredAt: now,
+              payload: {
+                id: node,
+                threadId: owner,
+                runId: null,
+                parentNodeId: NodeId.make("parent-node"),
+                origin: "app_owned",
+                createdBy: "agent",
+                driver: ProviderDriverKind.make("antigravity"),
+                providerInstanceId: target.instanceId,
+                providerThreadId: null,
+                childThreadId: child,
+                nativeTaskRef: null,
+                prompt: "[slot:cold_audit_observer]\nRead only.",
+                title: null,
+                role: "research",
+                model: target.model,
+                status: "completed",
+                result: "Ready",
+                startedAt: now,
+                completedAt: now,
+                updatedAt: now,
+              },
+            },
+            {
+              id: EventId.make("seed:transfer"),
+              type: "context-transfer.created",
+              threadId: child,
+              occurredAt: now,
+              payload: {
+                id: ContextTransferId.make("transfer"),
+                type: "subagent_result",
+                sourceThreadId: child,
+                targetThreadId: owner,
+                sourcePoint: { threadId: child },
+                basePoint: null,
+                sourceProviderInstanceId: target.instanceId,
+                targetProviderInstanceId: null,
+                targetRunId: null,
+                status: "consumed",
+                resolution: null,
+                createdBy: "agent",
+                error: null,
+                createdAt: now,
+                updatedAt: now,
+                consumedAt: now,
+              },
+            },
+          ],
+        });
+        expect(
+          (yield* Effect.exit(scheduler.upsert({ ...input, interactionMode: "plan" })))._tag,
+        ).toBe("Failure");
+        expect(
+          (yield* Effect.exit(scheduler.upsert({ ...input, runtimeMode: "approval-required" })))
+            ._tag,
+        ).toBe("Failure");
+        expect((yield* Effect.exit(scheduler.upsert({ ...input, threadId: other })))._tag).toBe(
+          "Failure",
+        );
+        const { task } = yield* scheduler.upsert(input);
+        expect(task.threadId).toBe(owner);
+        expect(task.coldAuditThreadId).toBe(child);
+        expect(Date.parse(task.nextRunAt!) - Date.parse(task.createdAt)).toBe(1_800_000);
+        const started = yield* scheduler.runNow({ id: task.id });
+        expect(started.task.lastRunError).toBeNull();
+        expect(started.threadId).toBe(child);
+        expect(sessions.map((s) => [s.threadId, s.freshContext, s.scheduledTaskId])).toEqual([
+          [child, true, task.id],
+        ]);
+        expect((yield* Effect.exit(scheduler.runNow({ id: task.id })))._tag).toBe("Failure");
+        const tm = yield* ThreadManagementService.ThreadManagementService;
+        const {
+          runs: [run],
+        } = yield* tm.getThreadRecords(child, ["runs"]);
+        if (!run) throw new Error("missing audit run");
+        expect(run.freshContext).toBe(true);
+        if (answer !== null)
+          yield* sink.write({
+            events: [
+              {
+                id: EventId.make("audit:response"),
+                type: "message.updated",
+                threadId: child,
+                occurredAt: now,
+                payload: makeMessage(child, MessageId.make("audit:result"), now, {
+                  runId: run.id,
+                  text: answer,
+                }),
+              },
+            ],
+          });
+        yield* sink.write({
+          events: [
+            {
+              id: EventId.make("audit:end"),
+              type: "run.updated",
+              threadId: child,
+              occurredAt: now,
+              payload: {
+                ...run,
+                status: answer === null ? "failed" : "completed",
+                completedAt: now,
+              },
+            },
+          ],
+        });
+        yield* scheduler.subscribeList().pipe(
+          Stream.filter(({ tasks }) => tasks[0]?.lastRunInProgress !== true),
+          Stream.runHead,
+        );
+        const alerts = sessions.filter((item) => item.threadId === owner);
+        expect(alerts.length).toBe(answer === "AUDIT_OK" ? 0 : 1);
+        if (alerts[0]) {
+          expect(alerts[0].text).toContain(sessions[0]!.messageId);
+          expect(alerts[0].freshContext).toBeUndefined();
+        }
+        yield* scheduler.setEnabled({ id: task.id, enabled: false });
+        expect((yield* Effect.exit(scheduler.runNow({ id: task.id })))._tag).toBe("Failure");
+        expect(sessions.length).toBe(1 + alerts.length);
+      }).pipe(Effect.provide(layer));
+    }),
 );

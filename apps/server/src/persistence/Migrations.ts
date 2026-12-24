@@ -481,6 +481,7 @@ const migrationEntries = [
     "ProviderThreadNativeIdIndex",
     () => import("./Migrations/164_ProviderThreadNativeIdIndex.ts"),
   ],
+  [165, "ScheduledColdAudit", () => import("./Migrations/165_ScheduledColdAudit.ts")],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);

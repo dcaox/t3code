@@ -935,6 +935,12 @@ export const OrchestratorMcpScheduleTaskInput = Schema.Struct({
         "Post here, else new thread per run. Unset: true in own project; updates keep it.",
     }),
   ),
+  coldAuditThreadId: Schema.optional(
+    ThreadId.annotate({
+      description:
+        "Opt-in interval only. Existing dedicated Helium research child of this thread. Fresh session, alert owner only on intervention or failure. Set only at creation.",
+    }),
+  ),
   freshSession: Schema.optional(
     Schema.Boolean.annotate({
       description: "Runs share one thread, each in a fresh session.",
@@ -968,6 +974,7 @@ export const OrchestratorMcpScheduledTask = Schema.Struct({
   enabled: Schema.Boolean,
   projectId: ProjectId,
   boundThreadId: Schema.NullOr(ThreadId),
+  coldAuditThreadId: Schema.optional(ThreadId),
   freshSession: Schema.Boolean,
   sendMode: ScheduledTask.fields.sendMode,
   schedule: ScheduledTaskSchedule,

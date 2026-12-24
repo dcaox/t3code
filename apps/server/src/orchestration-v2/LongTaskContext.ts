@@ -106,44 +106,44 @@ export function isLocallyIsolatedThread(thread: LongTaskThread, expectedId: Thre
  * Walks up to 2 verified local subagent hops from `thread` (`reviewer -> owner -> coordinator`),
  * returning locally isolated ancestors ordered root-most first.
  */
-export function resolveVerifiedAncestorsWithinTwoHops(input: {
+export const resolveVerifiedAncestorsWithinTwoHops = Effect.fn(
+  "LongTaskContext.resolveVerifiedAncestorsWithinTwoHops",
+)(function* (input: {
   readonly store: Pick<Store, "findThread">;
   readonly thread: LongTaskThread;
-}): Effect.Effect<ReadonlyArray<LongTaskThread>> {
-  return Effect.gen(function* () {
-    const { thread } = input;
-    if (!isLocallyIsolatedThread(thread, thread.id)) return [];
-    if (
-      thread.lineage.relationshipToParent !== "subagent" ||
-      thread.lineage.parentThreadId === null ||
-      thread.lineage.parentThreadId === thread.id
-    ) {
-      return [];
-    }
-    const parentId = thread.lineage.parentThreadId;
-    const parentThread = yield* input.store
-      .findThread(parentId)
+}): Effect.fn.Return<ReadonlyArray<LongTaskThread>> {
+  const { thread } = input;
+  if (!isLocallyIsolatedThread(thread, thread.id)) return [];
+  if (
+    thread.lineage.relationshipToParent !== "subagent" ||
+    thread.lineage.parentThreadId === null ||
+    thread.lineage.parentThreadId === thread.id
+  ) {
+    return [];
+  }
+  const parentId = thread.lineage.parentThreadId;
+  const parentThread = yield* input.store
+    .findThread(parentId)
+    .pipe(Effect.orElseSucceed(() => null));
+  if (parentThread === null || !isLocallyIsolatedThread(parentThread, parentId)) {
+    return [];
+  }
+  if (
+    parentThread.lineage.relationshipToParent === "subagent" &&
+    parentThread.lineage.parentThreadId !== null &&
+    parentThread.lineage.parentThreadId !== parentId &&
+    parentThread.lineage.parentThreadId !== thread.id
+  ) {
+    const grandparentId = parentThread.lineage.parentThreadId;
+    const grandparentThread = yield* input.store
+      .findThread(grandparentId)
       .pipe(Effect.orElseSucceed(() => null));
-    if (parentThread === null || !isLocallyIsolatedThread(parentThread, parentId)) {
-      return [];
+    if (grandparentThread !== null && isLocallyIsolatedThread(grandparentThread, grandparentId)) {
+      return [grandparentThread, parentThread];
     }
-    if (
-      parentThread.lineage.relationshipToParent === "subagent" &&
-      parentThread.lineage.parentThreadId !== null &&
-      parentThread.lineage.parentThreadId !== parentId &&
-      parentThread.lineage.parentThreadId !== thread.id
-    ) {
-      const grandparentId = parentThread.lineage.parentThreadId;
-      const grandparentThread = yield* input.store
-        .findThread(grandparentId)
-        .pipe(Effect.orElseSucceed(() => null));
-      if (grandparentThread !== null && isLocallyIsolatedThread(grandparentThread, grandparentId)) {
-        return [grandparentThread, parentThread];
-      }
-    }
-    return [parentThread];
-  });
-}
+  }
+  return [parentThread];
+});
 
 function escapeNoteXml(text: string): string {
   return text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
@@ -231,6 +231,7 @@ export function makeLongTaskContext(
   read = readLongTaskContext,
 ) {
   const home = env.HOME;
+  const decisionPilot = env.T3CODE_DECISION_PILOT === "1";
   const enabled = env.T3CODE_LONG_TASK_CONTEXT?.trim() === "1" && home?.startsWith("/");
   const root =
     env.T3CODE_LONG_TASK_ROOT || env.CODEX_LONG_TASK_ROOT || home + "/caodong_work/long-tasks";
@@ -263,170 +264,170 @@ export function makeLongTaskContext(
     | { readonly kind: "replace_body"; readonly body: string }
     | { readonly kind: "strip_prefix"; readonly prefix: string };
 
-  const resolveRoleInitAnchor = (
+  const resolveRoleInitAnchor = Effect.fn("LongTaskContext.resolveRoleInitAnchor")(function* (
     thread: LongTaskThread,
     bodyAfterSenderNote: string,
     isInitialTurn: boolean,
-  ): Effect.Effect<{
+  ): Effect.fn.Return<{
     readonly notes: ReadonlyArray<Note>;
     readonly usedBytes: number;
     readonly bodyTransform?: RoleInitBodyTransform;
     readonly explicitDisabled?: boolean;
-  }> =>
-    Effect.gen(function* () {
-      if (thread.lineage.relationshipToParent !== "subagent") {
-        return { notes: [], usedBytes: 0 };
+  }> {
+    if (thread.lineage.relationshipToParent !== "subagent") {
+      return { notes: [], usedBytes: 0 };
+    }
+
+    let slot: RuntimePromptSlot | "none" | undefined = roleAnchorSlotByThread.get(thread.id);
+    let markerRemainder: string | undefined;
+
+    if (slot === undefined) {
+      let initialBody = "";
+      if (isInitialTurn) {
+        initialBody = bodyAfterSenderNote;
+      } else if (store.getThreadRecords !== undefined) {
+        const records = yield* store
+          .getThreadRecords(thread.id, ["messages"], { messageRoles: ["user"] })
+          .pipe(Effect.orElseSucceed(() => ({ messages: [] })));
+        const firstUserMessage = records.messages[0]?.text;
+        if (firstUserMessage !== undefined) {
+          initialBody = splitLeadingSenderNote(firstUserMessage).body;
+        }
       }
 
-      let slot: RuntimePromptSlot | "none" | undefined = roleAnchorSlotByThread.get(thread.id);
-      let markerRemainder: string | undefined;
-
-      if (slot === undefined) {
-        let initialBody = "";
-        if (isInitialTurn) {
-          initialBody = bodyAfterSenderNote;
-        } else if (store.getThreadRecords !== undefined) {
-          const records = yield* store
-            .getThreadRecords(thread.id, ["messages"], { messageRoles: ["user"] })
-            .pipe(Effect.orElseSucceed(() => ({ messages: [] })));
-          const firstUserMessage = records.messages[0]?.text;
-          if (firstUserMessage !== undefined) {
-            initialBody = splitLeadingSenderNote(firstUserMessage).body;
-          }
-        }
-
-        const parsedMarker = parseLeadingRuntimePromptMarker(initialBody);
-        if (parsedMarker.matched) {
-          slot = parsedMarker.slot;
-          if (isInitialTurn && parsedMarker.remainder.length > 0) {
-            markerRemainder = parsedMarker.remainder;
-          }
-        } else {
-          const trimmedInitial = initialBody.trimStart();
-          for (const candidate of ["cold_audit_observer", "review_init", "writer_init"] as const) {
-            const candidateSlot = yield* loadSlot(candidate);
-            if (candidateSlot.text !== undefined && trimmedInitial.startsWith(candidateSlot.text)) {
-              slot = candidate;
-              break;
-            }
-          }
-          if (slot === undefined) {
-            if (thread.delegatedRole === "review") {
-              slot = "review_init";
-            } else if (thread.delegatedRole === "research") {
-              slot = "none";
-            } else {
-              slot = "writer_init";
-            }
-          }
-        }
-        roleAnchorSlotByThread.set(thread.id, slot);
-      } else if (isInitialTurn) {
-        const parsedMarker = parseLeadingRuntimePromptMarker(bodyAfterSenderNote);
-        if (parsedMarker.matched && parsedMarker.remainder.length > 0) {
+      const parsedMarker = parseLeadingRuntimePromptMarker(initialBody);
+      if (parsedMarker.matched) {
+        slot = parsedMarker.slot;
+        if (isInitialTurn && parsedMarker.remainder.length > 0) {
           markerRemainder = parsedMarker.remainder;
         }
+      } else {
+        const trimmedInitial = initialBody.trimStart();
+        for (const candidate of ["cold_audit_observer", "review_init", "writer_init"] as const) {
+          const candidateSlot = yield* loadSlot(candidate);
+          if (candidateSlot.text !== undefined && trimmedInitial.startsWith(candidateSlot.text)) {
+            slot = candidate;
+            break;
+          }
+        }
+        if (slot === undefined) {
+          if (thread.delegatedRole === "review") {
+            slot = "review_init";
+          } else if (thread.delegatedRole === "research") {
+            slot = "none";
+          } else {
+            slot = "writer_init";
+          }
+        }
       }
+      roleAnchorSlotByThread.set(thread.id, slot);
+    } else if (isInitialTurn) {
+      const parsedMarker = parseLeadingRuntimePromptMarker(bodyAfterSenderNote);
+      if (parsedMarker.matched && parsedMarker.remainder.length > 0) {
+        markerRemainder = parsedMarker.remainder;
+      }
+    }
 
-      if (slot === "none") {
-        return { notes: [], usedBytes: 0 };
-      }
+    if (slot === "none") {
+      return { notes: [], usedBytes: 0 };
+    }
 
-      const resolved = yield* loadSlot(slot);
-      if (resolved.text === undefined) {
-        return {
-          notes: [],
-          usedBytes: 0,
-          explicitDisabled: true,
-          ...(markerRemainder !== undefined
-            ? { bodyTransform: { kind: "replace_body" as const, body: markerRemainder } }
-            : {}),
-        };
-      }
-      const escaped = escapeNoteXml(resolved.text);
-      const notes = splitIntoChunkNotes(escaped, "anchor", (index) =>
-        index === 0 ? ROLE_INIT_KEY : `${ROLE_INIT_KEY}_${index}`,
-      );
-      const bodyTransform: RoleInitBodyTransform | undefined =
-        markerRemainder !== undefined
-          ? { kind: "replace_body", body: markerRemainder }
-          : isInitialTurn
-            ? { kind: "strip_prefix", prefix: resolved.text }
-            : undefined;
+    const resolved = yield* loadSlot(slot);
+    if (resolved.text === undefined) {
       return {
-        notes,
-        usedBytes: Buffer.byteLength(escaped),
-        ...(bodyTransform === undefined ? {} : { bodyTransform }),
+        notes: [],
+        usedBytes: 0,
+        explicitDisabled: true,
+        ...(markerRemainder !== undefined
+          ? { bodyTransform: { kind: "replace_body" as const, body: markerRemainder } }
+          : {}),
       };
-    });
+    }
+    const escaped = escapeNoteXml(resolved.text);
+    const notes = splitIntoChunkNotes(escaped, "anchor", (index) =>
+      index === 0 ? ROLE_INIT_KEY : `${ROLE_INIT_KEY}_${index}`,
+    );
+    const bodyTransform: RoleInitBodyTransform | undefined =
+      markerRemainder !== undefined
+        ? { kind: "replace_body", body: markerRemainder }
+        : isInitialTurn
+          ? { kind: "strip_prefix", prefix: resolved.text }
+          : undefined;
+    return {
+      notes,
+      usedBytes: Buffer.byteLength(escaped),
+      ...(bodyTransform === undefined ? {} : { bodyTransform }),
+    };
+  });
 
-  const resolveBoundWithAncestorFallback = (thread: LongTaskThread, allowReviewer: boolean) =>
-    Effect.gen(function* () {
-      const directResult = yield* Effect.tryPromise({
-        try: (signal) =>
-          read({
-            root,
-            helper,
-            threadId: thread.id,
-            ...(allowReviewer ? { allowReviewer } : {}),
-            signal,
-          }),
+  const resolveBoundWithAncestorFallback = Effect.fn(
+    "LongTaskContext.resolveBoundWithAncestorFallback",
+  )(function* (thread: LongTaskThread, allowReviewer: boolean) {
+    const directResult = yield* Effect.tryPromise({
+      try: (signal) =>
+        read({
+          root,
+          helper,
+          threadId: thread.id,
+          ...(allowReviewer ? { allowReviewer } : {}),
+          signal,
+        }),
+      catch: () => "task-snapshot-unavailable" as const,
+    });
+    if (directResult.status === "ambiguous") {
+      return { kind: "ambiguous" as const };
+    }
+    if (directResult.status === "bound") {
+      return { kind: "bound" as const, snapshot: directResult };
+    }
+    if (directResult.status === "unavailable") {
+      return { kind: "unavailable" as const };
+    }
+
+    // Local subagents (writers, reviewers, cold audit) can start Run 1 before their childThreadId
+    // is written to meta.md. Inherit state.md from a verified 1-2 hop local coordinator ancestor,
+    // clearing coordinator-only `binding`.
+    if (thread.lineage.relationshipToParent !== "subagent") {
+      return { kind: "none" as const };
+    }
+    const ancestors = yield* resolveVerifiedAncestorsWithinTwoHops({ store, thread });
+    const matched: Array<{
+      readonly snapshot: Extract<ReadLongTaskContextResult, { readonly status: "bound" }>;
+      readonly coordinatorThreadId: ThreadId;
+    }> = [];
+    for (const ancestor of ancestors) {
+      const ancestorResult = yield* Effect.tryPromise({
+        try: (signal) => read({ root, helper, threadId: ancestor.id, signal }),
         catch: () => "task-snapshot-unavailable" as const,
       });
-      if (directResult.status === "ambiguous") {
+      if (ancestorResult.status === "ambiguous") {
         return { kind: "ambiguous" as const };
       }
-      if (directResult.status === "bound") {
-        return { kind: "bound" as const, snapshot: directResult };
+      if (
+        ancestorResult.status === "bound" &&
+        ancestorResult.binding?.role === "coordinator" &&
+        !ancestorResult.binding.leadIdentityConflict
+      ) {
+        matched.push({ snapshot: ancestorResult, coordinatorThreadId: ancestor.id });
       }
-      if (directResult.status === "unavailable") {
-        return { kind: "unavailable" as const };
-      }
-
-      // Local subagents (writers, reviewers, cold audit) can start Run 1 before their childThreadId
-      // is written to meta.md. Inherit state.md from a verified 1-2 hop local coordinator ancestor,
-      // clearing coordinator-only `binding`.
-      if (thread.lineage.relationshipToParent !== "subagent") {
-        return { kind: "none" as const };
-      }
-      const ancestors = yield* resolveVerifiedAncestorsWithinTwoHops({ store, thread });
-      const matched: Array<{
-        readonly snapshot: Extract<ReadLongTaskContextResult, { readonly status: "bound" }>;
-        readonly coordinatorThreadId: ThreadId;
-      }> = [];
-      for (const ancestor of ancestors) {
-        const ancestorResult = yield* Effect.tryPromise({
-          try: (signal) => read({ root, helper, threadId: ancestor.id, signal }),
-          catch: () => "task-snapshot-unavailable" as const,
-        });
-        if (ancestorResult.status === "ambiguous") {
-          return { kind: "ambiguous" as const };
-        }
-        if (
-          ancestorResult.status === "bound" &&
-          ancestorResult.binding?.role === "coordinator" &&
-          !ancestorResult.binding.leadIdentityConflict
-        ) {
-          matched.push({ snapshot: ancestorResult, coordinatorThreadId: ancestor.id });
-        }
-      }
-      if (matched.length === 0) {
-        return { kind: "none" as const };
-      }
-      const uniqueDirs = new Set(matched.map((entry) => entry.snapshot.directory));
-      if (uniqueDirs.size > 1) {
-        return { kind: "ambiguous" as const };
-      }
-      const inherited = matched[0]!;
-      return {
-        kind: "bound" as const,
-        snapshot: {
-          ...inherited.snapshot,
-          coordinatorThreadId: inherited.coordinatorThreadId,
-          binding: undefined,
-        },
-      };
-    });
+    }
+    if (matched.length === 0) {
+      return { kind: "none" as const };
+    }
+    const uniqueDirs = new Set(matched.map((entry) => entry.snapshot.directory));
+    if (uniqueDirs.size > 1) {
+      return { kind: "ambiguous" as const };
+    }
+    const inherited = matched[0]!;
+    return {
+      kind: "bound" as const,
+      snapshot: {
+        ...inherited.snapshot,
+        coordinatorThreadId: inherited.coordinatorThreadId,
+        binding: undefined,
+      },
+    };
+  });
 
   const prepare = <T extends Prompt>(driver: string, input: T): Effect.Effect<T> => {
     if (!enabled || !root.startsWith("/") || input.resume || !RENDERING_DRIVERS.has(driver)) {
@@ -655,8 +656,54 @@ export function makeLongTaskContext(
         : isAgentFollowup
           ? thread.delegatedRole === "review"
             ? "review_followup"
-            : "writer_revision"
+            : decisionPilot && thread.lineage.relationshipToParent !== "subagent"
+              ? "callback_milestone"
+              : "writer_revision"
           : undefined;
+      // Do not present the coordinator's answer as evidence for independent work.
+      // A scheduled observer receives its role inline via the scheduler, not twice.
+      const scheduledObserver =
+        input.message.scheduledTaskId != null &&
+        thread.delegatedRole === "research" &&
+        roleAnchorSlotByThread.get(id) === "cold_audit_observer";
+      if (
+        decisionPilot &&
+        (thread.delegatedRole === "review" ||
+          roleAnchorSlotByThread.get(id) === "cold_audit_observer" ||
+          scheduledObserver)
+      ) {
+        const notes = scheduledObserver ? [] : [...fitRoleNotes];
+        if (eventSlot === "review_followup") {
+          const followup = yield* loadSlot(eventSlot);
+          if (followup.text)
+            notes.push({
+              key: RUNTIME_EVENT_KEY,
+              text: escapeNoteXml(followup.text),
+              delivery: "current",
+            });
+        }
+        const source = yield* resolveBoundWithAncestorFallback(
+          thread,
+          thread.delegatedRole === "review",
+        );
+        const remaining =
+          MCP_APP_MODEL_CONTEXT_MAX_BYTES -
+          notes.reduce((size, n) => size + Buffer.byteLength(n.text), 0);
+        if (source.kind === "bound") {
+          const { directory, coordinatorThreadId } = source.snapshot;
+          notes.push(
+            ...signalNotes(
+              `只读定位：${directory}，原始委托会话 ${coordinatorThreadId ?? "未知"}。核实用户原话、后续修订和授权边界。缺失时明确报告，派单不能扩大授权。`,
+              remaining,
+            ),
+          );
+        } else if (source.kind !== "none" || scheduledObserver) {
+          notes.push(
+            ...signalNotes("无法确认任务绑定，禁止把缺失的原始要求视为已核实。", remaining),
+          );
+        }
+        return attach(notes, effectiveRoleTransform);
+      }
       const eventSlotResult = eventSlot === undefined ? undefined : yield* loadSlot(eventSlot);
       const eventNotes: ReadonlyArray<Note> =
         eventSlotResult?.text === undefined
