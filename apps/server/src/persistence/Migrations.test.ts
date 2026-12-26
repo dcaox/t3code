@@ -279,6 +279,88 @@ describe("runMigrations", () => {
       assert.deepStrictEqual(JSON.parse(event!.payload_json), JSON.parse(row!.payload_json));
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
+
+  it.effect(
+    "upgrades a legacy fork database recorded at 165_ScheduledColdAudit to 186 and backfills upstream 165 index",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* runMigrations({ toMigrationInclusive: 164 });
+        // Simulate a 0.1.17-fork production DB that executed fork migration 165_ScheduledColdAudit.
+        yield* sql`ALTER TABLE scheduled_tasks ADD COLUMN cold_audit_thread_id TEXT`;
+        yield* sql`
+          CREATE UNIQUE INDEX scheduled_cold_audit_owner ON scheduled_tasks(thread_id)
+          WHERE cold_audit_thread_id IS NOT NULL AND enabled = 1
+        `;
+        yield* sql`
+          INSERT INTO effect_sql_migrations (migration_id, name)
+          VALUES (165, 'ScheduledColdAudit')
+        `;
+
+        // Upgrade to head (186) must succeed without throwing on duplicate column or name mismatch.
+        yield* runMigrations();
+
+        // Both the cold-audit schema and upstream 165's usage index must exist.
+        const cols = yield* sql<{ readonly name: string }>`PRAGMA table_info(scheduled_tasks)`;
+        assert.isTrue(cols.some((column) => column.name === "cold_audit_thread_id"));
+        const indexes = yield* sql<{ readonly name: string }>`
+          SELECT name FROM sqlite_master WHERE type = 'index'
+        `;
+        const indexNames = new Set(indexes.map((row) => row.name));
+        assert.isTrue(indexNames.has("scheduled_cold_audit_owner"));
+        assert.isTrue(indexNames.has("orchestration_v2_projection_provider_turns_usage_idx"));
+
+        // Migration history is reconciled to canonical names through 186 and idempotent on re-run.
+        assert.deepStrictEqual(yield* history, migrationManifest);
+        assert.deepStrictEqual(yield* runMigrations(), []);
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
+  it.effect(
+    "recovers an interrupted legacy 165_ScheduledColdAudit upgrade at 170 and rejects a database already at 186 with stale 165 name",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* runMigrations({ toMigrationInclusive: 164 });
+        yield* sql`ALTER TABLE scheduled_tasks ADD COLUMN cold_audit_thread_id TEXT`;
+        yield* sql`
+          CREATE UNIQUE INDEX scheduled_cold_audit_owner ON scheduled_tasks(thread_id)
+          WHERE cold_audit_thread_id IS NOT NULL AND enabled = 1
+        `;
+        yield* sql`
+          INSERT INTO effect_sql_migrations (migration_id, name)
+          VALUES (165, 'ScheduledColdAudit')
+        `;
+        // Simulate a crash after 166..170 ran, before 186 backfilled 165.
+        yield* sql`
+          INSERT INTO effect_sql_migrations (migration_id, name) VALUES
+            (166, 'PendingMergeBackTransferIndex'),
+            (167, 'RemoteDelegatedTaskIndex'),
+            (168, 'TurnPlanningIndexes'),
+            (169, 'LiveWindowReadIndexes'),
+            (170, 'TaskFolderBaseBranch')
+        `;
+        yield* sql`ALTER TABLE task_folders ADD COLUMN base_branch TEXT`;
+        yield* runMigrations();
+        assert.deepStrictEqual(yield* history, migrationManifest);
+        const indexes = yield* sql<{ readonly name: string }>`
+          SELECT name FROM sqlite_master WHERE type = 'index'
+        `;
+        assert.isTrue(
+          indexes.some((row) => row.name === "orchestration_v2_projection_provider_turns_usage_idx"),
+        );
+
+        // If 186 is already recorded yet 165 still has the legacy name, startup must refuse.
+        yield* sql`
+          UPDATE effect_sql_migrations
+          SET name = 'ScheduledColdAudit'
+          WHERE migration_id = 165
+        `;
+        const exit = yield* Effect.exit(runMigrations());
+        assert.isTrue(Exit.isFailure(exit));
+        assert.include(String(exit), "165_ProviderTurnUsageIndex (recorded: ScheduledColdAudit)");
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
 });
 
 // The npm launcher reads the highest migration id from these file names.

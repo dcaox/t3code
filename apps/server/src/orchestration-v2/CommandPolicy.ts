@@ -73,8 +73,15 @@ type MessageDispatchMode = Extract<
 export function isProviderSignOutPrompt(message: {
   readonly text: string;
   readonly attachments: ReadonlyArray<ChatAttachment>;
+  readonly taskContextRequest?:
+    | import("@t3tools/contracts/orchestrationV2").OrchestrationV2TaskContextRequest
+    | undefined;
 }): boolean {
-  return message.attachments.length === 0 && message.text.trim().toLowerCase() === "/logout";
+  return (
+    message.taskContextRequest === undefined &&
+    message.attachments.length === 0 &&
+    message.text.trim().toLowerCase() === "/logout"
+  );
 }
 
 export function isNativeMaintenanceCommand(message: {
@@ -83,8 +90,12 @@ export function isNativeMaintenanceCommand(message: {
   readonly context?:
     | import("@t3tools/contracts/composerContext").OrchestrationMessageContext
     | undefined;
+  readonly taskContextRequest?:
+    | import("@t3tools/contracts/orchestrationV2").OrchestrationV2TaskContextRequest
+    | undefined;
 }): boolean {
   return (
+    message.taskContextRequest === undefined &&
     message.attachments.length === 0 &&
     ["/compact", "/logout"].includes(message.text.trim().toLowerCase())
   );

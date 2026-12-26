@@ -1729,4 +1729,489 @@ it.layer(layerBase)("OrchestratorMcpService activity", (it) => {
       }).pipe(Effect.provide(layer));
     }),
   );
+
+  it.effect(
+    "t3_thread_read(humanOnly: true) returns direct human messages (citations expanded), answered user_input_request cards deduped, redacted secrets, and paginates before limit; t3_thread_send forwards noParentWake",
+    () =>
+      Effect.gen(function* () {
+        const parentEntry = makeShell({
+          threadId: parentThreadId,
+          title: parentThreadId,
+          creationSource: "web",
+          status: "running",
+          activeRunId,
+          lineage: {
+            parentThreadId: null,
+            relationshipToParent: null,
+            rootThreadId: parentThreadId,
+          },
+        });
+        const ts1 = DateTime.makeUnsafe(1_700_000_001_000);
+        const ts2 = DateTime.makeUnsafe(1_700_000_002_000);
+        const ts3 = DateTime.makeUnsafe(1_700_000_003_000);
+        const ts4 = DateTime.makeUnsafe(1_700_000_004_000);
+        const fakeAliyunKey = ["LTAI", "5tAbCdEfGhIjKlMn"].join("");
+        const secretCitation = `请看这里 ${serializeAssistantCitation({
+          version: 1,
+          environmentId,
+          threadId: parentThreadId,
+          messageId: MessageId.make("answer-secret"),
+          text: "Bearer SuperSecretToken1234567890",
+          comment: "不要用这个 api_key=MY_SECRET_KEY_123456",
+          start: 0,
+          end: 33,
+          prefix: "",
+          suffix: "",
+        })} 还有 ${fakeAliyunKey}`;
+        const reqId = "req-qa-1";
+        const msgHuman1 = MessageId.make("m-human-1");
+        const msgAgent = MessageId.make("m-agent-1");
+        const msgAsyncAnswer = MessageId.make(`async-answer:${reqId}`);
+        const msgHuman2 = MessageId.make("m-human-2");
+        const itemHuman1 = TurnItemId.make("i-human-1");
+        const itemAgent = TurnItemId.make("i-agent-1");
+        const itemQaCard = TurnItemId.make("i-qa-1");
+        const itemAsyncAnswer = TurnItemId.make("i-async-answer-1");
+        const itemHuman2 = TurnItemId.make("i-human-2");
+
+        const sentInputs: Array<{ readonly noParentWake?: boolean | undefined }> = [];
+        const messages = [
+          {
+            id: msgHuman1,
+            role: "user" as const,
+            text: "第一条人类指令",
+            attachments: [],
+            createdAt: ts1,
+            createdBy: "user" as const,
+            creationSource: "web" as const,
+            runId: RunId.make("r-1"),
+          },
+          {
+            id: msgAgent,
+            role: "user" as const,
+            text: "代理内部询问",
+            attachments: [],
+            createdAt: ts2,
+            createdBy: "agent" as const,
+            creationSource: "mcp" as const,
+            senderThreadId: ThreadId.make("t-sibling"),
+            runId: RunId.make("r-2"),
+          },
+          {
+            id: msgAsyncAnswer,
+            role: "user" as const,
+            text: "Option A",
+            attachments: [],
+            createdAt: ts3,
+            createdBy: "user" as const,
+            creationSource: "web" as const,
+            runId: RunId.make("r-3"),
+          },
+          {
+            id: msgHuman2,
+            role: "user" as const,
+            text: secretCitation,
+            attachments: [],
+            createdAt: ts4,
+            createdBy: "user" as const,
+            creationSource: "mobile" as const,
+            runId: RunId.make("r-4"),
+          },
+        ];
+        const turnItems = [
+          {
+            id: itemHuman1,
+            type: "user_message" as const,
+            runId: RunId.make("r-1"),
+            messageId: msgHuman1,
+            text: "第一条人类指令",
+            attachments: [],
+            status: "completed" as const,
+            title: null,
+            startedAt: ts1,
+            completedAt: ts1,
+            updatedAt: ts1,
+          },
+          {
+            id: itemAgent,
+            type: "user_message" as const,
+            runId: RunId.make("r-2"),
+            messageId: msgAgent,
+            text: "代理内部询问",
+            attachments: [],
+            status: "completed" as const,
+            title: null,
+            startedAt: ts2,
+            completedAt: ts2,
+            updatedAt: ts2,
+          },
+          {
+            id: itemQaCard,
+            type: "user_input_request" as const,
+            runId: RunId.make("r-3"),
+            requestId: reqId as never,
+            questions: [{ id: "q1", header: "Choice", question: "Pick one", options: [] }],
+            questionAnswer: {
+              requestId: reqId as never,
+              answers: { q1: "Option A" },
+              attachmentsByQuestionId: {},
+            },
+            status: "completed" as const,
+            title: "Question",
+            startedAt: ts3,
+            completedAt: ts3,
+            updatedAt: ts3,
+          },
+          {
+            id: itemAsyncAnswer,
+            type: "user_message" as const,
+            runId: RunId.make("r-3"),
+            messageId: msgAsyncAnswer,
+            text: "Option A",
+            attachments: [],
+            status: "completed" as const,
+            title: null,
+            startedAt: ts3,
+            completedAt: ts3,
+            updatedAt: ts3,
+          },
+          {
+            id: itemHuman2,
+            type: "user_message" as const,
+            runId: RunId.make("r-4"),
+            messageId: msgHuman2,
+            text: secretCitation,
+            attachments: [],
+            status: "completed" as const,
+            title: null,
+            startedAt: ts4,
+            completedAt: ts4,
+            updatedAt: ts4,
+          },
+        ];
+
+        const parentProj = makeProjection(parentEntry, {
+          messages: messages as never,
+          turnItems: turnItems as never,
+          runs: [makeRun({ id: activeRunId, threadId: parentThreadId, ordinal: 1, status: "running" })],
+        });
+        const layer = layerService({
+          getThreadRecords: () => Effect.succeed(parentProj),
+          getProjectThreadRecords: () => Effect.succeed(parentProj),
+          getThreadShell: (threadId) =>
+            Effect.succeed(threadId === parentThreadId ? parentEntry : null),
+          getTimelinePage: () =>
+            Effect.succeed({ items: [], totalItems: 0, hasMore: false, hasEarlier: false }),
+          getRunCount: () => Effect.succeed(1),
+          listProjectThreads: () => Effect.succeed([parentEntry]),
+          getShellSnapshot: () => Effect.succeed(makeShellSnapshot([parentEntry])),
+          sendToThread: (input) => {
+            sentInputs.push({ noParentWake: input.noParentWake });
+            return Effect.succeed(makeSendResult(input, RunId.make("run-inquiry")));
+          },
+        });
+
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const allHuman = yield* service.readThread(makeScope(), {
+            threadId: parentThreadId,
+            humanOnly: true,
+            afterPosition: -1,
+            limit: 10,
+          });
+          yield* encodeThreadRead(allHuman);
+          // Agent message and folded async-answer message are excluded; QA card + 2 human messages remain.
+          expect(allHuman.items.map((item) => item.itemId)).toEqual([
+            itemHuman1,
+            itemQaCard,
+            itemHuman2,
+          ]);
+          const thirdText = allHuman.items[2]?.text ?? "";
+          expect(thirdText).toContain("<assistant_citations>");
+          expect(thirdText).not.toContain("t3-citation://");
+          expect(thirdText).not.toContain("SuperSecretToken1234567890");
+          expect(thirdText).not.toContain("MY_SECRET_KEY_123456");
+          expect(thirdText).not.toContain(fakeAliyunKey);
+          expect(thirdText).toContain("[REDACTED");
+
+          // Pre-limit pagination returns clean pages with no empty page.
+          const page1 = yield* service.readThread(makeScope(), {
+            threadId: parentThreadId,
+            humanOnly: true,
+            afterPosition: -1,
+            limit: 1,
+          });
+          expect(page1.items.map((item) => item.itemId)).toEqual([itemHuman1]);
+          expect(page1.hasMore).toBe(true);
+          const page2 = yield* service.readThread(makeScope(), {
+            threadId: parentThreadId,
+            humanOnly: true,
+            afterPosition: page1.nextPosition!,
+            limit: 1,
+          });
+          expect(page2.items.map((item) => item.itemId)).toEqual([itemQaCard]);
+          expect(page2.hasMore).toBe(true);
+
+          yield* service.sendToThread(makeScope(), {
+            threadId: parentThreadId,
+            message: "进展询问",
+            noParentWake: true,
+          });
+          expect(sentInputs).toEqual([{ noParentWake: true }]);
+
+          // Omitting threadId defaults to caller's own thread; query matches expanded citation/QA & redacts before matching.
+          const selfQuery = yield* service.readThread(makeScope(), {
+            humanOnly: true,
+            query: "option a",
+          });
+          yield* encodeThreadRead(selfQuery);
+          expect(selfQuery.items.map((item) => item.itemId)).toEqual([itemQaCard]);
+
+          const regexQuery = yield* service.readThread(makeScope(), {
+            humanOnly: true,
+            query: "/Option A|assistant_citations/",
+          });
+          expect(regexQuery.items.map((item) => item.itemId)).toEqual([itemQaCard, itemHuman2]);
+
+          // Secrets are redacted before query matching, so query cannot probe redacted tokens.
+          const secretProbe = yield* service.readThread(makeScope(), {
+            humanOnly: true,
+            query: "SuperSecretToken1234567890",
+          });
+          expect(secretProbe.items).toEqual([]);
+
+          const badRegex = yield* service
+            .readThread(makeScope(), {
+              humanOnly: true,
+              query: "/[unclosed/",
+            })
+            .pipe(Effect.flip);
+          expect(badRegex.code).toBe("invalid_request");
+
+          const outsideWithoutThreadId = yield* service
+            .readThread({ ...makeScope(), thread: undefined }, { humanOnly: true })
+            .pipe(Effect.flip);
+          expect(outsideWithoutThreadId.code).toBe("target_required");
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect("readThread query centers long snippets and filters non-human timeline views", () =>
+    Effect.gen(function* () {
+      const parentEntry = makeShell({ threadId: parentThreadId, title: "Long Search Thread" });
+      const longTailItem = TurnItemId.make("item-long-tail");
+      const otherItem = TurnItemId.make("item-other");
+      const longBody = `${"a".repeat(900)} NEEDLE_ROCK_CONSTRAINT ${"b".repeat(400)}`;
+      const rows: ReadonlyArray<OrchestrationV2ThreadProjection["visibleTurnItems"][number]> = [
+        makeTimelineRow({
+          position: 0,
+          visibility: "local",
+          sourceThreadId: parentThreadId,
+          sourceItemId: otherItem,
+          runId: activeRunId,
+          title: null,
+          content: "unrelated routine update",
+        }),
+        makeTimelineRow({
+          position: 1,
+          visibility: "local",
+          sourceThreadId: parentThreadId,
+          sourceItemId: longTailItem,
+          runId: activeRunId,
+          title: null,
+          content: longBody,
+        }),
+      ];
+      const projection = makeProjection(parentEntry, {
+        runs: [makeRun({ id: activeRunId, threadId: parentThreadId, ordinal: 1, status: "running" })],
+      });
+      const layer = layerService({
+        getTimelinePage: (_threadId, options) => {
+          const remaining = rows.filter(
+            (candidate) =>
+              candidate.position > (options.afterPosition ?? -1) &&
+              candidate.position < (options.beforePosition ?? Infinity) &&
+              (options.itemId === undefined || candidate.sourceItemId === options.itemId),
+          );
+          const sliced =
+            options.beforePosition !== undefined
+              ? remaining.slice(Math.max(0, remaining.length - options.limit))
+              : remaining.slice(0, options.limit);
+          return Effect.succeed({
+            items: sliced,
+            totalItems: rows.length,
+            hasMore: remaining.length > sliced.length && options.afterPosition !== undefined,
+            hasEarlier: remaining.length > sliced.length && options.beforePosition !== undefined,
+          });
+        },
+        getThreadRecords: () => Effect.succeed(projection),
+        getProjectThreadRecords: () => Effect.succeed(projection),
+        getRunCount: () => Effect.succeed(1),
+        getThreadShell: () => Effect.succeed(parentEntry),
+      });
+
+      yield* Effect.gen(function* () {
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        const found = yield* service.readThread(makeScope(), {
+          query: "needle_rock_constraint",
+          maxCharsPerItem: 200,
+        });
+        yield* encodeThreadRead(found);
+        expect(found.items.map((item) => item.itemId)).toEqual([longTailItem]);
+        expect(found.items[0]?.text).toContain("NEEDLE_ROCK_CONSTRAINT");
+        expect(found.items[0]?.textTruncated).toBe(true);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.effect(
+    "readThread activity with itemId and query preserves side-chat inherited recovery and pasted text sources",
+    () =>
+      Effect.gen(function* () {
+        const sideChatThreadId = ThreadId.make("thread-mcp-side-chat");
+        const inheritedItemId = TurnItemId.make("item-inherited-pasted");
+        const sourceShell = makeShell({
+          threadId: parentThreadId,
+          title: "Source Thread",
+        });
+        const sideChatShell: OrchestrationV2ThreadShell = {
+          ...makeShell({
+            threadId: sideChatThreadId,
+            title: "Side Chat Thread",
+            lineage: {
+              parentThreadId,
+              relationshipToParent: "fork",
+              rootThreadId: parentThreadId,
+              sideChat: true,
+            },
+          }),
+          forkedFrom: {
+            type: "run",
+            threadId: parentThreadId,
+            runId: activeRunId,
+          },
+        };
+        const inheritedUserItem: OrchestrationV2TurnItem = {
+          id: inheritedItemId,
+          threadId: parentThreadId,
+          runId: activeRunId,
+          nodeId: null,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 3,
+          type: "user_message",
+          messageId: MessageId.make("msg-inherited-pasted"),
+          createdBy: "user",
+          creationSource: "web",
+          inputIntent: "turn_start",
+          text: "Review the pasted spec carefully.",
+          attachments: [
+            {
+              type: "file",
+              id: "pasted-spec-001",
+              name: "pasted-spec.txt",
+              mimeType: "text/plain",
+              sizeBytes: 42,
+              source: { _tag: "pasted-text" },
+            },
+          ],
+          status: "completed",
+          title: null,
+          startedAt: now,
+          completedAt: now,
+          updatedAt: now,
+        };
+        const sourceProj = makeProjection(sourceShell, {
+          turnItems: [inheritedUserItem],
+          runs: [makeRun({ id: activeRunId, threadId: parentThreadId, ordinal: 1, status: "completed" })],
+        });
+        const sideChatProj = makeProjection(sideChatShell, {
+          contextHandoffs: [
+            {
+              id: "handoff-side-chat-1" as never,
+              threadId: sideChatThreadId,
+              sourceThreadId: parentThreadId,
+              sourceRunId: activeRunId,
+              targetRunId: activeRunId,
+              kind: "fork",
+              omittedItemIds: [inheritedItemId],
+              createdAt: now,
+            } as never,
+          ],
+          runs: [],
+        });
+
+        const layer = layerService({
+          getTimelinePage: () =>
+            Effect.succeed({ items: [], totalItems: 0, hasMore: false, hasEarlier: false }),
+          getThreadRecords: (threadId, _kinds, filter) => {
+            if (threadId === sideChatThreadId) return Effect.succeed(sideChatProj);
+            return Effect.succeed({
+              ...sourceProj,
+              turnItems:
+                filter?.turnItemId === undefined || filter.turnItemId === inheritedItemId
+                  ? [inheritedUserItem]
+                  : [],
+            });
+          },
+          getProjectThreadRecords: (input, _kinds, filter) => {
+            if (input.threadId === sideChatThreadId) return Effect.succeed(sideChatProj);
+            return Effect.succeed({
+              ...sourceProj,
+              turnItems:
+                filter?.turnItemId === undefined || filter.turnItemId === inheritedItemId
+                  ? [inheritedUserItem]
+                  : [],
+            });
+          },
+          getRunCount: () => Effect.succeed(1),
+          getThreadShell: (threadId) =>
+            Effect.succeed(
+              threadId === sideChatThreadId
+                ? sideChatShell
+                : threadId === parentThreadId
+                  ? sourceShell
+                  : null,
+            ),
+        });
+
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const plain = yield* service.readThread(makeScope(), {
+            threadId: sideChatThreadId,
+            view: "activity",
+            itemId: inheritedItemId,
+          });
+          expect(plain.items.map((item) => item.itemId)).toEqual([inheritedItemId]);
+          expect(plain.items[0]?.text).toContain("[Pasted text:");
+          expect(plain.items[0]?.text).toContain("pasted-spec-001");
+
+          const matchedBody = yield* service.readThread(makeScope(), {
+            threadId: sideChatThreadId,
+            view: "activity",
+            itemId: inheritedItemId,
+            query: "pasted spec carefully",
+          });
+          expect(matchedBody.items.map((item) => item.itemId)).toEqual([inheritedItemId]);
+
+          const matchedPastedPath = yield* service.readThread(makeScope(), {
+            threadId: sideChatThreadId,
+            view: "activity",
+            itemId: inheritedItemId,
+            query: "pasted-spec-001",
+          });
+          expect(matchedPastedPath.items.map((item) => item.itemId)).toEqual([inheritedItemId]);
+
+          const mismatched = yield* service.readThread(makeScope(), {
+            threadId: sideChatThreadId,
+            view: "activity",
+            itemId: inheritedItemId,
+            query: "totally_absent_token",
+          });
+          expect(mismatched.items).toEqual([]);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
 });

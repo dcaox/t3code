@@ -83,6 +83,8 @@ import { threadPullRequestsOf } from "../sourceControl/threadPullRequests.ts";
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
 import * as AgentPullRequestEnds from "./AgentPullRequestEnds.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
+import { makeLongTaskContext } from "./LongTaskContext.ts";
+import { ServerConfig } from "../config.ts";
 import * as EventSink from "./EventSink.ts";
 import {
   awaitingProviderThreadId,
@@ -605,6 +607,11 @@ export const layerWithOptions = (
       const idAllocator = yield* IdAllocator.IdAllocatorV2;
       const providerEventIngestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
       const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+      const serverConfig = yield* Effect.serviceOption(ServerConfig);
+      const withLongTaskContext = makeLongTaskContext(projectionStore, {
+        ...process.env,
+        T3_WORKFLOW_DATABASE: Option.isSome(serverConfig) ? serverConfig.value.dbPath : undefined,
+      });
       const threadCommands = yield* ThreadCommandExecutor.ThreadCommandExecutor;
       const threadViewers = yield* ThreadViewers.ThreadViewers;
       const agentScope = yield* AgentScope;
@@ -3246,7 +3253,11 @@ export const layerWithOptions = (
             busyTurn(input, () =>
               prepareTextCache(input.message.attachments).pipe(
                 Effect.andThen(agentFeedbackMode),
-                Effect.flatMap((agentFeedback) => runtime.startTurn({ ...input, agentFeedback })),
+                Effect.flatMap((agentFeedback) =>
+                  withLongTaskContext(runtime.driver, input).pipe(
+                    Effect.flatMap((prompt) => runtime.startTurn({ ...prompt, agentFeedback })),
+                  ),
+                ),
                 turnMetrics("send", input.modelSelection.model),
               ),
             ),
@@ -3315,7 +3326,8 @@ export const layerWithOptions = (
           steerTurn: (input) =>
             observeActivity(providerSessionId, touchActivity(providerSessionId)).pipe(
               Effect.andThen(prepareTextCache(input.message.attachments)),
-              Effect.andThen(runtime.steerTurn(input).pipe(turnMetrics("steer"))),
+              Effect.andThen(withLongTaskContext(runtime.driver, input)),
+              Effect.flatMap((prompt) => runtime.steerTurn(prompt).pipe(turnMetrics("steer"))),
             ),
           // A provider starved of memory can stop answering, so no caller may wait on it unbounded.
           interruptTurn: (input) =>

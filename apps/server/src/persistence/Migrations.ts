@@ -530,6 +530,7 @@ const migrationEntries = [
     () => import("./Migrations/184_LatestAuthoredMessageIndex.ts"),
   ],
   [185, "FewerEventIndexWrites", () => import("./Migrations/185_FewerEventIndexWrites.ts")],
+  [186, "ScheduledColdAudit", () => import("./Migrations/186_ScheduledColdAudit.ts")],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);
@@ -642,7 +643,16 @@ export function checkMigrationHistory(
   for (const [id, name] of migrationManifest) {
     if (id < FIRST_V2_MIGRATION_ID || id > latest || id > throughId) continue;
     const actual = names.get(id);
-    if (actual !== name) {
+    if (
+      actual !== name &&
+      !(
+        id === 165 &&
+        name === "ProviderTurnUsageIndex" &&
+        actual === "ScheduledColdAudit" &&
+        latest < 186 &&
+        throughId >= 186
+      )
+    ) {
       return {
         reason: `This database's migration history would skip ${id}_${name} (recorded: ${actual ?? "nothing"}). Start the build that wrote it, or report this migration history so an upgrade path can be added.`,
       };

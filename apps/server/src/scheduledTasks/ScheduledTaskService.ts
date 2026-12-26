@@ -37,6 +37,7 @@ import {
   type ScheduledTaskSetEnabledInput,
   type ScheduledTaskThreadMode,
   type ScheduledTaskUpsertInput,
+  MIN_SCHEDULED_TASK_INTERVAL_MS,
 } from "@t3tools/contracts/scheduledTask";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
@@ -64,6 +65,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { runtimeModeRank, interactionModeRank } from "../mcp/delegatedTaskModes.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as Metrics from "../observability/Metrics.ts";
@@ -73,6 +75,12 @@ import {
   OrchestratorDispatchError,
   OrchestratorThreadMovedError,
 } from "../orchestration-v2/Orchestrator.ts";
+import {
+  parseLeadingRuntimePromptMarker,
+  resolveScheduledTaskPrompt,
+  shouldLogRuntimePromptWarning,
+} from "../orchestration-v2/RuntimePrompts.ts";
+import { isLocallyIsolatedThread } from "../orchestration-v2/LongTaskContext.ts";
 import { userFacingDispatchErrorMessage } from "../orchestration-v2/UserFacingErrors.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
@@ -277,6 +285,7 @@ interface ScheduledTaskRow {
   readonly project_id: string;
   readonly thread_id: string | null;
   readonly thread_mode: string;
+  readonly cold_audit_thread_id: string | null;
   readonly send_mode: string;
   readonly workspace_strategy_json: string;
   readonly model_selection_json: string;
@@ -392,6 +401,18 @@ const UNSUCCESSFUL_RUN_ERRORS = {
 } as const;
 const localNow = DateTime.withCurrentZoneLocal(DateTime.nowInCurrentZone);
 
+function firstOccurrence(
+  task: Pick<ScheduledTask, "enabled" | "schedule" | "coldAuditThreadId">,
+  now: DateTime.DateTime,
+) {
+  // Stagger the audit and the owner. Subsequent ticks retain the full interval.
+  if (task.enabled && task.coldAuditThreadId && task.schedule.type === "interval") {
+    const offset = Math.max(MIN_SCHEDULED_TASK_INTERVAL_MS, Math.floor(task.schedule.everyMs / 2));
+    return nextRunAt({ enabled: true, schedule: { type: "interval", everyMs: offset } }, now);
+  }
+  return nextRunAt(task, now);
+}
+
 function nextRunAt(
   task: Pick<ScheduledTask, "enabled" | "schedule">,
   from: DateTime.DateTime,
@@ -503,6 +524,7 @@ const decodeRow = Effect.fnUntraced(
       projectId: row.project_id,
       threadId: row.thread_id,
       threadMode: row.thread_mode,
+      ...(row.cold_audit_thread_id ? { coldAuditThreadId: row.cold_audit_thread_id } : {}),
       sendMode: row.send_mode,
       workspaceStrategy,
       modelSelection,
@@ -658,6 +680,7 @@ export const layer = Layer.effect(
         project_id,
         thread_id,
         thread_mode,
+        cold_audit_thread_id,
         send_mode,
         workspace_strategy_json,
         model_selection_json,
@@ -705,6 +728,7 @@ export const layer = Layer.effect(
         project_id,
         thread_id,
         thread_mode,
+        cold_audit_thread_id,
         send_mode,
         workspace_strategy_json,
         model_selection_json,
@@ -815,6 +839,7 @@ export const layer = Layer.effect(
           project_id,
           thread_id,
           thread_mode,
+          cold_audit_thread_id,
           send_mode,
           workspace_strategy_json,
           model_selection_json,
@@ -843,6 +868,7 @@ export const layer = Layer.effect(
           ${task.projectId},
           ${task.threadId},
           ${scheduledTaskThreadMode(task)},
+          ${task.coldAuditThreadId ?? null},
           ${task.sendMode},
           ${JSON.stringify(task.workspaceStrategy)},
           ${JSON.stringify(task.modelSelection)},
@@ -932,7 +958,12 @@ export const layer = Layer.effect(
           ),
         );
 
-    const markRunning = (id: ScheduledTaskId, startedAtIso: string, webhookDeliveryId?: string) =>
+    const markRunning = (
+      id: ScheduledTaskId,
+      startedAtIso: string,
+      webhookDeliveryId?: string,
+      auditVersion?: string,
+    ) =>
       sql<{ task_id: string }>`
         UPDATE scheduled_tasks
         SET updated_at = ${startedAtIso},
@@ -944,6 +975,7 @@ export const layer = Layer.effect(
             pending_outcome_thread_id = NULL,
             pending_outcome_message_id = NULL
         WHERE task_id = ${id}
+          ${auditVersion === undefined ? sql`` : sql`AND enabled=1 AND updated_at=${auditVersion} AND pending_outcome_message_id IS NULL AND last_run_status <> 'running'`}
         RETURNING task_id
       `.pipe(
         Effect.mapError((cause) =>
@@ -1133,6 +1165,105 @@ export const layer = Layer.effect(
       ),
     );
 
+    // Cold audits are scheduled *by* the coordinator, on its dedicated research
+    // child. Never reset the coordinator session or follow a moved child.
+    const auditTarget = Effect.fn("ScheduledTaskService.auditTarget")(function* (
+      owner: ThreadId,
+      child: ThreadId,
+      projectId: ProjectId,
+      limits: Pick<ScheduledTask, "runtimeMode" | "interactionMode">,
+    ) {
+      const parent = yield* threadManagement.getThreadShell(owner);
+      const { thread: ownerThread, subagents } = yield* threadManagement.getProjectThreadRecords(
+        { projectId, threadId: owner },
+        ["subagents"],
+        { subagentChildThreadIds: [child] },
+      );
+      const { thread, runs, providerThreads, contextTransfers } =
+        yield* threadManagement.getProjectThreadRecords(
+          { projectId, threadId: child },
+          ["runs", "providerThreads", "contextTransfers"],
+          {
+            runStatuses: ["preparing", "queued", "starting", "running", "waiting"],
+            providerThreadsWithPendingBackgroundTasksOnly: true,
+          },
+        );
+      if (
+        !parent ||
+        parent.archivedAt ||
+        parent.deletedAt ||
+        parent.projectId !== projectId ||
+        !isLocallyIsolatedThread(ownerThread, owner) ||
+        !isLocallyIsolatedThread(thread, child) ||
+        thread.archivedAt ||
+        thread.creationSource !== "mcp" ||
+        thread.delegatedRole !== "research" ||
+        thread.lineage.relationshipToParent !== "subagent" ||
+        thread.lineage.parentThreadId !== owner ||
+        runtimeModeRank(thread.runtimeMode) >
+          Math.min(runtimeModeRank(parent.runtimeMode), runtimeModeRank(limits.runtimeMode)) ||
+        interactionModeRank(thread.interactionMode) >
+          Math.min(
+            interactionModeRank(parent.interactionMode),
+            interactionModeRank(limits.interactionMode),
+          ) ||
+        thread.worktreePath !== parent.worktreePath ||
+        thread.forkedFrom?.type !== "node" ||
+        !subagents.some((sa) => sa.prompt.trimStart().startsWith("[slot:cold_audit_observer]")) ||
+        subagents.some(
+          (sa) =>
+            sa.origin !== "app_owned" ||
+            sa.childThreadId !== child ||
+            sa.role !== "research" ||
+            sa.result === null ||
+            sa.status !== "completed",
+        ) ||
+        !contextTransfers.some(
+          (t) =>
+            t.type === "subagent_result" &&
+            t.sourceThreadId === child &&
+            t.targetThreadId === owner,
+        )
+      ) {
+        return "invalid";
+      }
+      return runs.length > 0 ||
+        providerThreads.some((p) => backgroundWorkHoldsCompletion(p.pendingBackgroundTasks ?? []))
+        ? "busy"
+        : "ready";
+    });
+
+    // Deliver a pointer, never paste the observer's arbitrary output into an
+    // agent command. Correlate with the exact occurrence even after restart.
+    const alertOwner = Effect.fn("ScheduledTaskService.alertOwner")(function* (
+      task: ScheduledTask,
+      messageId: MessageId,
+      problem: string,
+    ) {
+      if (!task.coldAuditThreadId || !task.threadId || !task.enabled) return;
+      const latest = yield* findTask(task.id);
+      if (
+        !latest?.enabled ||
+        latest.createdAt !== task.createdAt ||
+        latest.coldAuditThreadId !== task.coldAuditThreadId ||
+        latest.threadId !== task.threadId
+      )
+        return;
+      const id = `audit-alert:${messageId}`;
+      yield* threadManagement.sendToThread({
+        projectId: task.projectId,
+        threadId: task.threadId,
+        senderThreadId: task.coldAuditThreadId,
+        commandId: CommandId.make(id),
+        messageId: MessageId.make(id),
+        text: `[Cold audit] ${problem}. Check the original result before acting. Child ${task.coldAuditThreadId}, occurrence ${messageId}. This notification grants no authority.`,
+        attachments: [],
+        mode: "queue",
+        createdBy: "agent",
+        creationSource: "server",
+      });
+    });
+
     // A dispatch is recorded once accepted; the turn can still fail, so follow it (from the
     // pending_outcome columns again after a restart). A one-time task whose turn completed at
     // or after its runAt is spent, so it is removed; its thread stays. A paused task always
@@ -1149,8 +1280,15 @@ export const layer = Layer.effect(
         WHERE task_id = ${taskId} AND pending_outcome_message_id = ${messageId}
         RETURNING task_id
       `.pipe(Effect.flatMap((rows) => (rows.length > 0 ? notifyChanged : Effect.void)));
+      const watched = yield* findTask(taskId);
+      const audit = watched?.coldAuditThreadId === threadId ? watched : null;
+      const incomplete = (reason: string) =>
+        audit ? alertOwner(audit, messageId, reason) : Effect.void;
       const shell = yield* threadManagement.getThreadShell(threadId);
-      if (shell === null) return yield* finished;
+      if (shell === null) {
+        yield* incomplete("Observer unavailable");
+        return yield* finished;
+      }
       const thread = { projectId: shell.projectId, threadId };
       const readMessageRunId = threadManagement
         .getProjectThreadRecords(thread, ["messages"], { messageIds: [messageId] })
@@ -1225,12 +1363,16 @@ export const layer = Layer.effect(
         const afterSequence = yield* threadManagement.getThreadEventSequence(threadId);
         const messageRunId = yield* readMessageRunId;
         if (messageRunId == null) {
+          yield* incomplete("Missing observer execution");
           if (yield* markQueued(false)) yield* notifyChanged;
           return yield* finished;
         }
         const runs = yield* readRunsFrom(messageRunId);
         const baseRun = runs.find((candidate) => candidate.id === messageRunId);
-        if (baseRun === undefined) return yield* finished;
+        if (baseRun === undefined) {
+          yield* incomplete("Observer run unavailable");
+          return yield* finished;
+        }
         const current = followContinuation(baseRun, runs);
         const runId = current.id;
         const isContinuation = runId !== messageRunId;
@@ -1330,6 +1472,17 @@ export const layer = Layer.effect(
           }
         }
         if (run.status === "completed" && !undelivered) {
+          if (audit) {
+            const { messages } = yield* threadManagement.getProjectThreadRecords(
+              thread,
+              ["messages"],
+              { messageRoles: ["assistant"], messageRunIds: [run.id] },
+            );
+            const result = messages.at(-1);
+            if (result?.streaming !== false || result.text.trim() !== "AUDIT_OK") {
+              yield* incomplete("Intervention requested or result incomplete");
+            }
+          }
           const cleared = yield* clearHeldWarning(isContinuation || run.id !== messageRunId);
           const unqueued = yield* markQueued(false);
           const removed = yield* sql`
@@ -1344,6 +1497,7 @@ export const layer = Layer.effect(
           if (cleared || unqueued || removed.length > 0) yield* notifyChanged;
           return yield* finished;
         }
+        yield* incomplete("Audit did not complete");
         // A cancelled queued run never delivered its message, so it fails like any other end.
         // Only the run's failed errors feed latestRootProviderFailure; a long-lived task
         // thread holds tens of thousands of items.
@@ -1550,10 +1704,46 @@ export const layer = Layer.effect(
         ) {
           return { task: active, threadId: null, dispatchFailed: false };
         }
+        if (active.coldAuditThreadId) {
+          if (pendingMessageId && active.lastRunAt && trigger === "scheduled") {
+            yield* watchRunOutcome(
+              active.id,
+              active.lastRunAt,
+              active.coldAuditThreadId,
+              pendingMessageId,
+            );
+          }
+          if (!active.threadId || !active.enabled)
+            return yield* taskError("Audit owner missing or paused.", { taskId: active.id });
+          const status = yield* auditTarget(
+            active.threadId,
+            active.coldAuditThreadId,
+            active.projectId,
+            active,
+          ).pipe(Effect.orElseSucceed(() => "invalid" as const));
+          // Preserve the previous pending-outcome pointer until its notification is committed.
+          if (status !== "ready" || pendingMessageId !== null) {
+            const problem =
+              status === "invalid" ? "Audit target unavailable" : "Previous audit still pending";
+            if (trigger === "scheduled") {
+              yield* alertOwner(
+                active,
+                MessageId.make(`missed:${active.id}:${active.nextRunAt}`),
+                problem,
+              ).pipe(Effect.mapError((cause) => taskError(problem, { taskId: active.id, cause })));
+              yield* rescheduleMissedRun(active, startedAt, problem);
+              return { task: active, threadId: null, dispatchFailed: false };
+            }
+            return yield* taskError(problem, { taskId: active.id });
+          }
+        }
         // A thread that stays busy would otherwise collect one copy of the
         // prompt per interval. A failed read falls through to the normal send.
         const checksQueuedRun =
-          trigger === "scheduled" && active.schedule.type !== "once" && active.threadId !== null;
+          trigger === "scheduled" &&
+          !active.coldAuditThreadId &&
+          active.schedule.type !== "once" &&
+          active.threadId !== null;
         if (checksQueuedRun && active.threadId !== null) {
           const threadId = ThreadId.make(active.threadId);
           // A promoted message has left the queue. Check delivery first so a declined steer
@@ -1657,7 +1847,62 @@ export const layer = Layer.effect(
           if (reason !== null) return yield* new WebhookDeliverySkipped({ reason });
         }
 
-        if (webhook === undefined) yield* markRunning(active.id, startedAtIso);
+        // Resolve runtime-prompts.md slot markers live at wakeup time (only for non-webhook prompts).
+        let resolvedPromptText: string | undefined;
+        if (webhook === undefined) {
+          // Keep unmarked prompts synchronous so `{ startImmediately: true }` dispatch runs without yielding.
+          const resolved = !parseLeadingRuntimePromptMarker(active.prompt).matched
+            ? ({ matched: false, disabled: false, prompt: active.prompt } as const)
+            : yield* Effect.promise(() => resolveScheduledTaskPrompt(active.prompt));
+          if (
+            active.coldAuditThreadId &&
+            (!resolved.matched || resolved.disabled || resolved.warning)
+          ) {
+            const message = "Cold audit prompt unavailable";
+            yield* alertOwner(
+              active,
+              MessageId.make(`prompt:${active.id}:${active.nextRunAt}`),
+              message,
+            ).pipe(Effect.mapError((cause) => taskError(message, { cause })));
+            if (trigger === "scheduled")
+              yield* rescheduleMissedRun(active, startedAt, message, message);
+            return { task: active, threadId: null, dispatchFailed: true };
+          }
+          if (resolved.matched) {
+            if (shouldLogRuntimePromptWarning(resolved.path, resolved.warning)) {
+              yield* Effect.logWarning(resolved.warning);
+            }
+            if (resolved.disabled) {
+              if (trigger === "scheduled") {
+                yield* rescheduleMissedRun(
+                  active,
+                  yield* localNow,
+                  `runtime prompt slot "${resolved.slot}" disabled`,
+                );
+              } else {
+                yield* Effect.logInfo("Skipping manual scheduled task run: slot disabled", {
+                  taskId: active.id,
+                  slot: resolved.slot,
+                });
+              }
+              return { task: active, threadId: null, dispatchFailed: false };
+            }
+          }
+          resolvedPromptText = resolved.prompt;
+        }
+
+        if (active.coldAuditThreadId) {
+          const current = yield* findTask(active.id);
+          if (!current?.enabled || current.updatedAt !== active.updatedAt)
+            return { task: active, threadId: null, dispatchFailed: false };
+        }
+        if (webhook === undefined)
+          yield* markRunning(
+            active.id,
+            startedAtIso,
+            undefined,
+            active.coldAuditThreadId ? active.updatedAt : undefined,
+          );
         else
           yield* sql
             .withTransaction(
@@ -1684,10 +1929,12 @@ export const layer = Layer.effect(
             : `${active.id}:webhook:${webhook.deliveryId}`;
         const commandId = CommandId.make(`scheduled-task:${fireKey}`);
         const messageId = MessageId.make(`scheduled-task-message:${fireKey}`);
-        const prompt = webhook?.prompt ?? active.prompt;
+        const prompt = webhook?.prompt ?? resolvedPromptText ?? active.prompt;
         const threadMode = scheduledTaskThreadMode(active);
 
-        const boundThreadId = active.threadId === null ? null : ThreadId.make(active.threadId);
+        const boundThreadId =
+          active.coldAuditThreadId ??
+          (active.threadId === null ? null : ThreadId.make(active.threadId));
         // The orchestrator queues a steer-or-start prompt that would not join the running turn as is.
         const boundMode = scheduledTaskEffectiveSendMode(active);
 
@@ -1763,7 +2010,7 @@ export const layer = Layer.effect(
             : yield* Effect.exit(
                 // The stored selection only seeds fresh threads. A bound run
                 // follows the thread's current provider, so it passes none.
-                sendBound(boundThreadId, active.projectId, 2).pipe(
+                sendBound(boundThreadId, active.projectId, active.coldAuditThreadId ? 0 : 2).pipe(
                   Effect.map((sent) => ({
                     threadId: boundThreadId,
                     queued: sent.delivery === "queued",
@@ -1880,6 +2127,10 @@ export const layer = Layer.effect(
             ),
           );
         if (written) yield* notifyChanged;
+        if (written && !runSucceeded && active.coldAuditThreadId)
+          yield* alertOwner(active, messageId, "Audit dispatch failed").pipe(
+            Effect.mapError((cause) => taskError("Audit notification failed.", { cause })),
+          );
         if (written && threadId !== null) {
           yield* watchRunOutcome(active.id, startedAtIso, threadId, messageId);
         }
@@ -2168,15 +2419,24 @@ export const layer = Layer.effect(
                   Effect.map((rows) => rows.map((row) => row.command_id)),
                   Effect.orElseSucceed(() => false as const),
                 ));
+              // Restore the outcome pointer when the server stopped between send and markCompleted.
+              const acceptedAudit =
+                task.coldAuditThreadId && accepted !== false ? accepted[0] : undefined;
+              const recoveredMessage = acceptedAudit?.replace(
+                /^scheduled-task:/,
+                "scheduled-task-message:",
+              );
               const retry = Option.isSome(retryAt) && accepted !== false && accepted.length === 0;
               // A dispatched scheduled run keeps the cadence of its slot, as when it finishes.
               const keepCadence =
                 accepted !== false && accepted.some((id) => id.endsWith(":scheduled"));
               yield* sql`
                 UPDATE scheduled_tasks
-                SET last_run_status = 'failed',
-                    last_run_error = 'Run was interrupted by a server restart.',
+                SET last_run_status = ${recoveredMessage ? "succeeded" : "failed"},
+                    last_run_error = ${recoveredMessage ? null : "Run was interrupted by a server restart."},
                     thread_id = ${recoveredThread(runCommandIds)},
+                    pending_outcome_thread_id = ${recoveredMessage ? (task.coldAuditThreadId ?? null) : null},
+                    pending_outcome_message_id = ${recoveredMessage ?? null},
                     next_run_at = ${retry ? iso(retryAt.value) : keepCadence ? nextRunAfterRun(task, now, task.nextRunAt) : next},
                     updated_at = ${iso(now)},
                     run_count = run_count + CASE WHEN ${retry ? 1 : 0} = 1 THEN 0 WHEN EXISTS (
@@ -2373,6 +2633,35 @@ export const layer = Layer.effect(
         existingTask.projectId !== input.projectId &&
         keptThreadId === existingTask.threadId;
       const threadId = threadMode === "new_thread" || movedOffThread ? null : keptThreadId;
+      const coldAuditThreadId = input.coldAuditThreadId ?? existingTask?.coldAuditThreadId;
+      if (coldAuditThreadId) {
+        if (
+          threadId === null ||
+          threadMode !== "fresh_session" ||
+          input.schedule.type !== "interval" ||
+          !input.prompt.trimStart().startsWith("[slot:cold_audit_observer]") ||
+          (existingTask !== null &&
+            (existingTask.threadId !== threadId ||
+              existingTask.coldAuditThreadId !== coldAuditThreadId))
+        ) {
+          return yield* taskError(
+            "Cold audits require a fixed coordinator, observer and fresh interval.",
+            { taskId: id },
+          );
+        }
+        if (
+          enabled &&
+          (yield* auditTarget(threadId, coldAuditThreadId, input.projectId, input).pipe(
+            Effect.orElseSucceed(() => "invalid" as const),
+          )) === "invalid"
+        )
+          return yield* taskError(
+            "Expected the coordinator's own completed cold-audit research child.",
+            {
+              taskId: id,
+            },
+          );
+      }
       // Refused on save rather than at run time; a disabled task can still be saved, so one
       // stored above the ceiling can be turned off before its mode is lowered. A task bound to a
       // thread runs in that thread's mode, which the orchestrator checks instead. Checked before
@@ -2466,6 +2755,7 @@ export const layer = Layer.effect(
         projectId: input.projectId,
         threadId,
         threadMode,
+        ...(coldAuditThreadId ? { coldAuditThreadId } : {}),
         // Omitted keeps the stored mode, so clients and tools that predate it keep it on re-save.
         sendMode: input.sendMode ?? existingTask?.sendMode ?? "queue",
         workspaceStrategy: input.workspaceStrategy,
@@ -2479,7 +2769,7 @@ export const layer = Layer.effect(
         updatedAt: iso(now),
         nextRunAt: scheduleUnchanged
           ? existingTask.nextRunAt
-          : nextRunAt({ enabled, schedule }, now),
+          : firstOccurrence({ enabled, schedule, coldAuditThreadId }, now),
         lastRunAt: existingTask?.lastRunAt ?? null,
         lastRunStatus: existingTask?.lastRunStatus ?? "never",
         lastRunError: existingTask?.lastRunError ?? null,
@@ -2528,7 +2818,7 @@ export const layer = Layer.effect(
         now,
         input.id,
       );
-      const next = nextRunAt({ enabled: input.enabled, schedule: existing.schedule }, now);
+      const next = firstOccurrence({ ...existing, enabled: input.enabled }, now);
       // RETURNING so a task deleted between the load and this UPDATE is a
       // visible not-found error, not a false success.
       const updated = yield* sql<{ task_id: string }>`

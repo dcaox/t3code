@@ -43,6 +43,7 @@ import {
   OrchestrationV2Actor,
   OrchestrationV2CreationSource,
   OrchestrationV2DelegatedFrom,
+  OrchestrationV2DelegatedTaskRole,
   OrchestrationV2FileOperation,
   OrchestrationV2RunStatus,
   OrchestrationV2TurnItemStatus,
@@ -162,14 +163,7 @@ export const OrchestratorMcpInteractionMode = Schema.Union([
 ]);
 export type OrchestratorMcpInteractionMode = typeof OrchestratorMcpInteractionMode.Type;
 
-export const OrchestratorMcpTaskRole = Schema.Literals([
-  "implementation",
-  "research",
-  "review",
-  "design",
-  "test",
-  "general",
-]);
+export const OrchestratorMcpTaskRole = OrchestrationV2DelegatedTaskRole;
 export type OrchestratorMcpTaskRole = typeof OrchestratorMcpTaskRole.Type;
 
 export const OrchestratorMcpDelegatedTaskStatus = Schema.Literals([
@@ -559,12 +553,25 @@ export type OrchestratorMcpThreadListResult = typeof OrchestratorMcpThreadListRe
 
 export const OrchestratorMcpThreadReadInput = Schema.Struct({
   environmentId: OrchestratorMcpEnvironmentTarget,
-  threadId: ThreadId.annotate({
-    description: "Thread id (last segment of `t3-thread://v2/<envId>/<threadId>`).",
-  }),
+  threadId: Schema.optional(
+    ThreadId.annotate({
+      description:
+        "Thread id (last segment of `t3-thread://v2/<envId>/<threadId>`). Omit to read this thread.",
+    }),
+  ),
   itemId: Schema.optional(TurnItemId),
   textOffset: Schema.optional(NonNegativeInt),
   view: Schema.optional(Schema.Literals(["messages", "activity"])),
+  humanOnly: Schema.optional(
+    Schema.Boolean.annotate({
+      description:
+        "Read only this thread's direct human user messages (citations & annotations expanded) and answered user_input_request cards, with credentials redacted and without marking child tasks delivered.",
+    }),
+  ),
+  query: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(200))).annotate({
+    description:
+      "Filter items within this thread (case-insensitive substring; wrap in `/pattern/` for regex). Filters before paging and centers each snippet around the match.",
+  }),
   afterPosition: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(-1))),
   beforePosition: Schema.optional(NonNegativeInt),
   limit: Schema.optional(clampedPositiveInt(100)).annotate({ description: "Max 100." }),
@@ -729,6 +736,12 @@ export const OrchestratorMcpThreadSendInput = Schema.Struct({
     Schema.Record(Schema.String, Schema.Json).annotate({
       description:
         "JSON Schema for a result the turn must return as data, read back as `output` from `t3_thread_wait`. Never steers.",
+    }),
+  ),
+  noParentWake: Schema.optional(
+    Schema.Boolean.annotate({
+      description:
+        "For read-only peer status inquiries: do not register a new parent-tracked followup task or wake the target's parent thread on completion.",
     }),
   ),
   clientRequestId: Schema.optional(OrchestratorMcpClientRequestId),
@@ -1017,6 +1030,8 @@ export const OrchestratorMcpCapabilitiesResult = Schema.Struct({
     scheduledTasks: Schema.Boolean,
     maxBatchThreads: Schema.Number,
   }),
+  /** Live hot-reloaded guidance for delegating tasks (`delegate_sender` slot in runtime-prompts.md). */
+  delegationGuidance: Schema.optional(Schema.String),
 });
 export type OrchestratorMcpCapabilitiesResult = typeof OrchestratorMcpCapabilitiesResult.Type;
 
@@ -1031,6 +1046,12 @@ export const OrchestratorMcpScheduleTaskInput = Schema.Struct({
     Schema.Boolean.annotate({
       description:
         "Post here, else new thread per run. Unset: true in own project; updates keep it.",
+    }),
+  ),
+  coldAuditThreadId: Schema.optional(
+    ThreadId.annotate({
+      description:
+        "Opt-in interval only. Existing dedicated Helium research child of this thread. Fresh session, alert owner only on intervention or failure. Set only at creation.",
     }),
   ),
   freshSession: Schema.optional(
@@ -1066,6 +1087,7 @@ export const OrchestratorMcpScheduledTask = Schema.Struct({
   enabled: Schema.Boolean,
   projectId: ProjectId,
   boundThreadId: Schema.NullOr(ThreadId),
+  coldAuditThreadId: Schema.optional(ThreadId),
   freshSession: Schema.Boolean,
   sendMode: ScheduledTask.fields.sendMode,
   schedule: ScheduledTaskSchedule,

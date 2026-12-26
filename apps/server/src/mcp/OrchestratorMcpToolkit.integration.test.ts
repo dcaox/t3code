@@ -55,6 +55,8 @@ import * as ProviderRegistryMock from "../provider/testUtils/providerRegistryMoc
 import * as ServerSettings from "../serverSettings.ts";
 import * as McpHttpServer from "./McpHttpServer.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
+import { subagentThreadTitle } from "@t3tools/provider-core/server/subagentProjection";
+import { taskPrompt } from "./delegatedTaskModes.ts";
 
 /** A task delegated here always has a local child thread. */
 const localChild = (childThreadId: ThreadId | null): ThreadId => {
@@ -98,10 +100,17 @@ const readDelegatedTaskStatusTranscript = Effect.fn("readDelegatedTaskStatusTran
   function* (followupResult: string) {
     const fs = yield* FileSystem.FileSystem;
     const text = yield* fs.readFileString(NodeURL.fileURLToPath(delegatedTaskStatusTranscriptFile));
+    const expectedDelegatedPrompt = taskPrompt({ task: delegatedPrompt });
+    const expectedChildTitle = subagentThreadTitle({
+      parentTitle: "MCP replay parent",
+      prompt: expectedDelegatedPrompt,
+      ordinal: 1,
+    });
     // The recording names the parent, then the child, after the fixture's titles; this test's differ.
-    const threadNames = ["MCP replay parent", delegatedPrompt];
+    const threadNames = ["MCP replay parent", expectedChildTitle];
     const transcript = yield* decodeProviderReplayNdjson(
       text
+        .replaceAll(delegatedPrompt, JSON.stringify(expectedDelegatedPrompt).slice(1, -1))
         .replaceAll(queuedFollowupResult, followupResult)
         .replace(
           /"name":"Replay fixture: delegated_task_status"/g,
@@ -772,6 +781,24 @@ describe("orchestrator MCP toolkit", () => {
         yield* invoke("t3_thread_organize", { action: "archive" });
         const afterSelfArchive = yield* orchestrator.getThreadProjection(parentThreadId);
         expect(afterSelfArchive.thread.archivedAt).toBeNull();
+
+        // Peer inquiry with `noParentWake: true` starts a run without creating a parent-tracked task.
+        const subagentCountBeforeInquiry = (yield* orchestrator.getThreadProjection(parentThreadId))
+          .subagents.length;
+        const inquiryCall = yield* invoke("t3_thread_send", {
+          threadId: localChild(delegated.childThreadId),
+          message: "Quick peer progress check",
+          mode: "queue",
+          noParentWake: true,
+          clientRequestId: "delegated-child-peer-inquiry-1",
+        });
+        const inquirySent = yield* decodeThreadSendResult(inquiryCall.structuredContent).pipe(
+          Effect.orDie,
+        );
+        expect(inquirySent.taskId).toBeUndefined();
+        expect(
+          (yield* orchestrator.getThreadProjection(parentThreadId)).subagents.length,
+        ).toBe(subagentCountBeforeInquiry);
       }).pipe(Effect.provide(layerTest));
     }),
   );

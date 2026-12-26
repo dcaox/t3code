@@ -116,6 +116,7 @@ import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
+import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
@@ -150,6 +151,11 @@ import {
   runOutcome,
 } from "../orchestration-v2/RestartBackgroundNote.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import { resolveRuntimePromptSlotSync } from "../orchestration-v2/RuntimePrompts.ts";
+import {
+  applyPersonalCodexAstraDefault,
+  sanitizeInheritedCodexAstraOptions,
+} from "./delegatePromptHooks.ts";
 import { placeholderThreadTitle } from "../orchestration-v2/placeholderThreadTitle.ts";
 import { firstLineTitle } from "./firstLineTitle.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
@@ -172,6 +178,10 @@ import {
 import * as SpawnGroup from "./spawnGroup.ts";
 import * as Metrics from "../observability/Metrics.ts";
 import * as HistoryReads from "../diagnostics/HistoryReads.ts";
+import {
+  isLocallyIsolatedThread,
+  isLongTaskContextRenderingDriver,
+} from "../orchestration-v2/LongTaskContext.ts";
 import {
   interactionModeRank,
   refuseAgentModePick,
@@ -226,6 +236,7 @@ function promptTitle(prompt: string): string {
 }
 
 interface ResolvedTarget {
+  readonly driver: ProviderDriverKind;
   readonly modelSelection: ModelSelection;
   readonly supportedRuntimeModes: ReadonlyArray<RuntimeMode> | undefined;
 }
@@ -359,6 +370,7 @@ function scheduledTaskSummary(task: ScheduledTask, mayRun: boolean): Orchestrato
     enabled: task.enabled,
     projectId: task.projectId,
     boundThreadId: task.threadId,
+    ...(task.coldAuditThreadId ? { coldAuditThreadId: task.coldAuditThreadId } : {}),
     freshSession: scheduledTaskThreadMode(task) === "fresh_session",
     // A fresh-session or new-thread task always queues; the stored mode returns with `continue`.
     sendMode: scheduledTaskEffectiveSendMode(task),
@@ -1611,20 +1623,83 @@ function commandPage(
   };
 }
 
+const SECRET_REDACTION_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
+  [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, "[REDACTED_PRIVATE_KEY]"],
+  [/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{16,}\b/gi, "$1[REDACTED]"],
+  [/\b(?:sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{16,}|LTAI[A-Za-z0-9]{12,}|AKIA[0-9A-Z]{16})\b/g, "[REDACTED_SECRET]"],
+  [/(\b(?:api[_-]?key|access[_-]?key[_-]?(?:id|secret)|secret[_-]?key|client[_-]?secret|auth[_-]?token|password|passwd|cookie)\s*[:=]\s*["']?)([^\s"',;`\n]{8,})/gi, "$1[REDACTED]"],
+];
+
+function redactSensitiveHistory(text: string): string {
+  let out = text;
+  for (const [pattern, replacement] of SECRET_REDACTION_PATTERNS) {
+    out = out.replace(pattern, replacement);
+  }
+  return out;
+}
+
+type ThreadReadQueryMatcher = (text: string) => number;
+
+const THREAD_READ_QUERY_SCAN_BATCH = 200;
+const THREAD_READ_QUERY_SCAN_MAX_BATCHES = 50;
+
+function compileThreadReadQuery(
+  query: string,
+): Effect.Effect<ThreadReadQueryMatcher, OrchestratorMcpFailure> {
+  if (query.length >= 2 && query.startsWith("/") && query.endsWith("/")) {
+    const pattern = query.slice(1, -1);
+    if (pattern.length === 0) {
+      return Effect.fail(failure("invalid_request", "query regex pattern cannot be empty."));
+    }
+    try {
+      const regex = new RegExp(pattern, "i");
+      return Effect.succeed((text) => text.search(regex));
+    } catch (error) {
+      return Effect.fail(
+        failure(
+          "invalid_request",
+          `Invalid query regex ${query}: ${error instanceof Error ? error.message : String(error)}`,
+        ),
+      );
+    }
+  }
+  const needle = query.toLowerCase();
+  return Effect.succeed((text) => text.toLowerCase().indexOf(needle));
+}
+
+function renderedTurnItemText(
+  item: OrchestrationV2TurnItem,
+  redactSecrets: boolean,
+  pastedTextSources = "",
+): string | null {
+  const itemText = turnItemText(item);
+  const rawText = itemText === null ? null : withoutWebhookUrlToken(itemText + pastedTextSources);
+  return rawText === null ? null : redactSecrets ? redactSensitiveHistory(rawText) : rawText;
+}
+
 function timelineItem(input: {
   readonly row: OrchestrationV2ThreadProjection["visibleTurnItems"][number];
   readonly maxChars: number;
   readonly textOffset?: number;
-  readonly pastedTextSources: string;
+  readonly pastedTextSources?: string;
+  readonly matchIndex?: number;
+  readonly redactSecrets?: boolean;
   readonly messagesByThreadId: ReadonlyMap<ThreadId, OrchestrationV2ThreadProjection["messages"]>;
 }): OrchestratorMcpThreadTimelineItem {
   const { item } = input.row;
-  const itemText = turnItemText(item);
-  const text =
-    itemText === null ? null : withoutWebhookUrlToken(itemText + input.pastedTextSources);
-  const offset = textPageStart(text, input.textOffset ?? 0);
+  const text = renderedTurnItemText(item, input.redactSecrets === true, input.pastedTextSources ?? "");
+  const centeredByQuery =
+    input.textOffset === undefined &&
+    input.matchIndex !== undefined &&
+    text !== null &&
+    input.matchIndex >= Math.max(0, input.maxChars - 40);
+  const requestedOffset = centeredByQuery
+    ? Math.max(0, input.matchIndex! - Math.floor(input.maxChars / 4))
+    : (input.textOffset ?? 0);
+  const offset = textPageStart(text, requestedOffset);
   const end = textPageEnd(text, offset, input.maxChars);
-  const textTruncated = text !== null && text.length > end;
+  const hasTail = text !== null && text.length > end;
+  const textTruncated = text !== null && ((centeredByQuery && offset > 0) || hasTail);
   const operation =
     input.row.item.type === "file_change" ? fileChangeOperation(input.row.item) : undefined;
   const messageId =
@@ -1670,7 +1745,7 @@ function timelineItem(input: {
       ? commandPage(item, text, offset, end)
       : {}),
     textTruncated,
-    ...(textTruncated ? { nextTextOffset: end } : {}),
+    ...(hasTail ? { nextTextOffset: end } : {}),
     updatedAt: DateTime.formatIso(input.row.item.updatedAt),
   };
 }
@@ -1774,6 +1849,11 @@ function threadListRowsWithinBudget(
 
 const make = Effect.gen(function* () {
   const { attachmentsDir } = yield* ServerConfig.ServerConfig;
+  const flag = (name: string) => Config.String(name).pipe(Config.withDefault(""), Effect.orDie);
+  const decisionPilot = (yield* flag("T3CODE_DECISION_PILOT")) === "1";
+  const roleAnchors =
+    (yield* flag("T3CODE_LONG_TASK_CONTEXT")).trim() === "1" &&
+    (yield* flag("HOME")).startsWith("/");
   const observe = yield* HistoryReads.HistoryReads;
   const random = yield* SecureRandom.SecureRandom;
   const digest = yield* Digest.Digest;
@@ -2311,21 +2391,32 @@ const make = Effect.gen(function* () {
       });
     }
 
+    const canonicalModelSlug = advertised?.slug ?? model;
     let options: ReadonlyArray<ProviderOptionSelection> | undefined;
     if (selectsModel(inheritedSelection, provider, model)) {
-      options = knownOptions(
-        withLegacyUltracodeEffort(descriptors, inheritedSelection.options),
+      options = sanitizeInheritedCodexAstraOptions({
+        driver: provider.driver,
+        canonicalModelSlug,
+        options: knownOptions(
+          withLegacyUltracodeEffort(descriptors, inheritedSelection.options),
+          descriptors,
+        ),
         descriptors,
-      );
+      });
     } else if (input.skipProjectEnablementFilter !== true) {
       const settings = yield* serverSettings.getSettings.pipe(
         Effect.mapError(() => failure("orchestration_error", "Unable to read server settings.")),
       );
-      options = savedModelOptions(
-        resolveProjectSettings(settings, input.parent.thread.projectId).settings,
-        provider,
-        model,
-      );
+      options = sanitizeInheritedCodexAstraOptions({
+        driver: provider.driver,
+        canonicalModelSlug,
+        options: savedModelOptions(
+          resolveProjectSettings(settings, input.parent.thread.projectId).settings,
+          provider,
+          model,
+        ),
+        descriptors,
+      });
     }
     if (requestedOptions !== undefined || antigravityTarget !== undefined) {
       const selections = new Map(
@@ -2342,7 +2433,15 @@ const make = Effect.gen(function* () {
       }
       options = [...selections.values()];
     }
+    options = applyPersonalCodexAstraDefault({
+      driver: provider.driver,
+      canonicalModelSlug,
+      options,
+      requestedOptions,
+      descriptors,
+    });
     return {
+      driver: provider.driver,
       modelSelection: { instanceId, model, ...(options === undefined ? {} : { options }) },
       supportedRuntimeModes: provider.supportedRuntimeModes,
     };
@@ -2989,6 +3088,20 @@ const make = Effect.gen(function* () {
       }
       const modelSelection =
         parent?.thread.modelSelection ?? (yield* projectDefaultModelSelection(project));
+      if (
+        input.coldAuditThreadId &&
+        (!decisionPilot ||
+          !roleAnchors ||
+          !bindToCurrentThread ||
+          !parent ||
+          !isLocallyIsolatedThread(parent.thread, parent.thread.id) ||
+          input.freshSession === false)
+      ) {
+        return yield* failure(
+          "invalid_request",
+          "Cold audit requires the decision pilot, long-task context, current owner and fresh research session.",
+        );
+      }
       const derivedTitle = promptTitle(input.prompt);
       const title =
         firstLineTitle(input.title) ?? (derivedTitle.length > 0 ? derivedTitle : "Scheduled task");
@@ -3010,11 +3123,13 @@ const make = Effect.gen(function* () {
         schedule: input.schedule,
         projectId,
         threadId: bindToCurrentThread && parent !== undefined ? parent.thread.id : null,
-        threadMode: input.freshSession
-          ? "fresh_session"
-          : bindToCurrentThread
-            ? "continue"
-            : "new_thread",
+        ...(input.coldAuditThreadId ? { coldAuditThreadId: input.coldAuditThreadId } : {}),
+        threadMode:
+          input.coldAuditThreadId || input.freshSession
+            ? "fresh_session"
+            : bindToCurrentThread
+              ? "continue"
+              : "new_thread",
         workspaceStrategy: yield* scheduledTaskWorkspaceStrategy(bindToCurrentThread, projectId),
         modelSelection,
         runtimeMode: limits.runtimeMode,
@@ -3080,6 +3195,8 @@ const make = Effect.gen(function* () {
         const { parent, limits } = yield* loadCaller(scope, ["runs"]);
         const existing = yield* loadScheduledTask(input.scheduledTaskId, limits);
         yield* assertLiveCallerForOtherProject(scope, parent, existing.projectId);
+        if (existing.coldAuditThreadId && parent?.thread.id !== existing.threadId)
+          return yield* failure("invalid_request", "Only the coordinator can edit this audit.");
         if (
           input.bindToCurrentThread === true &&
           (parent === undefined || parent.thread.projectId !== existing.projectId)
@@ -3159,6 +3276,8 @@ const make = Effect.gen(function* () {
         const { parent, limits } = yield* loadCaller(scope, ["runs"]);
         const existing = yield* loadScheduledTask(input.scheduledTaskId, limits);
         yield* assertLiveCallerForOtherProject(scope, parent, existing.projectId);
+        if (existing.coldAuditThreadId && parent?.thread.id !== existing.threadId)
+          return yield* failure("invalid_request", "Only the coordinator can delete this audit.");
         yield* scheduledTasks
           .delete({ id: existing.id })
           .pipe(
@@ -3534,6 +3653,11 @@ const make = Effect.gen(function* () {
           scheduledTasks: true,
           maxBatchThreads: 20,
         },
+        ...(() => {
+          if (decisionPilot) return {};
+          const guidance = resolveRuntimePromptSlotSync("delegate_sender").text;
+          return guidance === undefined ? {} : { delegationGuidance: guidance };
+        })(),
       };
     }),
     delegateTask: Effect.fn("OrchestratorMcpService.delegateTask")(function* (callerScope, input) {
@@ -3686,6 +3810,13 @@ const make = Effect.gen(function* () {
         };
       }
       const parentNodeId = parentRun.rootNodeId;
+      // When LongTaskContext is enabled on a locally isolated rendering-driver child, deliver the
+      // role-init slot via `t3_role_init` (`delivery: "anchor"`) instead of baking it into Turn 1's
+      // persisted user message (preserving `[slot:*]` markers cleanly for compaction and restarts).
+      const useLongTaskContextRoleAnchor =
+        roleAnchors &&
+        isLongTaskContextRenderingDriver(target.driver) &&
+        isLocallyIsolatedThread(parent.thread, parent.thread.id);
       // The command commits the child's preparing run, which only this call
       // prepares, so a caller that goes away must not stop it in between.
       return yield* Effect.uninterruptibleMask((restore) =>
@@ -3702,8 +3833,9 @@ const make = Effect.gen(function* () {
               parentThreadId: scope.thread.threadId,
               parentRunId: parentRun.id,
               parentNodeId,
-              task: taskPrompt(input),
+              task: useLongTaskContextRoleAnchor ? input.task : taskPrompt(input),
               ...(title === undefined ? {} : { title }),
+              ...(input.role === undefined ? {} : { role: input.role }),
               modelSelection: target.modelSelection,
               runtimeMode,
               interactionMode,
@@ -4356,72 +4488,353 @@ const make = Effect.gen(function* () {
       } satisfies OrchestratorMcpThreadListResult;
     }),
     readThread: Effect.fn("OrchestratorMcpService.readThread")(function* (scope, input) {
+      const targetThreadId = input.threadId ?? scope.thread?.threadId;
+      if (targetThreadId === undefined) {
+        return yield* failure(
+          "target_required",
+          "Pass threadId: this MCP client is not running inside a T3 thread.",
+        );
+      }
+      const queryMatcher =
+        input.query === undefined ? undefined : yield* compileThreadReadQuery(input.query);
       const requestedRunLimit =
         input.runLimit ??
-        (input.itemId !== undefined || input.afterPosition !== undefined
+        (input.itemId !== undefined || input.afterPosition !== undefined || queryMatcher !== undefined
           ? 0
           : DEFAULT_THREAD_RUN_LIMIT);
       const { parent, target, shell, runCount } = yield* loadReadableThread(
         scope,
-        input.threadId,
+        targetThreadId,
         requestedRunLimit,
       );
       const view = input.view ?? "messages";
       const limit = input.limit ?? DEFAULT_THREAD_READ_LIMIT;
       const maxChars = input.maxCharsPerItem ?? DEFAULT_THREAD_ITEM_MAX_CHARS;
       const newestFirst = input.beforePosition !== undefined || input.afterPosition === undefined;
-      const visible = yield* threadManagement
-        .getTimelinePage(shell.id, {
-          ...(input.afterPosition === undefined ? {} : { afterPosition: input.afterPosition }),
-          ...(newestFirst
-            ? { beforePosition: input.beforePosition ?? Number.POSITIVE_INFINITY }
-            : {}),
-          limit,
-          view,
-          ...(input.itemId === undefined ? {} : { itemId: input.itemId }),
-        })
-        .pipe(Effect.mapError(threadManagementFailure));
+      if (input.humanOnly === true) {
+        const records = yield* threadManagement
+          .getThreadRecords(shell.id, ["messages", "turnItems"], {
+            messageRoles: ["user"],
+            turnItemTypes: ["user_message", "user_input_request"],
+          })
+          .pipe(Effect.mapError(threadManagementFailure));
+        const messageById = new Map(records.messages.map((msg) => [msg.id, msg] as const));
+        const answeredCards = records.turnItems.filter(
+          (
+            item,
+          ): item is Extract<OrchestrationV2TurnItem, { readonly type: "user_input_request" }> =>
+            item.type === "user_input_request" && item.questionAnswer !== undefined,
+        );
+        const foldedAnswerIds = new Set(
+          answeredCards.map((card) => `async-answer:${card.questionAnswer!.requestId}`),
+        );
+        const itemOrderMillis = (item: OrchestrationV2TurnItem): number => {
+          if (item.type === "user_message") {
+            const msg = messageById.get(item.messageId);
+            if (msg !== undefined) return DateTime.toEpochMillis(msg.createdAt);
+          }
+          return DateTime.toEpochMillis(item.startedAt ?? item.updatedAt);
+        };
+        const directHumanItems: Array<OrchestrationV2TurnItem> = [
+          ...answeredCards,
+          ...records.turnItems.flatMap((item) => {
+            if (item.type !== "user_message") return [];
+            const msg = messageById.get(item.messageId);
+            if (msg === undefined) return [];
+            if (msg.createdBy !== "user" || idleCompactionOf(msg)) return [];
+            if (
+              msg.scheduledTaskId !== undefined ||
+              msg.senderThreadId !== undefined ||
+              msg.delegatedCompletion !== undefined ||
+              msg.notification !== undefined
+            ) {
+              return [];
+            }
+            if (foldedAnswerIds.has(msg.id)) return [];
+            return [item.text.length === 0 && msg.text.length > 0 ? { ...item, text: msg.text } : item];
+          }),
+        ].toSorted((left, right) => {
+          const orderDiff = itemOrderMillis(left) - itemOrderMillis(right);
+          if (orderDiff !== 0) return orderDiff;
+          const updatedDiff =
+            DateTime.toEpochMillis(left.updatedAt) - DateTime.toEpochMillis(right.updatedAt);
+          if (updatedDiff !== 0) return updatedDiff;
+          return left.id.localeCompare(right.id);
+        });
+        const indexed = directHumanItems.map((item, position) => ({
+          position,
+          sourceThreadId: shell.id,
+          sourceItemId: item.id,
+          visibility: "local" as const,
+          item,
+        }));
+        const before = input.beforePosition ?? Number.POSITIVE_INFINITY;
+        const after = input.afterPosition ?? -1;
+        const inRange =
+          input.itemId !== undefined
+            ? indexed.filter((row) => row.sourceItemId === input.itemId)
+            : indexed.filter((row) => row.position > after && row.position < before);
+        const matchIndexByItemId = new Map<TurnItemId, number>();
+        const matching =
+          queryMatcher === undefined
+            ? inRange
+            : inRange.filter((row) => {
+                const text = renderedTurnItemText(row.item, true);
+                if (text === null) return false;
+                const idx = queryMatcher(text);
+                if (idx < 0) return false;
+                matchIndexByItemId.set(row.sourceItemId, idx);
+                return true;
+              });
+        const sliced = newestFirst
+          ? matching.slice(Math.max(0, matching.length - limit))
+          : matching.slice(0, limit);
+        const pageStart = sliced[0]?.position ?? after + 1;
+        const hasMore = newestFirst
+          ? before < Number.POSITIVE_INFINITY &&
+            (queryMatcher === undefined
+              ? (indexed.at(-1)?.position ?? -1) >= before
+              : indexed.some((row) => {
+                  if (row.position < before) return false;
+                  const text = renderedTurnItemText(row.item, true);
+                  return text !== null && queryMatcher(text) >= 0;
+                }))
+          : matching.length > sliced.length;
+        const hasEarlier =
+          queryMatcher !== undefined
+            ? newestFirst
+              ? matching.length > sliced.length
+              : after >= 0 &&
+                indexed.some((row) => {
+                  if (row.position > after) return false;
+                  const text = renderedTurnItemText(row.item, true);
+                  return text !== null && queryMatcher(text) >= 0;
+                })
+            : (indexed[0]?.position ?? Number.POSITIVE_INFINITY) < pageStart;
+        const firstPage =
+          input.afterPosition === undefined &&
+          input.itemId === undefined &&
+          (input.beforePosition === undefined || input.beforePosition >= indexed.length);
+        const thread = threadDetail(
+          scope,
+          target,
+          runCount,
+          indexed.length,
+          shell,
+          yield* Clock.currentTimeMillis,
+          firstPage,
+        );
+        const effectiveRunLimit = input.runLimit ?? 0;
+        const recentRuns =
+          effectiveRunLimit === 0
+            ? []
+            : target.runs
+                .toSorted((left, right) => right.ordinal - left.ordinal)
+                .slice(0, effectiveRunLimit)
+                .map((run) => threadRun(target, run));
+        const messagesByThreadId = new Map<ThreadId, OrchestrationV2ThreadProjection["messages"]>([
+          [shell.id, records.messages],
+        ]);
+        const pageFor = (read: OrchestratorMcpThreadReadResult) =>
+          threadReadPageFor(scope, input, read);
+        const { items, start } = timelineItemsWithinBudget(
+          {
+            thread,
+            recentRuns,
+            nextPosition: null,
+            hasMore: false,
+            ...(hasEarlier ? { earlierPosition: 0 } : {}),
+            note: THREAD_READ_TRUNCATED_NOTE,
+          },
+          sliced.map((row) => ({
+            row,
+            maxChars,
+            redactSecrets: true,
+            messagesByThreadId,
+            ...(input.itemId === undefined ? {} : { textOffset: input.textOffset ?? 0 }),
+            ...(matchIndexByItemId.has(row.sourceItemId)
+              ? { matchIndex: matchIndexByItemId.get(row.sourceItemId)! }
+              : {}),
+          })),
+          newestFirst,
+          pageFor,
+        );
+        const earlierPosition = hasEarlier || start > 0 ? (items[0]?.position ?? null) : null;
+        return pageFor({
+          thread,
+          recentRuns,
+          items,
+          nextPosition: items.at(-1)?.position ?? null,
+          hasMore: hasMore || (!newestFirst && items.length < sliced.length),
+          ...(earlierPosition === null ? {} : { earlierPosition }),
+          ...(items.some((item) => item.textTruncated) ? { note: THREAD_READ_TRUNCATED_NOTE } : {}),
+        });
+      }
       const { itemId } = input;
       const exactActivity = view === "activity" && itemId !== undefined;
-      let timeline = visible;
-      if (
-        exactActivity &&
-        visible.items.length === 0 &&
-        sideChatContextThreadId(target.thread.lineage) !== null &&
-        target.thread.forkedFrom?.type === "run"
-      ) {
-        const { contextHandoffs } = yield* threadManagement
-          .getThreadRecords(shell.id, ["contextHandoffs"], { fullHandoffOmittingItemId: itemId })
+      const matchIndexByItemId = new Map<TurnItemId, number>();
+      let timeline: {
+        readonly items: ReadonlyArray<OrchestrationV2ThreadProjection["visibleTurnItems"][number]>;
+        readonly totalItems: number;
+        readonly hasMore: boolean;
+        readonly hasEarlier: boolean;
+      };
+      if (itemId !== undefined || queryMatcher === undefined) {
+        const visible = yield* threadManagement
+          .getTimelinePage(shell.id, {
+            ...(itemId !== undefined
+              ? { limit: 1, view, itemId }
+              : {
+                  ...(input.afterPosition === undefined
+                    ? {}
+                    : { afterPosition: input.afterPosition }),
+                  ...(newestFirst
+                    ? { beforePosition: input.beforePosition ?? Number.POSITIVE_INFINITY }
+                    : {}),
+                  limit,
+                  view,
+                }),
+          })
           .pipe(Effect.mapError(threadManagementFailure));
-        // The handoff records fork-time visibility. Live timelines hide side chat prefixes
-        // and runs the source later rewound, even when a descendant inherited them.
-        if (contextHandoffs.length > 0) {
-          const seen = new Set([shell.id]);
-          let current = target.thread;
-          while (current.forkedFrom?.type === "run" && !seen.has(current.forkedFrom.threadId)) {
-            const { threadId } = current.forkedFrom;
-            seen.add(threadId);
-            const source: Pick<OrchestrationV2ThreadProjection, "thread" | "turnItems"> | null =
-              yield* loadTargetThread(scope, threadId, itemId).pipe(
-                Effect.catchIf(
-                  (error) => error.code === "thread_not_found",
-                  () => Effect.succeed(null),
-                ),
-              );
-            if (source === null) break;
-            const item: OrchestrationV2TurnItem | undefined = source.turnItems[0];
-            if (item?.id === itemId) {
-              const row = {
-                sourceThreadId: threadId,
-                sourceItemId: itemId,
-                position: item.ordinal,
-                item,
-              };
-              timeline = { ...visible, items: [{ ...row, visibility: "inherited" }] };
-              break;
+        timeline = visible;
+        if (
+          exactActivity &&
+          visible.items.length === 0 &&
+          sideChatContextThreadId(target.thread.lineage) !== null &&
+          target.thread.forkedFrom?.type === "run"
+        ) {
+          const { contextHandoffs } = yield* threadManagement
+            .getThreadRecords(shell.id, ["contextHandoffs"], { fullHandoffOmittingItemId: itemId })
+            .pipe(Effect.mapError(threadManagementFailure));
+          // The handoff records fork-time visibility. Live timelines hide side chat prefixes
+          // and runs the source later rewound, even when a descendant inherited them.
+          if (contextHandoffs.length > 0) {
+            const seen = new Set([shell.id]);
+            let current = target.thread;
+            while (current.forkedFrom?.type === "run" && !seen.has(current.forkedFrom.threadId)) {
+              const { threadId } = current.forkedFrom;
+              seen.add(threadId);
+              const source: Pick<OrchestrationV2ThreadProjection, "thread" | "turnItems"> | null =
+                yield* loadTargetThread(scope, threadId, itemId).pipe(
+                  Effect.catchIf(
+                    (error) => error.code === "thread_not_found",
+                    () => Effect.succeed(null),
+                  ),
+                );
+              if (source === null) break;
+              const item: OrchestrationV2TurnItem | undefined = source.turnItems[0];
+              if (item?.id === itemId) {
+                const row = {
+                  sourceThreadId: threadId,
+                  sourceItemId: itemId,
+                  position: item.ordinal,
+                  item,
+                };
+                timeline = { ...visible, items: [{ ...row, visibility: "inherited" }] };
+                break;
+              }
+              current = source.thread;
             }
-            current = source.thread;
           }
+        }
+        if (queryMatcher !== undefined) {
+          const matched = timeline.items.filter((row) => {
+            const pasted =
+              exactActivity && row.item.type === "user_message"
+                ? ContextHandoffService.pastedTextSources(row.item, attachmentsDir)
+                : "";
+            const text = renderedTurnItemText(row.item, false, pasted);
+            if (text === null) return false;
+            const idx = queryMatcher(text);
+            if (idx < 0) return false;
+            matchIndexByItemId.set(row.sourceItemId, idx);
+            return true;
+          });
+          timeline = {
+            items: matched,
+            totalItems: timeline.totalItems,
+            hasMore: false,
+            hasEarlier: false,
+          };
+        }
+      } else {
+        const collected: Array<OrchestrationV2ThreadProjection["visibleTurnItems"][number]> = [];
+        let totalItems = 0;
+        let hasMoreMatches = false;
+        if (newestFirst) {
+          let cursorBefore = input.beforePosition ?? Number.POSITIVE_INFINITY;
+          for (let batch = 0; batch < THREAD_READ_QUERY_SCAN_MAX_BATCHES; batch += 1) {
+            const page = yield* threadManagement
+              .getTimelinePage(shell.id, {
+                ...(input.afterPosition === undefined ? {} : { afterPosition: input.afterPosition }),
+                beforePosition: cursorBefore,
+                limit: THREAD_READ_QUERY_SCAN_BATCH,
+                view,
+              })
+              .pipe(Effect.mapError(threadManagementFailure));
+            if (batch === 0) totalItems = page.totalItems;
+            for (const row of page.items.toReversed()) {
+              const text = renderedTurnItemText(row.item, false);
+              if (text === null) continue;
+              const idx = queryMatcher(text);
+              if (idx < 0) continue;
+              matchIndexByItemId.set(row.sourceItemId, idx);
+              collected.push(row);
+              if (collected.length > limit) {
+                hasMoreMatches = true;
+                break;
+              }
+            }
+            if (hasMoreMatches || !page.hasEarlier || page.items.length === 0) break;
+            const earliest = page.items[0]!.position;
+            if (earliest >= cursorBefore) break;
+            cursorBefore = earliest;
+          }
+          timeline = {
+            items: collected.slice(0, limit).toReversed(),
+            totalItems,
+            hasMore: input.beforePosition !== undefined,
+            hasEarlier: hasMoreMatches,
+          };
+        } else {
+          let cursorAfter = input.afterPosition!;
+          let hitBeforeBound = false;
+          for (let batch = 0; batch < THREAD_READ_QUERY_SCAN_MAX_BATCHES; batch += 1) {
+            const page = yield* threadManagement
+              .getTimelinePage(shell.id, {
+                afterPosition: cursorAfter,
+                limit: THREAD_READ_QUERY_SCAN_BATCH,
+                view,
+              })
+              .pipe(Effect.mapError(threadManagementFailure));
+            if (batch === 0) totalItems = page.totalItems;
+            for (const row of page.items) {
+              if (input.beforePosition !== undefined && row.position >= input.beforePosition) {
+                hitBeforeBound = true;
+                break;
+              }
+              const text = renderedTurnItemText(row.item, false);
+              if (text === null) continue;
+              const idx = queryMatcher(text);
+              if (idx < 0) continue;
+              matchIndexByItemId.set(row.sourceItemId, idx);
+              collected.push(row);
+              if (collected.length > limit) {
+                hasMoreMatches = true;
+                break;
+              }
+            }
+            if (hasMoreMatches || hitBeforeBound || !page.hasMore || page.items.length === 0) break;
+            const latest = page.items.at(-1)!.position;
+            if (latest <= cursorAfter) break;
+            cursorAfter = latest;
+          }
+          timeline = {
+            items: collected.slice(0, limit),
+            totalItems,
+            hasMore: hasMoreMatches,
+            hasEarlier: input.afterPosition! >= 0,
+          };
         }
       }
       const messageIdsByThread = new Map<ThreadId, Array<MessageId>>();
@@ -4482,6 +4895,9 @@ const make = Effect.gen(function* () {
               ? ContextHandoffService.pastedTextSources(row.item, attachmentsDir)
               : "",
           ...(input.itemId === undefined ? {} : { textOffset: input.textOffset ?? 0 }),
+          ...(matchIndexByItemId.has(row.sourceItemId)
+            ? { matchIndex: matchIndexByItemId.get(row.sourceItemId)! }
+            : {}),
         })),
         newestFirst,
         pageFor,
@@ -4544,7 +4960,7 @@ const make = Effect.gen(function* () {
         thread,
         recentRuns,
         items,
-        nextPosition: visible.items.length > 0 ? (items.at(-1)?.position ?? null) : null,
+        nextPosition: timeline.items.length > 0 ? (items.at(-1)?.position ?? null) : null,
         hasMore: timeline.hasMore || (!newestFirst && items.length < timeline.items.length),
         ...(earlierPosition === null ? {} : { earlierPosition }),
         ...(items.some((item) => item.textTruncated) ? { note: THREAD_READ_TRUNCATED_NOTE } : {}),
@@ -4583,6 +4999,7 @@ const make = Effect.gen(function* () {
           mode,
           ...(input.freshContext ? { freshContext: true } : {}),
           ...(input.outputSchema === undefined ? {} : { outputSchema: input.outputSchema }),
+          ...(input.noParentWake ? { noParentWake: true } : {}),
           createdBy: "agent",
           creationSource: "mcp",
         })

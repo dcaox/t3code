@@ -119,7 +119,7 @@ it("starts a subagent child with none of the parent's issue links", () => {
     ],
   };
   const child = makeSubagentChildThread({
-    parentThread: parent,
+    parentThread: { ...parent, delegatedRole: "review" },
     childThreadId: ThreadId.make("thread:subagent-child"),
     parentNodeId: NodeId.make("node:delegated-task"),
     activeProviderThreadId: null,
@@ -131,6 +131,7 @@ it("starts a subagent child with none of the parent's issue links", () => {
     creationSource: "mcp",
   });
   assert.deepStrictEqual(child.issues ?? [], []);
+  assert.strictEqual(child.delegatedRole, undefined);
 });
 
 it("truncates long subagent titles at a grapheme boundary", () => {

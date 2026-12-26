@@ -297,6 +297,11 @@ import {
 } from "@t3tools/provider-core/server/failure";
 import { turnScopedSelectionTransition } from "@t3tools/provider-core/server/selectionTransition";
 import { providerMessageTextWithAttachmentPaths } from "@t3tools/provider-core/server/attachmentPrompt";
+import {
+  hasRetiredTaskAppContextKeys,
+  isPersistentAppContextEntry,
+  type AppContextEntry,
+} from "@t3tools/provider-core/server/appContextDelivery";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import {
   ProviderAdapterDriverCreateError,
@@ -3856,6 +3861,7 @@ export function makeClaudeUserMessage(input: {
   readonly skills?: ReadonlyMap<string, ClaudeSkillTarget>;
   readonly skillMentionsFrom?: number;
   readonly uuid?: SDKUserMessage["uuid"];
+  readonly taskContextRequest?: OrchestrationV2ConversationMessage["taskContextRequest"];
 }): SDKUserMessage {
   // Claude expands a skill only when `/name` starts the last text block.
   // Keep the whole request before that block; see ClaudeSkillDispatch.
@@ -3864,7 +3870,13 @@ export function makeClaudeUserMessage(input: {
       ? undefined
       : planClaudeSkillDispatch(input.text, input.skills, input.skillMentionsFrom);
   // Claude runs `/goal` only when it opens the prompt, so a goal stays one block.
-  const isGoalCommand = parseGoalCommand({ text: input.text }) !== null;
+  const isGoalCommand =
+    parseGoalCommand({
+      text: input.text,
+      ...(input.taskContextRequest === undefined
+        ? {}
+        : { taskContextRequest: input.taskContextRequest }),
+    }) !== null;
   return {
     type: "user",
     message: {
@@ -4061,12 +4073,15 @@ const reserveClaudePdfBudget = (
 type ClaudeAppContext = NonNullable<ProviderAdapter.ProviderAdapterTurnInput["appContext"]>;
 
 // Digests keep the persisted record of delivered notes small; notes can be 16 KiB each.
+// Transient ("current") entries are excluded so they are never persisted across turns.
 const claudeAppContextDigests = (appContext: ClaudeAppContext): ReadonlyMap<string, string> =>
   new Map(
-    appContext.map((entry) => [
-      entry.key,
-      NodeCrypto.createHash("sha256").update(entry.text).digest("base64url"),
-    ]),
+    appContext
+      .filter(isPersistentAppContextEntry)
+      .map((entry: AppContextEntry) => [
+        entry.key,
+        NodeCrypto.createHash("sha256").update(entry.text).digest("base64url"),
+      ]),
   );
 
 const unseenClaudeAppContext = (
@@ -4074,7 +4089,10 @@ const unseenClaudeAppContext = (
   seen: ReadonlyMap<string, string> | undefined,
 ): ClaudeAppContext => {
   const digests = claudeAppContextDigests(appContext);
-  return appContext.filter((entry) => seen?.get(entry.key) !== digests.get(entry.key));
+  return appContext.filter(
+    (entry) =>
+      !isPersistentAppContextEntry(entry) || seen?.get(entry.key) !== digests.get(entry.key),
+  );
 };
 
 // MCP app notes are app-written, so they go as quoted user input like Codex's untrusted context.
@@ -4084,11 +4102,15 @@ const withClaudeAppContext = (
   message: SDKUserMessage,
   appContext: ClaudeAppContext,
   reservation: Effect.Success<ReturnType<typeof reserveClaudePdfBudget>>,
+  allowLeadingSlash = false,
 ): SDKUserMessage => {
   const content = message.message.content;
   if (
     appContext.length === 0 ||
-    (!message.client_composed && typeof content === "string" && SLASH_COMMAND_PATTERN.test(content))
+    (!allowLeadingSlash &&
+      !message.client_composed &&
+      typeof content === "string" &&
+      SLASH_COMMAND_PATTERN.test(content.trimStart()))
   ) {
     return message;
   }
@@ -4124,6 +4146,7 @@ const makeClaudeUserMessageWithAttachments = Effect.fnUntraced(function* (input:
   readonly pdfReservation: Effect.Success<ReturnType<typeof reserveClaudePdfBudget>>;
   readonly skills?: ReadonlyMap<string, ClaudeSkillTarget>;
   readonly skillMentionsFrom?: number;
+  readonly taskContextRequest?: OrchestrationV2ConversationMessage["taskContextRequest"];
 }) {
   if (input.attachments.length === 0) {
     const message = makeClaudeUserMessage({
@@ -4134,6 +4157,9 @@ const makeClaudeUserMessageWithAttachments = Effect.fnUntraced(function* (input:
         : { skillMentionsFrom: input.skillMentionsFrom }),
       ...(input.priority === undefined ? {} : { priority: input.priority }),
       ...(input.uuid === undefined ? {} : { uuid: input.uuid }),
+      ...(input.taskContextRequest === undefined
+        ? {}
+        : { taskContextRequest: input.taskContextRequest }),
     });
     const bytes = Buffer.byteLength(encodeClaudeJson(message.message.content));
     input.pdfReservation.budget.pending.bytes += bytes;
@@ -17394,6 +17420,12 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             );
             const appContext = turnInput.appContext ?? [];
             const delivered = deliveredAppContext.get(nativeThreadId);
+            const allowTaskLeadingSlash = turnInput.message.taskContextRequest !== undefined;
+            const appContextRetired =
+              promptUuid !== null &&
+              !turnInput.resume &&
+              (allowTaskLeadingSlash || !SLASH_COMMAND_PATTERN.test(promptText.trimStart())) &&
+              hasRetiredTaskAppContextKeys(delivered?.keys(), appContext);
             let appContextSent = false;
             const userMessage =
               promptUuid === null
@@ -17425,12 +17457,16 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                       pdfReservation,
                       ...(skills === undefined ? {} : { skills }),
                       uuid: promptUuid,
+                      ...(turnInput.message.taskContextRequest === undefined
+                        ? {}
+                        : { taskContextRequest: turnInput.message.taskContextRequest }),
                     }).pipe(
                       Effect.map((message) => {
                         const withContext = withClaudeAppContext(
                           message,
                           unseenClaudeAppContext(appContext, delivered),
                           pdfReservation,
+                          allowTaskLeadingSlash,
                         );
                         appContextSent = withContext !== message;
                         return withContext;
@@ -17653,7 +17689,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               if (offerCommitted) return;
               offerCommitted = true;
               pdfReservation.commit();
-              if (appContextSent) {
+              if (appContextSent || appContextRetired) {
                 context.appContextOffered = claudeAppContextDigests(appContext);
               }
             };
@@ -18072,6 +18108,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               attachmentsDir,
               fileSystem,
               pdfReservation,
+              ...(turnInput.message.taskContextRequest === undefined
+                ? {}
+                : { taskContextRequest: turnInput.message.taskContextRequest }),
             }).pipe(
               Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
               Effect.provideService(Path.Path, path),
@@ -18085,16 +18124,27 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             const appContext = turnInput.appContext ?? [];
             const seenAppContext =
               currentTurn.appContextOffered ?? deliveredAppContext.get(existing.nativeThreadId);
+            const allowTaskLeadingSlash = turnInput.message.taskContextRequest !== undefined;
             const userMessage = withClaudeAppContext(
               steerMessage,
               unseenClaudeAppContext(appContext, seenAppContext),
               pdfReservation,
+              allowTaskLeadingSlash,
             );
             // `offer` may call this twice; a second call must not restore notes compaction cleared.
             let offerCommitted = false;
             const appContextBefore = currentTurn.appContextOffered;
-            const appContextOffered =
-              userMessage === steerMessage ? undefined : claudeAppContextDigests(appContext);
+            const isSlashSteer =
+              !allowTaskLeadingSlash &&
+              !steerMessage.client_composed &&
+              typeof steerMessage.message.content === "string" &&
+              SLASH_COMMAND_PATTERN.test(steerMessage.message.content.trimStart());
+            const appContextChanged =
+              userMessage !== steerMessage ||
+              (!isSlashSteer && hasRetiredTaskAppContextKeys(seenAppContext?.keys(), appContext));
+            const appContextOffered = appContextChanged
+              ? claudeAppContextDigests(appContext)
+              : undefined;
             const commitOffer = () => {
               if (offerCommitted) return;
               offerCommitted = true;

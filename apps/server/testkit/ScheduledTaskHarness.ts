@@ -70,6 +70,7 @@ const defaultCodexAdapter: ProviderAdapter.ProviderAdapter["Service"] = {
 };
 
 export interface ScheduledTaskDepsOptions {
+  readonly settings?: Parameters<typeof ServerSettings.layerTest>[0];
   /** Supply an existing `SqlClient` to share one SQLite database across service restarts. */
   readonly sql?: SqlClient.SqlClient;
   readonly policy?: Parameters<typeof ManagedPolicy.layerTest>[0];
@@ -101,7 +102,7 @@ function makeScheduledTaskDepsLayer(options: ScheduledTaskDepsOptions = {}) {
   const layerConfig = ServerConfig.layerTest("/repo", {
     prefix: "t3-sched-test-",
   }).pipe(Layer.provide(layerNode));
-  const layerServerSettings = ServerSettings.layerTest();
+  const layerServerSettings = ServerSettings.layerTest(options.settings);
   const layerWorkspacePaths = WorkspacePaths.layer.pipe(Layer.provide(NodeServices.layer));
   const layerVcsProcess = VcsProcess.layer.pipe(Layer.provide(layerNode));
   const layerGit = GitVcsDriver.layer.pipe(
@@ -231,6 +232,7 @@ function makeScheduledTaskDepsLayer(options: ScheduledTaskDepsOptions = {}) {
     ProviderAdapterRegistry.layerFromAdapters(options.adapters ?? [defaultCodexAdapter]),
     {
       databaseLayer: layerDatabase,
+      ...(options.settings ? { settings: options.settings } : {}),
       runEffectWorker: false,
       ...(options.policy === undefined ? {} : { managedPolicy: options.policy }),
     },
