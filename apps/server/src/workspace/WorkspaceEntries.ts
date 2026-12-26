@@ -542,7 +542,22 @@ export const make = Effect.gen(function* () {
             if (!isListable(directory) || target.relativePath.split("/").includes(".git")) {
               throw new Error("Directory must not be a network share or inside .git.");
             }
-            const children = await NodeFSP.readdir(directory, { withFileTypes: true });
+            const throughSymlink = relative !== target.relativePath.split("/").join(path.sep);
+            const children = await NodeFSP.readdir(directory, { withFileTypes: true }).catch(
+              (error: NodeJS.ErrnoException) => {
+                if (
+                  directoryPath !== "" &&
+                  target.relativePath !== "" &&
+                  !throughSymlink &&
+                  isSameOrInside(root, directory) &&
+                  directory !== root &&
+                  (error.code === "EACCES" || error.code === "EPERM")
+                ) {
+                  return [];
+                }
+                throw error;
+              },
+            );
             // Reject canonical ancestors so "Expand all folders" cannot follow a cycle.
             let visitedFolders: Promise<ReadonlyArray<string>> | undefined;
             const loadVisitedFolders = () =>
@@ -609,7 +624,7 @@ export const make = Effect.gen(function* () {
                 ];
               }),
               // Git refuses to classify paths beyond a symbolic link.
-              throughSymlink: relative !== target.relativePath.split("/").join(path.sep),
+              throughSymlink,
             };
           },
           catch: toError,

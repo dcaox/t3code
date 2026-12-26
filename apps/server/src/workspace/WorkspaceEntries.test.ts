@@ -207,6 +207,49 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceEntries", (it) => {
       }),
     );
 
+    it.effect("treats unreadable subdirectories as empty while still failing on an unreadable root", () =>
+      Effect.gen(function* () {
+        const platform = yield* HostProcess.Platform;
+        if (platform === "win32" || process.getuid?.() === 0) return;
+        const cwd = yield* makeTempDir();
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const restricted = path.join(cwd, ".Trash");
+        yield* fileSystem.makeDirectory(restricted, { recursive: true });
+        yield* fileSystem.chmod(restricted, 0o000);
+        yield* Effect.addFinalizer(() =>
+          fileSystem.chmod(restricted, 0o700).pipe(Effect.ignore),
+        );
+
+        const workspaceEntries = yield* WorkspaceEntries.WorkspaceEntries;
+        expect(yield* workspaceEntries.list({ cwd, directoryPath: ".Trash" })).toEqual({
+          entries: [],
+          truncated: false,
+        });
+
+        const unreadableRoot = yield* makeTempDir();
+        yield* fileSystem.chmod(unreadableRoot, 0o000);
+        yield* Effect.addFinalizer(() =>
+          fileSystem.chmod(unreadableRoot, 0o700).pipe(Effect.ignore),
+        );
+        const rootError = yield* workspaceEntries
+          .list({ cwd: unreadableRoot, directoryPath: "" })
+          .pipe(Effect.flip);
+        expect(rootError._tag).toBe("WorkspaceEntriesReadDirectoryError");
+
+        const outsideUnreadable = yield* makeTempDir();
+        yield* fileSystem.chmod(outsideUnreadable, 0o000);
+        yield* Effect.addFinalizer(() =>
+          fileSystem.chmod(outsideUnreadable, 0o700).pipe(Effect.ignore),
+        );
+        yield* fileSystem.symlink(outsideUnreadable, path.join(cwd, "unreadable-outside-link"));
+        const externalLinkError = yield* workspaceEntries
+          .list({ cwd, directoryPath: "unreadable-outside-link" })
+          .pipe(Effect.flip);
+        expect(externalLinkError._tag).toBe("WorkspaceEntriesReadDirectoryError");
+      }),
+    );
+
     it.effect("includes images and other binary files in non-git workspace indexes", () =>
       Effect.gen(function* () {
         const cwd = yield* makeTempDir();
