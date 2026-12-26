@@ -201,6 +201,13 @@ export function selectRetainedTurnFoldAssistantIds(
       retained.add(entry.id);
       continue;
     }
+    if (
+      entry.kind === "assistant" &&
+      entry.phase !== "commentary" &&
+      entry.text.trim().length >= TURN_FOLD_CLASSIFICATION_TEXT_MAX_CHARS
+    ) {
+      retained.add(entry.id);
+    }
     if (entry.kind === "question-answer") {
       const reply = replyBefore(
         entries,

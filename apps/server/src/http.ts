@@ -212,6 +212,27 @@ const readBoundedFile = Effect.fn("readBoundedFile")(function* (filePath: string
   return bytes;
 });
 
+const readBoundedOpenMediaFile = Effect.fn("readBoundedOpenMediaFile")(function* (
+  filePath: string,
+  file: OpenMediaFile,
+  limit: number,
+) {
+  const info = yield* statMediaFile(filePath, file);
+  if (info.size > BigInt(limit)) return null;
+  const stream = streamMediaFile(file, 0n, info.size);
+  if (!stream) return null;
+  const chunks = yield* Stream.runCollect(stream);
+  const size = chunks.reduce((total, chunk) => total + chunk.byteLength, 0);
+  if (size > limit) return null;
+  const bytes = new Uint8Array(size);
+  let position = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, position);
+    position += chunk.byteLength;
+  }
+  return bytes;
+});
+
 const bytesOrHeadResponse = (
   body: Uint8Array,
   headers: Record<string, string>,
@@ -324,7 +345,9 @@ export const assetFileResponse = Effect.fn("assetFileResponse")(function* (
   const isFilePreviewHtml =
     isFilePreview && !asset.download && headers["Content-Type"] === "text/html; charset=utf-8";
   if (isFilePreviewHtml) {
-    const bytes = yield* readMcpAppHtml(asset.path);
+    const bytes = asset.file
+      ? yield* readBoundedOpenMediaFile(asset.path, asset.file, MCP_APP_MAX_HTML_BYTES + 128 * 1024)
+      : yield* readMcpAppHtml(asset.path);
     // A page too large to buffer falls through and is served as is, without scroll restoration.
     if (bytes !== null) {
       const script = new TextEncoder().encode(FILE_PREVIEW_SCROLL_SCRIPT);

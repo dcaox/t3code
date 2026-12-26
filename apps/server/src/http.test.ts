@@ -157,7 +157,23 @@ describe("workspace page preview responses", () => {
       expect(
         (yield* revalidate({ ...render, htmlRenderScript: "<script>2</script>" })).status,
       ).toBe(200);
-    }).pipe(Effect.provide(layerFileResponse)),
+
+      // Out-of-workspace media-file-exact HTML previews pass an open FD and still inject scroll restoration
+      const canonicalPage = yield* fs.realPath(page);
+      const openFile = yield* openMediaFile(canonicalPage);
+      expect(openFile).not.toBeNull();
+      const mediaResp = HttpServerResponse.toWeb(
+        yield* assetFileResponse({
+          path: canonicalPage,
+          mimeType: "text/html",
+          file: openFile!,
+          renderIntent: "file-preview",
+        }),
+      );
+      expect(mediaResp.status).toBe(200);
+      expect(mediaResp.headers.get("cache-control")).toBe("private, no-cache");
+      expect(yield* Effect.promise(() => mediaResp.text())).toBe(expected);
+    }).pipe(Effect.scoped, Effect.provide(layerFileResponse)),
   );
 });
 

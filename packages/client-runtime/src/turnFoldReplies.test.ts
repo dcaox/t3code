@@ -63,13 +63,24 @@ describe("turnFoldReplies", () => {
         ),
       ).toEqual(["answer"]);
     });
-    it("keeps a long answer when one tool call separates them", () => {
+    it("keeps a substantive long answer across multiple tool calls or non-thin follow-ups while folding commentary and short pre-tool notes", () => {
       const longAnswer = { ...answer, text: `## Findings\n\n- ${answer.text}\n- ${answer.text}` };
       const edit = { kind: "work" } as const;
       expect(retained(longAnswer, edit)).toEqual(["answer"]);
       // Server paging sees a long reply as this placeholder and must agree.
       expect(retained({ ...answer, text: "x".repeat(400) }, edit)).toEqual(["answer"]);
-      expect(retained(longAnswer, edit, edit)).toEqual([]);
+      expect(retained(longAnswer, edit, edit)).toEqual(["answer"]);
+      // Even a non-thin follow-up after background work/tools keeps the earlier substantive answer visible.
+      expect([
+        ...selectRetainedTurnFoldAssistantIds([
+          longAnswer,
+          edit,
+          edit,
+          { kind: "assistant", id: "final", text: "y".repeat(320) },
+        ]),
+      ]).toEqual(["answer"]);
+      // Explicit commentary stays folded even when long, and short replies before work still fold.
+      expect(retained({ ...longAnswer, phase: "commentary" }, edit, edit)).toEqual([]);
       expect(retained(answer, edit)).toEqual([]);
     });
     it("excludes delivery=async messages from terminal selection and keeps them inline", () => {
