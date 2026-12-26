@@ -35,11 +35,13 @@ import {
 import {
   ANTIGRAVITY_EDIT_DIFF_OMITTED,
   antigravityEditPatch,
+  antigravityFullFileDiffPatch,
   isAntigravitySnippetPatch,
   readAntigravityPreEditFile,
 } from "./AntigravityEditLocation.ts";
 
 const TOOL_TEXT_LIMIT = 8_000;
+const DIFF_PATCH_TEXT_LIMIT = 32_000;
 const TOOL_TEXT_TRUNCATED = "[Earlier output truncated]\n\n";
 const COMMAND_LINE_TRUNCATED = "\n\n[Command truncated]";
 const QUESTION_LABEL_LIMIT = 512;
@@ -584,6 +586,23 @@ function sanitizeToolValue(
     ) {
       continue;
     }
+    if (
+      value.type === "diff" &&
+      key === "patch" &&
+      Predicate.isObject(entry) &&
+      typeof entry.text === "string" &&
+      entry.text.length <= DIFF_PATCH_TEXT_LIMIT &&
+      entry.text.length <= budget.text
+    ) {
+      budget.text -= entry.text.length;
+      entries.push([
+        key,
+        typeof entry.format === "string"
+          ? { format: entry.format, text: entry.text }
+          : { text: entry.text },
+      ]);
+      continue;
+    }
     const sanitized = sanitizeToolValue(entry, budget, depth + 1, key);
     if (sanitized !== undefined) entries.push([key, sanitized]);
   }
@@ -801,6 +820,85 @@ function withSentPendingCommand(
   return bounded;
 }
 
+function isLegacyAntigravitySnippetInput(rawInput: unknown): boolean {
+  return (
+    Predicate.isObject(rawInput) &&
+    ("TargetContent" in rawInput ||
+      "target_content" in rawInput ||
+      "ReplacementChunks" in rawInput ||
+      "replacement_chunks" in rawInput)
+  );
+}
+
+/**
+ * Compacts an oversized full-file v1 `diff` (`oldText`/`newText` > `TOOL_TEXT_LIMIT`) into an
+ * ACP v2 `diff` carrying only the unified patch before `sanitizeToolValue` truncates the raw
+ * file bodies and forces `patch: { format: "omitted" }`.
+ */
+function compactOversizedFullFileDiff(
+  entry: unknown,
+  rawInput: unknown,
+  budget: ToolPayloadBudget,
+): EffectAcpSchema.ToolCallContent | undefined {
+  if (
+    isLegacyAntigravitySnippetInput(rawInput) ||
+    !Predicate.isObject(entry) ||
+    entry.type !== "diff" ||
+    "changes" in entry ||
+    "patch" in entry ||
+    typeof entry.path !== "string" ||
+    entry.path.length === 0 ||
+    entry.path.length > TOOL_TEXT_LIMIT ||
+    typeof entry.newText !== "string"
+  ) {
+    return undefined;
+  }
+  const oldText =
+    typeof entry.oldText === "string"
+      ? entry.oldText
+      : entry.oldText === null || entry.oldText === undefined
+        ? undefined
+        : null;
+  if (oldText === null) return undefined;
+  if ((oldText?.length ?? 0) <= TOOL_TEXT_LIMIT && entry.newText.length <= TOOL_TEXT_LIMIT) {
+    return undefined;
+  }
+  const operation = oldText === undefined ? ("add" as const) : ("modify" as const);
+  const maxPatchChars = Math.min(DIFF_PATCH_TEXT_LIMIT, Math.max(0, budget.text - entry.path.length));
+  const patch = antigravityFullFileDiffPatch({
+    path: entry.path,
+    oldText,
+    newText: entry.newText,
+    maxPatchChars,
+  });
+  budget.nodes = Math.max(0, budget.nodes - 4);
+  if (patch === ANTIGRAVITY_EDIT_DIFF_OMITTED) {
+    budget.text = Math.max(0, budget.text - entry.path.length);
+    return {
+      type: "diff",
+      changes: [{ path: entry.path, operation }],
+      patch: { format: "omitted" } as EffectAcpSchema.ToolCallContent extends {
+        readonly patch?: infer P;
+      }
+        ? NonNullable<P>
+        : never,
+    };
+  }
+  if (patch === undefined) {
+    budget.text = Math.max(0, budget.text - entry.path.length);
+    return {
+      type: "diff",
+      changes: [{ path: entry.path, operation }],
+    };
+  }
+  budget.text = Math.max(0, budget.text - entry.path.length - patch.length);
+  return {
+    type: "diff",
+    changes: [{ path: entry.path, operation }],
+    patch: { text: patch },
+  };
+}
+
 export function normalizeAntigravitySessionUpdate(
   notification: EffectAcpSchema.SessionNotification,
 ): EffectAcpSchema.SessionNotification {
@@ -810,9 +908,10 @@ export function normalizeAntigravitySessionUpdate(
   }
   const contentBudget = { nodes: 512, text: 32_000, images: MAX_TOOL_OUTPUT_IMAGES };
   const content = update.content?.flatMap((entry) => {
-    const decoded = Option.getOrUndefined(
-      decodeToolCallContent(sanitizeToolValue(entry, contentBudget, 0)),
-    );
+    const compacted = compactOversizedFullFileDiff(entry, update.rawInput, contentBudget);
+    const decoded =
+      compacted ??
+      Option.getOrUndefined(decodeToolCallContent(sanitizeToolValue(entry, contentBudget, 0)));
     // ACP v1 subagent `session` content has no compat shape; drop it as before v1.35.
     const kept = decoded === undefined || decoded.type === "session" ? [] : [decoded];
     // The size limits may drop an entry or cut its path; what is left is not the whole change.
@@ -977,8 +1076,7 @@ function withAntigravityEditPatches(
   readPreEditFile: ((path: string) => string | undefined) | undefined,
 ) {
   return content.map((entry) => {
-    if (!Predicate.isObject(entry) || entry.type !== "diff" || typeof entry.path !== "string")
-      return entry;
+    if (!Predicate.isObject(entry) || entry.type !== "diff") return entry;
     // Keep the first patch: once the edit runs, the file no longer holds the old text. A later
     // update's shared text budget can cut or drop it, and a cut patch would misplace the hunk.
     if (entry.patch !== undefined) {
@@ -989,6 +1087,7 @@ function withAntigravityEditPatches(
         (typeof patch.text !== "string" || patch.text.startsWith(TOOL_TEXT_TRUNCATED));
       return cut ? { ...entry, patch: { format: "omitted" } } : entry;
     }
+    if (typeof entry.path !== "string") return entry;
     // Bounding keeps only the tail of long text, so a cut snippet cannot be located and a cut
     // old or new text would render the cut as file content.
     if ([data.rawInput, entry.oldText, entry.newText].some(hasTruncatedText))

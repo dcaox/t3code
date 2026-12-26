@@ -11,6 +11,7 @@ import {
   ProjectId,
   ProviderSessionId,
   RunId,
+  ScheduledTaskId,
   ThreadId,
 } from "@t3tools/contracts/baseSchemas";
 import { ChatFileAttachment } from "@t3tools/contracts/chatAttachment";
@@ -540,6 +541,7 @@ const openRunningCommand = Effect.fn("openRunningCommand")(function* (
     readonly skipInitialReply?: boolean;
     readonly skipInitialUsage?: boolean;
     readonly hasPendingReply?: () => Effect.Effect<boolean>;
+    readonly flavorOverrides?: Partial<AcpAdapterFlavor>;
     readonly onFollowUpPrompt?: (input: {
       readonly attempt: number;
       readonly prompt: ReadonlyArray<EffectAcpSchema.ContentBlock>;
@@ -565,8 +567,15 @@ const openRunningCommand = Effect.fn("openRunningCommand")(function* (
   const agy = yield* openAgyHarness({
     ...(options.profileDirectory ? { profileDirectory: options.profileDirectory } : {}),
     ...(options.agentVersion ? { agentVersion: options.agentVersion } : {}),
-    ...(options.hasPendingReply
-      ? { flavorOverrides: { hasPendingReply: () => options.hasPendingReply!() } }
+    ...(options.hasPendingReply || options.flavorOverrides
+      ? {
+          flavorOverrides: {
+            ...(options.flavorOverrides ?? {}),
+            ...(options.hasPendingReply
+              ? { hasPendingReply: () => options.hasPendingReply!() }
+              : {}),
+          },
+        }
       : {}),
     runtime: {
       onPrompt: Effect.fn("runningCmd.onPrompt")(function* (payload, promptOptions, ctrl) {
@@ -1117,6 +1126,7 @@ describe("AntigravityAdapter session open", () => {
         makeRuntime: () => Effect.fail(cause),
         withProcess: (_stop, task) => task,
         defaultModel: Effect.undefined,
+        openSessionRetryDelaysMs: [],
       });
       const error = yield* adapter
         .openSession({
@@ -1782,6 +1792,70 @@ describe("AntigravityAdapter html_render pages", () => {
 });
 
 describe("AntigravityAdapter work after the prompt ends", () => {
+  it.effect.each(["immediate", "deferred", "running child", "child during backoff"] as const)(
+    "recovers a location error in the same session ($0)",
+    (scenario) =>
+      Effect.gen(function* () {
+        const profile = yield* makeAgyProfile();
+        const locationError =
+          "FAILED_PRECONDITION (code 400): User location is not supported for the API use.";
+        const child = u.tc("call_research", "Run invoke_subagent", "other", "in_progress", {
+          Role: "Researcher",
+          Prompt: "Read it",
+        });
+        const withChild = scenario === "running child" || scenario === "child during backoff";
+        const resumed: Array<string> = [];
+        const attempts: Array<number> = [];
+        const agy = yield* openAgyHarness({
+          profileDirectory: profile.dir,
+          flavorOverrides: { autoRetryDelaysMs: [scenario === "deferred" ? 0 : 5_000] },
+          runtime: (index) => ({
+            onResumeSession: (id) => {
+              resumed.push(id);
+              return Effect.succeed(agyStartResult(id));
+            },
+            onPrompt: Effect.fn("location.onPrompt")(function* (_request, _options, ctrl) {
+              attempts.push(index);
+              if (attempts.length === 1) {
+                yield* profile.appendStep(14, 3, "Work");
+                if (scenario !== "immediate") yield* profile.appendStep(15, 3, "partial");
+                if (scenario === "running child") yield* ctrl.emitSessionUpdate(child);
+                yield* profile.appendStep(
+                  17,
+                  3,
+                  scenario === "deferred" ? "API error (attempt 1): retrying in 4s" : locationError,
+                );
+              } else {
+                if (withChild) yield* ctrl.emitSessionUpdate(u.tcu("call_research", "completed"));
+                yield* ctrl.emitSessionUpdate(u.msg("Recovered."));
+                yield* ctrl.emitSessionUpdate(AGY_USAGE);
+              }
+              return END_TURN;
+            }),
+          }),
+        });
+        const turn = yield* agy.thread.startTurn("Work");
+        yield* Queue.take(agy.promptCallbacks);
+        if (scenario === "deferred") {
+          const delay = yield* Queue.take(agy.scheduledFinalizes);
+          yield* profile.appendStep(17, 3, locationError);
+          yield* TestClock.adjust(delay);
+        }
+        if (scenario === "child during backoff") yield* agy.send(child);
+        if (withChild) {
+          yield* agy.harness.awaitEventOf(
+            "subagent.updated",
+            (e) => e.subagent.status === "running",
+          );
+        }
+        if (scenario !== "deferred") yield* TestClock.adjust("5 seconds");
+        assert.equal((yield* turn.awaitTerminal()).status, "completed");
+        assert.deepEqual(attempts, withChild ? [0, 0] : [0, 1]);
+        assert.deepEqual(resumed, withChild ? [] : [SESSION_ID]);
+        assert.equal(agy.spawnCount(), withChild ? 1 : 2);
+      }).pipe(Effect.provide(layerSession)),
+  );
+
   it.effect("continues in one run when a finished daemon wakes the agent", () =>
     Effect.gen(function* () {
       const agy = yield* openRunningCommand({ IsDaemon: true, WaitMsBeforeAsync: 500 });
@@ -1849,6 +1923,7 @@ describe("AntigravityAdapter work after the prompt ends", () => {
       const profileDirectory = yield* fs.makeTempDirectoryScoped();
       const agy = yield* openAgyHarness({
         profileDirectory,
+        flavorOverrides: { autoRetryDelaysMs: [] },
         runtime: (_, { profileMcpLogFile }) => ({
           onPrompt: () =>
             Effect.gen(function* () {
@@ -2544,6 +2619,7 @@ describe("AntigravityAdapter work after the prompt ends", () => {
             [steerId, "completed", true],
           ],
         );
+        yield* agy.send(u.msg("Integration suite passed."));
         yield* agy.releaseSteer;
         yield* turn.awaitTerminal();
       }).pipe(Effect.provide(layerSession)),
@@ -3166,7 +3242,10 @@ describe("AntigravityAdapter work after the prompt ends", () => {
     "ends a run held open by a running command on $ending",
     ({ ending, cancels, status }) =>
       Effect.gen(function* () {
-        const agy = yield* openRunningCommand({ WaitMsBeforeAsync: 10000 });
+        const agy = yield* openRunningCommand(
+          { WaitMsBeforeAsync: 10000 },
+          ending === "the agent exiting" ? { flavorOverrides: { autoRetryDelaysMs: [] } } : {},
+        );
         const turn = yield* agy.thread.startTurn("chart");
         yield* agy.awaitPromptSettled();
         if (ending === "the agent exiting")
@@ -4040,6 +4119,218 @@ describe("AntigravityAdapter forwarded child tool calls", () => {
             : [],
         );
         assert.deepEqual(rootReadStatuses, ["running", "completed"]);
+      }).pipe(Effect.provide(layerSession)),
+  );
+});
+
+describe("AntigravityAdapter empty assistant response auto-retry", () => {
+  it.effect(
+    "retries whitespace-only empty responses after tool calls and thinking without emitting a blank bubble",
+    () =>
+      Effect.gen(function* () {
+        let attempts = 0;
+        const agy = yield* openAgyHarness({
+          flavorOverrides: { autoRetryDelaysMs: [0, 0, 0, 0, 0] },
+          runtime: {
+            onPrompt: Effect.fn("emptyReplyRecover.onPrompt")(function* (_p, _o, ctrl) {
+              attempts += 1;
+              if (attempts === 1) {
+                yield* ctrl.emitSessionUpdate(
+                  u.tc("call_1", "Run check", "execute", "in_progress"),
+                );
+                yield* ctrl.emitSessionUpdate(u.tcu("call_1", "completed"));
+                yield* ctrl.emitSessionUpdate(u.thought("Deep reasoning about the fix."));
+                yield* ctrl.emitSessionUpdate(u.msg("\n"));
+                yield* ctrl.emitSessionUpdate(AGY_USAGE);
+                return END_TURN;
+              }
+              if (attempts === 2) {
+                yield* ctrl.emitSessionUpdate(u.thought("Still thinking."));
+                yield* ctrl.emitSessionUpdate(u.msg("   \n"));
+                yield* ctrl.emitSessionUpdate(AGY_USAGE);
+                return END_TURN;
+              }
+              yield* ctrl.emitSessionUpdate(u.msg("Complete visible answer."));
+              yield* ctrl.emitSessionUpdate(AGY_USAGE);
+              return END_TURN;
+            }),
+          },
+        });
+
+        const turn = yield* agy.thread.startTurn("diagnose the issue");
+        const terminal = yield* turn.awaitTerminal();
+        assert.equal(terminal.status, "completed");
+        assert.equal(attempts, 3);
+
+        const events = agy.harness.events();
+        const assistantMessages = events.flatMap((event) =>
+          event.type === "turn_item.updated" &&
+          event.turnItem.type === "assistant_message" &&
+          event.turnItem.status === "completed"
+            ? [event.turnItem.text]
+            : [],
+        );
+        assert.deepEqual(assistantMessages, ["Complete visible answer."]);
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect(
+    "exhausts all 5 auto-retry attempts when every attempt returns empty whitespace text",
+    () =>
+      Effect.gen(function* () {
+        let attempts = 0;
+        const agy = yield* openAgyHarness({
+          flavorOverrides: { autoRetryDelaysMs: [0, 0, 0, 0, 0] },
+          runtime: {
+            onPrompt: Effect.fn("emptyReplyExhaust.onPrompt")(function* (_p, _o, ctrl) {
+              attempts += 1;
+              yield* ctrl.emitSessionUpdate(u.thought(`Attempt ${attempts} thinking.`));
+              yield* ctrl.emitSessionUpdate(u.msg("\n"));
+              yield* ctrl.emitSessionUpdate(AGY_USAGE);
+              return END_TURN;
+            }),
+          },
+        });
+
+        const turn = yield* agy.thread.startTurn("diagnose the issue");
+        const terminal = yield* turn.awaitTerminal();
+        assert.equal(terminal.status, "completed");
+        assert.equal(attempts, 6);
+        const events = agy.harness.events();
+        const assistantMessages = events.flatMap((event) =>
+          event.type === "turn_item.updated" && event.turnItem.type === "assistant_message"
+            ? [event.turnItem.text]
+            : [],
+        );
+        assert.deepEqual(assistantMessages, []);
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect(
+    "scheduled task completes silently after one blank-reply follow-up under default 5-attempt auto-retry (both native BLANK_REPLY and observed empty reply, independent of prior transport retries)",
+    () =>
+      Effect.gen(function* () {
+        // Case 1: prior transport error consumes 1 auto-retry, then repeated native-log BLANK_REPLY
+        // must still prompt once for the blank reply and complete silently on the second blank reply.
+        let nativeAttempts = 0;
+        const agyNative = yield* openAgyHarness({
+          flavorOverrides: {
+            autoRetryDelaysMs: [0, 0, 0, 0, 0],
+            watchPromptOutcome: () =>
+              Effect.succeed(() =>
+                Effect.succeed({
+                  blankReply: true as const,
+                  failure: {
+                    class: "provider_error" as const,
+                    message: "Antigravity finished without a reply.",
+                    code: "BLANK_REPLY",
+                    retryable: true,
+                  },
+                  threadDisposition: "reusable" as const,
+                  resumeWith: "Finish replying.",
+                }),
+              ),
+          },
+          runtime: {
+            onPrompt: Effect.fn("scheduledNativeBlank.onPrompt")(function* (_p, _o, ctrl) {
+              nativeAttempts += 1;
+              if (nativeAttempts === 1) {
+                return yield* acpTransportError("transient socket reset");
+              }
+              yield* ctrl.emitSessionUpdate(AGY_USAGE);
+              return END_TURN;
+            }),
+          },
+        });
+        const nativeTurn = yield* agyNative.thread.startTurn("hourly check", {
+          scheduledTaskId: ScheduledTaskId.make("sched-native-blank"),
+        });
+        const nativeTerminal = yield* nativeTurn.awaitTerminal();
+        assert.equal(nativeTerminal.status, "completed");
+        // 1 failed transport attempt + 1 initial blank reply + 1 follow-up blank reply = 3 prompts total.
+        assert.equal(nativeAttempts, 3);
+
+        // Case 2: observed whitespace-only empty reply on scheduled task prompts once then completes silently.
+        let observedAttempts = 0;
+        const agyObserved = yield* openAgyHarness({
+          flavorOverrides: { autoRetryDelaysMs: [0, 0, 0, 0, 0] },
+          runtime: {
+            onPrompt: Effect.fn("scheduledObservedBlank.onPrompt")(function* (_p, _o, ctrl) {
+              observedAttempts += 1;
+              yield* ctrl.emitSessionUpdate(u.thought(`Scheduled check ${observedAttempts}.`));
+              yield* ctrl.emitSessionUpdate(u.msg("  \n"));
+              yield* ctrl.emitSessionUpdate(AGY_USAGE);
+              return END_TURN;
+            }),
+          },
+        });
+        const observedTurn = yield* agyObserved.thread.startTurn("hourly check", {
+          scheduledTaskId: ScheduledTaskId.make("sched-observed-blank"),
+        });
+        const observedTerminal = yield* observedTurn.awaitTerminal();
+        assert.equal(observedTerminal.status, "completed");
+        assert.equal(observedAttempts, 2);
+
+        // Case 3: blank-reply follow-up disconnects before enqueue (enqueued=false) must NOT
+        // mark blankReplyResumed prematurely; reconnect retries the original blank-reply follow-up
+        // prompt and completes silently only after the delivered follow-up returns blank.
+        const case3Prompts: Array<string> = [];
+        let case3Attempts = 0;
+        const agyPreEnqueueDisconnect = yield* openAgyHarness({
+          flavorOverrides: {
+            autoRetryDelaysMs: [0, 0, 0, 0, 0],
+            watchPromptOutcome: () =>
+              Effect.succeed(() =>
+                Effect.succeed({
+                  blankReply: true as const,
+                  failure: {
+                    class: "provider_error" as const,
+                    message: "Antigravity finished without a reply.",
+                    code: "BLANK_REPLY",
+                    retryable: true,
+                  },
+                  threadDisposition: "reusable" as const,
+                  resumeWith: "Finish replying.",
+                }),
+              ),
+          },
+          runtime: {
+            onPrompt: Effect.fn("scheduledBlankPreEnqueueFail.onPrompt")(function* (
+              payload,
+              promptOpts,
+              ctrl,
+            ) {
+              case3Attempts += 1;
+              const text = payload.prompt
+                .filter((b): b is Extract<typeof b, { type: "text" }> => b.type === "text")
+                .map((b) => b.text)
+                .join("\n");
+              case3Prompts.push(text);
+              if (case3Attempts === 2) {
+                if (promptOpts?.enqueued !== undefined) {
+                  yield* Deferred.succeed(promptOpts.enqueued, false);
+                }
+                return yield* acpTransportError("disconnected before enqueue");
+              }
+              yield* ctrl.emitSessionUpdate(AGY_USAGE);
+              return END_TURN;
+            }),
+          },
+        });
+        const preEnqueueTurn = yield* agyPreEnqueueDisconnect.thread.startTurn("hourly check", {
+          scheduledTaskId: ScheduledTaskId.make("sched-pre-enqueue-blank"),
+        });
+        const preEnqueueTerminal = yield* preEnqueueTurn.awaitTerminal();
+        assert.equal(preEnqueueTerminal.status, "completed");
+        assert.equal(case3Attempts, 3);
+        assert.ok(
+          case3Prompts[1]?.includes("Finish replying."),
+          `expected follow-up prompt on attempt 2, got: ${case3Prompts[1]}`,
+        );
+        assert.ok(
+          case3Prompts[2]?.includes("Finish replying."),
+          `expected original blank-reply follow-up prompt retried on attempt 3, got: ${case3Prompts[2]}`,
+        );
       }).pipe(Effect.provide(layerSession)),
   );
 });

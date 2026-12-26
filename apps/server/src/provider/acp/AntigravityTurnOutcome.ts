@@ -12,7 +12,11 @@ import * as Schema from "effect/Schema";
 import type * as EffectAcpSchema from "effect-acp/compat";
 
 import { antigravityPlannerStepReply } from "./AntigravityChildWork.ts";
-import { antigravityManagedPath, antigravityProfileRoot } from "./AntigravityProfilePaths.ts";
+import {
+  antigravityManagedPath,
+  antigravityManagedPathStatus,
+  antigravityProfileRoot,
+} from "./AntigravityProfilePaths.ts";
 
 // CORTEX_STEP_TYPE_USER_INPUT in the native trajectory.
 const USER_INPUT_STEP_TYPE = 14;
@@ -20,8 +24,20 @@ const USER_INPUT_STEP_TYPE = 14;
 const ERROR_STEP_TYPE = 17;
 // CORTEX_STEP_TYPE_PLANNER_RESPONSE: the model answered within this turn.
 const PLANNER_RESPONSE_STEP_TYPE = 15;
-// CORTEX_STEP_STATUS_DONE.
+// CORTEX_STEP_TYPE_CHECKPOINT: native auto-compaction checkpoint.
+const CHECKPOINT_STEP_TYPE = 23;
+// CORTEX_STEP_STATUS_* values in Antigravity's native trajectory database.
+const PENDING_STEP_STATUS = 1;
+const RUNNING_STEP_STATUS = 2;
 const DONE_STEP_STATUS = 3;
+const ERROR_STEP_STATUS = 7;
+const WAITING_STEP_STATUS = 8;
+const NATIVE_RETRY_ATTEMPT = /\bAPI error \(attempt \d+\):/i;
+const NATIVE_RETRY_BACKOFF = /\bretrying in\b/i;
+const EXECUTION_TERMINATED_ERROR = /\bAgent execution terminated due to error\b/i;
+const HTTP_STATUS_ERROR = /\bHTTP (\d{3})\b[^\n:]*:\s*(\P{Cc}+)/u;
+const PERMANENT_INVALID_ARGUMENT =
+  /(?:context[_ ]?length(?:_exceeded)?|token[_ ]?limit|too many tokens|maximum context|payload (?:size|too large)|thought_signature|invalid\s+`?signature`?|unknown\s+(?:model|field|tool)|invalid\s+(?:json|schema|parameter|tool))/i;
 // The harness error text leads the payload; a Go stack trace follows it.
 const MAX_ERROR_PAYLOAD_BYTES = 16_384;
 // Match AntigravityChildWork's per-step cap when inspecting a planner response for tool calls.
@@ -160,6 +176,25 @@ const lastStepIndex = (database: NodeSqlite.DatabaseSync) => {
   return typeof index === "number" ? index : -1;
 };
 
+const latestCompletedCheckpointIndex = (
+  database: NodeSqlite.DatabaseSync,
+): number | null | undefined => {
+  const columns = new Set(
+    database
+      .prepare("SELECT name FROM pragma_table_info('steps')")
+      .all()
+      .flatMap((column) => (typeof column.name === "string" ? [column.name] : [])),
+  );
+  if (!columns.has("idx") || !columns.has("step_type") || !columns.has("status")) {
+    return undefined;
+  }
+  const index = database
+    .prepare("SELECT max(idx) AS idx FROM steps WHERE step_type = ? AND status = ?")
+    .get(CHECKPOINT_STEP_TYPE, DONE_STEP_STATUS)?.idx;
+  if (index == null) return null;
+  return typeof index === "number" && Number.isSafeInteger(index) ? index : undefined;
+};
+
 // The final step is the current prompt's own; whether the model answered spans the whole turn.
 const lastStepAfter =
   (index: number, turnStartIndex: number, steered: boolean) =>
@@ -241,7 +276,46 @@ function resetAtFrom(text: string, now: DateTime.Utc | undefined): string | unde
 // Reorders STATUS_ERROR's groups to API_ERROR's: HTTP status, message, status name.
 function statusError(text: string) {
   const match = STATUS_ERROR.exec(text);
-  return match === null ? null : ([match[0], match[2], match[3], match[1]] as const);
+  if (match === null) return null;
+  // Protobuf field 2's length can be an uppercase ASCII byte, e.g. 0x4f before FAILED_PRECONDITION.
+  const includesLength =
+    text[match.index - 1] === "\u0012" &&
+    match[0].charCodeAt(0) === new TextEncoder().encode(match[0]).length - 1;
+  const status = includesLength ? match[1]!.slice(1) : match[1];
+  return [match[0], match[2], match[3], status] as const;
+}
+
+function httpStatusError(text: string) {
+  const match = HTTP_STATUS_ERROR.exec(text);
+  return match === null ? null : ([match[0], match[1], match[2], `HTTP_${match[1]}`] as const);
+}
+
+function stepErrorText(step: LastStep | undefined): string | undefined {
+  if (
+    step?.type === ERROR_STEP_TYPE ||
+    (step?.type === PLANNER_RESPONSE_STEP_TYPE && step.status === ERROR_STEP_STATUS)
+  ) {
+    return new TextDecoder().decode(step.payload ?? new Uint8Array());
+  }
+  return undefined;
+}
+
+function isStepInProgress(
+  step: LastStep | undefined,
+  errorText: string | undefined,
+  retired: boolean,
+): boolean {
+  if (
+    step?.status === PENDING_STEP_STATUS ||
+    step?.status === RUNNING_STEP_STATUS ||
+    step?.status === WAITING_STEP_STATUS
+  ) {
+    return true;
+  }
+  if (errorText === undefined || EXECUTION_TERMINATED_ERROR.test(errorText)) {
+    return false;
+  }
+  return NATIVE_RETRY_BACKOFF.test(errorText) || (retired && NATIVE_RETRY_ATTEMPT.test(errorText));
 }
 
 function balancedJsonObject(text: string, start: number): string | undefined {
@@ -311,16 +385,14 @@ function turnFailure(
       readonly failure: OrchestrationV2ProviderFailure;
       readonly threadDisposition: "reusable" | "broken";
       readonly resumeWith?: string;
+      readonly restartRuntime?: boolean;
     }
   | undefined {
-  const errorText =
-    step?.type === ERROR_STEP_TYPE
-      ? new TextDecoder().decode(step.payload ?? new Uint8Array())
-      : undefined;
+  const errorText = stepErrorText(step);
   // The agent maps only the SDK's QUOTA_EXHAUSTED stop reason to `refusal`.
   if (errorText === undefined && stopReason !== "refusal") return undefined;
   const text = errorText ?? "";
-  const apiError = API_ERROR.exec(text) ?? statusError(text);
+  const apiError = API_ERROR.exec(text) ?? statusError(text) ?? httpStatusError(text);
   const reusable = (failure: OrchestrationV2ProviderFailure) =>
     ({ failure, threadDisposition: "reusable" }) as const;
   if (stopReason === "refusal" || QUOTA_EXHAUSTED.test(text)) {
@@ -405,16 +477,37 @@ function turnFailure(
       threadDisposition: "broken",
     };
   }
+  const statusCode = Number(httpStatus);
   const rateLimited = httpStatus === "429" || status === "RESOURCE_EXHAUSTED";
+  const authOrPermissionFailed =
+    httpStatus === "401" ||
+    httpStatus === "403" ||
+    status === "UNAUTHENTICATED" ||
+    status === "PERMISSION_DENIED";
   // A 404 before the model answered is an unknown or unentitled model; after, a transient edge error.
   const transientNotFound = httpStatus === "404" && step?.reachedModel === true;
+  // A transient egress change can leave agy's HTTP/2 pool on the wrong route even on the first call.
+  const locationError = httpStatus === "400" && /^User location is not supported\b/i.test(message!);
+  const isBadRequest = httpStatus === "400" || status === "INVALID_ARGUMENT";
+  const transientBadRequest =
+    locationError ||
+    (isBadRequest && step?.reachedModel === true && !PERMANENT_INVALID_ARGUMENT.test(text));
+  const permanentBadRequest = isBadRequest && !transientBadRequest;
   const failure = makeProviderFailure({
-    class: rateLimited ? "usage_limit" : "provider_error",
+    class: rateLimited
+      ? "usage_limit"
+      : authOrPermissionFailed
+        ? "permission_error"
+        : "provider_error",
     message: message!.trim(),
     code: status ?? null,
-    retryable: rateLimited || transientNotFound || Number(httpStatus) >= 500,
+    retryable:
+      !authOrPermissionFailed &&
+      !permanentBadRequest &&
+      (rateLimited || transientNotFound || transientBadRequest || statusCode >= 500),
     resetAt: resetAtFrom(text, now) ?? null,
   });
+  if (locationError) return { ...reusable(failure), restartRuntime: true };
   return transientNotFound
     ? { failure, threadDisposition: "reusable", resumeWith: "continue" }
     : reusable(failure);
@@ -437,10 +530,54 @@ const BLANK_REPLY = {
 
 const conversationSegments = ["antigravity-acp", "conversations"];
 
+/**
+ * Reads the latest completed native compaction checkpoint (`CORTEX_STEP_TYPE_CHECKPOINT`,
+ * `DONE`) from this session's own unlinked database, scoped by DB file identity (`dev`/`ino`).
+ * Returns a version token when a completed checkpoint exists, `null` when the managed path is
+ * valid and has no completed checkpoint yet, or `undefined` when unreadable or untrusted.
+ */
+export const readAntigravityContextVersion = Effect.fn("AntigravityTurnOutcome.contextVersion")(
+  function* (profileDirectory: string, sessionId: string) {
+    if (!NATIVE_SESSION_ID.test(sessionId)) return undefined;
+    const segments = [...conversationSegments, `${sessionId}.db`];
+    const resolved = yield* Effect.tryPromise({
+      try: async () => {
+        const root = await antigravityProfileRoot(profileDirectory);
+        if (root === undefined) return { _tag: "untrusted" } as const;
+        const status = await antigravityManagedPathStatus(root, segments, "file");
+        return status._tag === "present"
+          ? ({
+              _tag: "file",
+              root,
+              path: status.path,
+              dev: status.info.dev,
+              ino: status.info.ino,
+            } as const)
+          : status;
+      },
+      catch: sessionLogError,
+    }).pipe(Effect.orElseSucceed(() => ({ _tag: "untrusted" }) as const));
+    if (resolved._tag === "untrusted") return undefined;
+    if (resolved._tag === "missing") return null;
+    const checkpointIndex = yield* readSteps(resolved.path, latestCompletedCheckpointIndex).pipe(
+      Effect.orElseSucceed(() => undefined),
+    );
+    if (checkpointIndex === undefined) return undefined;
+    const after = yield* Effect.tryPromise({
+      try: () => antigravityManagedPath(resolved.root, segments, "file"),
+      catch: sessionLogError,
+    }).pipe(Effect.orElseSucceed(() => undefined));
+    if (after === undefined || after.info.dev !== resolved.dev || after.info.ino !== resolved.ino) {
+      return undefined;
+    }
+    return checkpointIndex === null ? null : `${resolved.dev}:${resolved.ino}:${checkpointIndex}`;
+  },
+);
+
 type PromptOutcomeCheck = (
   result: EffectAcpSchema.PromptResponse,
   options?: { readonly retired?: boolean },
-) => Effect.Effect<ReturnType<typeof turnFailure> | typeof BLANK_REPLY | "completed">;
+) => Effect.Effect<ReturnType<typeof turnFailure> | typeof BLANK_REPLY | "completed" | "in_progress">;
 
 interface PromptBaseline {
   readonly root: string;
@@ -540,6 +677,10 @@ export const watchAntigravityPromptOutcome = Effect.fn("AntigravityTurnOutcome.w
       : undefined;
     // A retired prompt's check runs long after the error, so a relative delay has no anchor.
     const retired = options?.retired === true;
+    // Protect active native execution or native 503/EOF retry backoff from premature settle/kill.
+    if (isStepInProgress(step, stepErrorText(step), retired)) {
+      return "in_progress" as const;
+    }
     const now = retired ? undefined : yield* DateTime.now;
     const failure = turnFailure(result.stopReason, step, now);
     if (failure !== undefined) return failure;

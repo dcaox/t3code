@@ -67,6 +67,7 @@ export interface FakeAcpRuntimeOptions {
     promptOptions:
       | {
           readonly dispatched?: Deferred.Deferred<void>;
+          readonly enqueued?: Deferred.Deferred<boolean>;
           readonly released?: Deferred.Deferred<void>;
         }
       | undefined,
@@ -563,6 +564,7 @@ export const makeFakeAcpRuntime = Effect.fn("AcpTesting.makeFakeAcpRuntime")(fun
       payload: Omit<EffectAcpSchema.PromptRequest, "sessionId">,
       promptOptions?: {
         readonly dispatched?: Deferred.Deferred<void>;
+        readonly enqueued?: Deferred.Deferred<boolean>;
         readonly released?: Deferred.Deferred<void>;
       },
     ) {

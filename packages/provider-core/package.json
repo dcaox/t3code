@@ -6,6 +6,7 @@
     "./client": "./src/client.ts",
     "./modelShortName": "./src/modelShortName.ts",
     "./server/adapterDriver": "./src/server/adapterDriver.ts",
+    "./server/appContextDelivery": "./src/server/appContextDelivery.ts",
     "./server/attachmentPrompt": "./src/server/attachmentPrompt.ts",
     "./server/promptSuggestion": "./src/server/promptSuggestion.ts",
     "./server/compatibility": "./src/server/compatibility.ts",
@@ -52,6 +53,9 @@
     "./server/threadTitleContext": "./src/server/threadTitleContext.ts",
     "./server/usage": "./src/server/usage.ts",
     "./server/usageLimits": "./src/server/usageLimits.ts"
+  },
+  "scripts": {
+    "test": "vp test run --config ../../vite.config.ts --dir ."
   },
   "dependencies": {
     "@t3tools/contracts": "workspace:*",

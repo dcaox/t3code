@@ -16,6 +16,47 @@ const EDIT_TEXT_BUDGET = 256 * 1024;
 export const ANTIGRAVITY_EDIT_DIFF_OMITTED = Symbol("AntigravityEditDiffOmitted");
 const SNIPPET_LABEL = " snippet, line unknown";
 
+/**
+ * Computes a compact unified patch from full-file `oldText`/`newText` before payload bounding
+ * truncates large files and destroys line-accurate diffing.
+ */
+export function antigravityFullFileDiffPatch(input: {
+  readonly path: string;
+  readonly oldText: string | null | undefined;
+  readonly newText: string;
+  readonly maxPatchChars: number;
+}): string | typeof ANTIGRAVITY_EDIT_DIFF_OMITTED | undefined {
+  const oldText = typeof input.oldText === "string" ? input.oldText : undefined;
+  const totalLength = (oldText?.length ?? 0) + input.newText.length;
+  if (totalLength > PRE_EDIT_FILE_LIMIT * 2) {
+    return ANTIGRAVITY_EDIT_DIFF_OMITTED;
+  }
+  const structured = structuredPatch(
+    oldText === undefined ? "/dev/null" : input.path,
+    input.path,
+    oldText ?? "",
+    input.newText,
+    undefined,
+    undefined,
+    {
+      context: 3,
+      maxEditLength: oldText && input.newText ? EDIT_DIFF_BUDGET : Number.POSITIVE_INFINITY,
+    },
+  );
+  if (structured === undefined) {
+    return ANTIGRAVITY_EDIT_DIFF_OMITTED;
+  }
+  if (structured.hunks.length === 0) {
+    return undefined;
+  }
+  const body = formatPatch(structured, FILE_HEADERS_ONLY);
+  const text =
+    oldText === undefined
+      ? `diff --git ${JSON.stringify(`a/${input.path}`)} ${JSON.stringify(`b/${input.path}`)}\nnew file mode 100644\n${body}`
+      : body;
+  return text.length > input.maxPatchChars ? ANTIGRAVITY_EDIT_DIFF_OMITTED : text;
+}
+
 /** True when no chunk could be placed; a patch never mixes placed and unplaced chunks. */
 export function isAntigravitySnippetPatch(patch: string): boolean {
   return /^@@ .* @@.*$/m.exec(patch)?.[0].endsWith(SNIPPET_LABEL) === true;

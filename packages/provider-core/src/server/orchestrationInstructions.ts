@@ -1,4 +1,5 @@
 import type { ProviderInteractionMode } from "@t3tools/contracts/providerPolicy";
+import { SLASH_COMMAND_PATTERN } from "@t3tools/shared/model";
 import type { McpToolExposureMode } from "./mcpSession.ts";
 import { AGENT_FEEDBACK_INSTRUCTIONS } from "./runtimeInstructions.ts";
 
@@ -32,7 +33,11 @@ Ordinary coding tasks need no T3 tools.
       : `Use \`delegate_task\` for subagents, including when the child uses your provider and model. Set \`isolation:"worktree"\` for a separate checkout.`
   } Workflow only when asked.
 - Call \`orchestrator_capabilities\` once per thread, before the first \`delegate_task\`. Again only after an error or a user-named provider change. Settings go in \`target.options\`. Provider or model unavailable: say so. Never switch unasked or fall back to native tools, Workflow or CLIs. Never make a child's checkout in the shell or in \`task\`.
-- Reviews and re-checks: a new \`delegate_task\` by default, with original brief, prior findings and objections.
+- ${
+    typeof process !== "undefined" && process.env.T3CODE_DECISION_PILOT === "1"
+      ? "For the same review scope, send the changes and original finding to the existing reviewer with t3_thread_send. Start a fresh delegate_task for independent challenges or a changed scope. Preserve the reviewer's exact scope and unresolved objections."
+      : "Reviews and re-checks: a new `delegate_task` by default, with original brief, prior findings and objections."
+  }
 - User wants to keep working with a reviewer: \`t3_thread_send\` to the delegate's thread even after it ends. Native: the provider's follow-up tool, if any.
 - Give reviewers in separate worktrees a reachable commit or patch. Remote review of unpushed work: paste the complete local \`git diff --binary\` against their base into the task or follow-up, plus new files and uncommitted edits.
 - Fix small findings yourself. Asked for fewer delegates or none: \`task_cancel\` the extras, no replacements.
@@ -133,12 +138,55 @@ export function t3AcpInstructions(state: T3AcpInstructionState): string {
   ].join("\n\n");
 }
 
+/** Static T3 ACP sections suitable for native session system-prompt append (e.g. Antigravity). */
+export function t3AcpSessionStaticInstructions(input: {
+  readonly hasT3Mcp: boolean;
+  readonly toolExposure?: McpToolExposureMode | undefined;
+}): string {
+  if (!input.hasT3Mcp) return "";
+  return [
+    T3_CODE_ORCHESTRATION_INSTRUCTIONS.trim(),
+    ...(input.toolExposure === "deferred-proxy" ? [T3_CODE_ACP_DEFERRED_PROXY_INSTRUCTIONS] : []),
+    T3_CODE_ACP_MCP_FALLBACK_INSTRUCTIONS,
+  ].join("\n\n");
+}
+
 /** ACP lacks system/developer fields; inject context on first prompt and tool/mode changes. */
 export function t3AcpPromptWithInstructions(input: {
   readonly prompt: string;
   readonly state: T3AcpInstructionState;
   readonly previousState?: T3AcpInstructionState;
+  /** True only when this session's native system prompt actually carried static T3 MCP instructions. */
+  readonly sessionCarriedStaticT3Mcp?: boolean;
 }): string {
+  // Native slash commands must remain at the start of the prompt.
+  if (SLASH_COMMAND_PATTERN.test(input.prompt.trimStart())) return input.prompt;
+  const staticMcpCovered =
+    input.sessionCarriedStaticT3Mcp === true && input.state.hasT3Mcp === true;
+  if (staticMcpCovered) {
+    const modeNeeded =
+      input.previousState === undefined ||
+      input.previousState.interactionMode !== input.state.interactionMode;
+    const deviceNeeded =
+      input.state.hasDeviceTools &&
+      (input.previousState === undefined || !input.previousState.hasDeviceTools);
+    const browserNeeded =
+      input.state.hasBrowserTools &&
+      (input.previousState === undefined || !input.previousState.hasBrowserTools);
+    const dynamicSections = [
+      ...(modeNeeded
+        ? [
+            input.state.interactionMode === "plan"
+              ? T3_CODE_ACP_PLAN_MODE_INSTRUCTIONS
+              : T3_CODE_ACP_DEFAULT_MODE_INSTRUCTIONS,
+          ]
+        : []),
+      ...(browserNeeded ? [T3_CODE_BROWSER_TOOL_INSTRUCTIONS.trim()] : []),
+      ...(deviceNeeded ? [T3_CODE_DEVICE_TOOL_INSTRUCTIONS] : []),
+    ];
+    if (dynamicSections.length === 0) return input.prompt;
+    return `<t3_code_instructions>\n${dynamicSections.join("\n\n")}\n</t3_code_instructions>\n\n<user_request>\n${input.prompt}\n</user_request>`;
+  }
   if (
     input.previousState?.interactionMode === input.state.interactionMode &&
     input.previousState.hasT3Mcp === input.state.hasT3Mcp &&

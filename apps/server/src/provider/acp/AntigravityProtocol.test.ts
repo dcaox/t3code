@@ -699,6 +699,95 @@ describe("Antigravity tool results", () => {
     }
   });
 
+  it("compacts oversized full-file edit_file and write_file diffs before text truncation", () => {
+    const path = "/workspace/large.md";
+    const lines = Array.from({ length: 400 }, (_, i) =>
+      `line ${String(i + 1).padStart(3, "0")}: ${"x".repeat(100)}`,
+    );
+    const oldText = `${lines.join("\n")}\n`;
+    expect(oldText.length).toBeGreaterThan(40_000);
+    const editedLines = [...lines];
+    editedLines[10] = "line 011: UPDATED FIRST HUNK";
+    editedLines[350] = "line 351: UPDATED SECOND HUNK";
+    const newText = `${editedLines.join("\n")}\n`;
+
+    const editEvent = parseToolUpdate({
+      sessionId: "session-1",
+      update: {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "edit-large-1",
+        kind: "edit",
+        status: "completed",
+        title: "Running edit_file",
+        locations: [{ path }],
+        rawInput: {
+          Path: path,
+          Edits: [
+            { Target: lines[10], Replacement: editedLines[10] },
+            { Target: lines[350], Replacement: editedLines[350] },
+          ],
+        },
+        content: [{ type: "diff", path, oldText, newText }],
+      },
+    });
+    const normalizedEdit = normalizeAntigravityToolCall(editEvent.toolCall);
+    expect(normalizedEdit.data.content).toMatchObject([
+      { type: "diff", changes: [{ path, operation: "modify" }] },
+    ]);
+    const editPatch = acpToolCallDiffPatch(normalizedEdit.data.content);
+    expect(editPatch).toContain("@@ -8,7 +8,7 @@");
+    expect(editPatch).toContain("-line 011:");
+    expect(editPatch).toContain("+line 011: UPDATED FIRST HUNK");
+    expect(editPatch).toContain("@@ -348,7 +348,7 @@");
+    expect(editPatch).toContain("+line 351: UPDATED SECOND HUNK");
+
+    // Newly created file > 8,000 chars but <= 32,000 chars keeps full add patch.
+    const createPath = "/workspace/created.md";
+    const createdText = Array.from({ length: 120 }, (_, i) => `row ${i + 1}: ${"y".repeat(80)}`).join("\n");
+    expect(createdText.length).toBeGreaterThan(10_000);
+    const createEvent = parseToolUpdate({
+      sessionId: "session-1",
+      update: {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "write-large-1",
+        kind: "edit",
+        status: "completed",
+        title: "Running write_file",
+        locations: [{ path: createPath }],
+        rawInput: { Path: createPath, Content: createdText },
+        content: [{ type: "diff", path: createPath, newText: createdText }],
+      },
+    });
+    const normalizedCreate = normalizeAntigravityToolCall(createEvent.toolCall);
+    expect(normalizedCreate.data.content).toMatchObject([
+      { type: "diff", changes: [{ path: createPath, operation: "add" }] },
+    ]);
+    const createPatch = acpToolCallDiffPatch(normalizedCreate.data.content);
+    expect(createPatch).toContain("new file mode 100644");
+    expect(createPatch).toContain("+row 1:");
+
+    // Truly giant rewrite whose resulting patch exceeds budget is still omitted safely.
+    const giantNew = Array.from({ length: 500 }, (_, i) => `rewritten ${i}: ${"z".repeat(100)}`).join("\n");
+    const giantEvent = parseToolUpdate({
+      sessionId: "session-1",
+      update: {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "edit-giant-1",
+        kind: "edit",
+        status: "completed",
+        title: "Running edit_file",
+        locations: [{ path }],
+        rawInput: { Path: path },
+        content: [{ type: "diff", path, oldText, newText: giantNew }],
+      },
+    });
+    const normalizedGiant = normalizeAntigravityToolCall(giantEvent.toolCall);
+    expect(normalizedGiant.data.content).toMatchObject([
+      { type: "diff", changes: [{ path, operation: "modify" }], patch: { format: "omitted" } },
+    ]);
+    expect(acpToolCallDiffPatch(normalizedGiant.data.content)).toBeUndefined();
+  });
+
   it.each([{ command: "pwd", cwd: "/one" }])(
     "handles native command input aliases: %j",
     (rawInput) => {
