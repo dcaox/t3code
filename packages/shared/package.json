@@ -15,6 +15,7 @@
     "./authScopeOptions": "./src/authScopeOptions.ts",
     "./orchestrationV2ThreadError": "./src/orchestrationV2ThreadError.ts",
     "./delimitedPreview": "./src/delimitedPreview.ts",
+    "./perfetto": "./src/perfetto.ts",
     "./rtf": "./src/rtf.ts",
     "./rtfFormField": "./src/rtfFormField.ts",
     "./socketFrameParts": "./src/socketFrameParts.ts",
@@ -218,6 +219,9 @@
     "./assistantInsights": "./src/assistantInsights.ts",
     "./hostRequest": "./src/hostRequest.ts",
     "./turnFoldReplies": "./src/turnFoldReplies.ts"
+  },
+  "scripts": {
+    "test": "vp test run --config ../../vite.config.ts --dir ."
   },
   "dependencies": {
     "@noble/curves": "catalog:",
