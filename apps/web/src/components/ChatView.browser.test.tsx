@@ -38,9 +38,10 @@ import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 import * as Effect from "effect/Effect";
 import * as Stream from "effect/Stream";
-import { expect, it, vi } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 import { cdp, page, userEvent } from "vite-plus/test/browser";
 
+import appCss from "~/index.css?inline";
 // The route loads ChatView lazily, and its first transform (React Compiler over ~4k lines)
 // takes 6-11s; importing it here keeps that out of the test's timeout.
 import "~/components/ChatView";
@@ -48,6 +49,7 @@ import { deriveTimelineWorking } from "~/components/ChatView.logic";
 import { environmentCatalog } from "~/connection/catalog";
 import { __setClientSettingsForTests } from "~/hooks/useSettings";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
+import { assetEnvironment } from "~/state/assets";
 import { environmentThreadDetails } from "~/state/threads";
 import {
   composerFileNeedsReattach,
@@ -1794,4 +1796,788 @@ it("opening the sidebar sheet with its shortcut closes the composer model picker
     expect(document.querySelector('[data-mobile="true"][data-open]')).not.toBeNull(),
   );
   await expect.element(search).not.toBeInTheDocument();
+});
+
+describe("right panel HTML keep-alive", () => {
+  interface HtmlFrameStateReply {
+    readonly id: string;
+    readonly version: string;
+    readonly title: string;
+    readonly viewText: string;
+    readonly page: string;
+    readonly slider: string;
+    readonly expanded: boolean;
+    readonly scrollY: number;
+  }
+
+  function buildInteractiveHtmlUrl(id: string, version = "v1") {
+    const html = `<!doctype html>
+<html>
+<head><style>body { margin: 0; font-family: sans-serif; } .spacer { height: 2000px; }</style></head>
+<body>
+  <h1 id="title">${id} (${version})</h1>
+  <div id="view">Home</div>
+  <button id="go-subpage" type="button">Go to Subpage 2</button>
+  <details id="accordion"><summary>Toggle details</summary><p>Expanded body</p></details>
+  <input id="slider" type="range" min="0" max="100" value="10" aria-label="Level" />
+  <div class="spacer"></div>
+  <script>
+    let currentPage = "Home";
+    parent.postMessage({ type: "html-keepalive-boot", id: ${JSON.stringify(id)}, version: ${JSON.stringify(version)} }, "*");
+    document.getElementById("go-subpage").addEventListener("click", () => {
+      currentPage = "Subpage 2";
+      document.getElementById("view").textContent = currentPage;
+    });
+    window.addEventListener("message", (event) => {
+      if (event.data?.type === "set-controls") {
+        document.getElementById("slider").value = String(event.data.slider);
+        document.getElementById("accordion").open = Boolean(event.data.expanded);
+        window.scrollTo(0, Number(event.data.scrollY));
+        parent.postMessage({ type: "html-keepalive-controls-set", id: ${JSON.stringify(id)} }, "*");
+      }
+      if (event.data === "report-state") {
+        parent.postMessage({
+          type: "html-keepalive-state",
+          id: ${JSON.stringify(id)},
+          version: ${JSON.stringify(version)},
+          title: document.getElementById("title").textContent,
+          viewText: document.getElementById("view").textContent,
+          page: currentPage,
+          slider: document.getElementById("slider").value,
+          expanded: document.getElementById("accordion").open,
+          scrollY: window.scrollY,
+        }, "*");
+      }
+    });
+  </script>
+</body>
+</html>`;
+    // Trailing `#` keeps `?file-revision=...` query suffixes in the fragment instead of the HTML body.
+    return `data:text/html;charset=utf-8,${encodeURIComponent(html)}#`;
+  }
+
+  function setupHtmlKeepAliveHarness(threadIds: ReadonlyArray<ThreadId>) {
+    const prevExplorer = localStorage.getItem("t3code.fileExplorerOpen");
+    localStorage.setItem("t3code.fileExplorerOpen", "false");
+    const assetsBySuffix = new Map<string, { url: string; fileRevision?: string }>();
+    const assetsByAttachmentId = new Map<string, string>();
+    const assetRequests: Array<{ threadId?: string; path?: string; attachmentId?: string }> = [];
+    const boots: Array<{ id: string; version: string }> = [];
+    const states: HtmlFrameStateReply[] = [];
+    const controlsAck = new Set<string>();
+    const onMessage = (event: MessageEvent) => {
+      if (event.data?.type === "html-keepalive-boot") {
+        boots.push({ id: event.data.id, version: event.data.version });
+      } else if (event.data?.type === "html-keepalive-state") {
+        states.push(event.data as HtmlFrameStateReply);
+      } else if (event.data?.type === "html-keepalive-controls-set") {
+        controlsAck.add(event.data.id);
+      }
+    };
+    window.addEventListener("message", onMessage);
+
+    const assetsRpc = answerRpc(
+      WS_METHODS.assetsCreateUrl,
+      (input: {
+        resource: { _tag: string; threadId?: string; path?: string; attachmentId?: string };
+      }) => {
+        assetRequests.push({
+          ...(input.resource.threadId !== undefined ? { threadId: input.resource.threadId } : {}),
+          ...(input.resource.path !== undefined ? { path: input.resource.path } : {}),
+          ...(input.resource.attachmentId !== undefined
+            ? { attachmentId: input.resource.attachmentId }
+            : {}),
+        });
+        if (input.resource._tag === "attachment" && input.resource.attachmentId) {
+          const url = assetsByAttachmentId.get(input.resource.attachmentId);
+          if (url) {
+            return Effect.succeed({ relativeUrl: url, expiresAt: Number.MAX_SAFE_INTEGER });
+          }
+        }
+        const path = input.resource.path ?? "";
+        for (const [suffix, entry] of assetsBySuffix) {
+          if (path.endsWith(suffix)) {
+            return Effect.succeed({
+              relativeUrl: entry.url,
+              expiresAt: Number.MAX_SAFE_INTEGER,
+              ...(entry.fileRevision !== undefined ? { fileRevision: entry.fileRevision } : {}),
+            });
+          }
+        }
+        return Effect.succeed({
+          relativeUrl: "data:text/html,fallback#",
+          expiresAt: Number.MAX_SAFE_INTEGER,
+          fileRevision: "fallback",
+        });
+      },
+    );
+
+    const readFileRpc = answerRpc(WS_METHODS.projectsReadFile, (input: { relativePath: string }) =>
+      Effect.succeed({
+        relativePath: input.relativePath,
+        contents: `// ${input.relativePath}\n`,
+        byteLength: input.relativePath.length + 4,
+        truncated: false,
+        exists: true,
+      }),
+    );
+
+    const readFrameState = async (iframe: HTMLIFrameElement, expectedId: string) => {
+      const start = states.length;
+      iframe.contentWindow!.postMessage("report-state", "*");
+      return vi.waitFor(() => {
+        const reply = states.slice(start).find((entry) => entry.id === expectedId);
+        expect(reply).toBeDefined();
+        return reply!;
+      });
+    };
+
+    const style = document.createElement("style");
+    style.textContent = appCss;
+    document.head.append(style);
+
+    return {
+      boots,
+      controlsAck,
+      assetRequests,
+      readFrameState,
+      registerFile(suffix: string, id: string, version = "v1", fileRevision = "rev-1") {
+        assetsBySuffix.set(suffix, { url: buildInteractiveHtmlUrl(id, version), fileRevision });
+      },
+      registerAttachment(attachmentId: string, id: string, version = "v1") {
+        assetsByAttachmentId.set(attachmentId, buildInteractiveHtmlUrl(id, version));
+      },
+      [Symbol.dispose]() {
+        style.remove();
+        window.removeEventListener("message", onMessage);
+        assetsRpc[Symbol.dispose]();
+        readFileRpc[Symbol.dispose]();
+        for (const threadId of threadIds) {
+          useRightPanelStore.getState().removeThread(scopeThreadRef(ENVIRONMENT_ID, threadId));
+        }
+        if (prevExplorer === null) localStorage.removeItem("t3code.fileExplorerOpen");
+        else localStorage.setItem("t3code.fileExplorerOpen", prevExplorer);
+      },
+    };
+  }
+
+  it("preserves live HTML iframe state across thread switches (closed panel, empty launcher, different project/worktree, new draft, cold-loading thread, other HTML) without reloading", async () => {
+    const viewport = { width: window.innerWidth, height: window.innerHeight };
+    await using _viewport = {
+      [Symbol.asyncDispose]: () => page.viewport(viewport.width, viewport.height),
+    };
+    await page.viewport(1400, 900);
+
+    const otherProjectId = ProjectId.make("project-other-worktree");
+    const threadA = threadWithHistory("html-ka-a", 1);
+    const threadB = {
+      ...threadWithHistory("html-ka-b", 1),
+      projectId: otherProjectId,
+      worktreePath: "/tmp/other-worktree",
+    };
+    const threadC = threadWithHistory("html-ka-c", 1);
+    const threadD = threadWithHistory("html-ka-d", 1);
+    const draftId = DraftId.make("draft-html-ka-visit");
+    const draftThreadId = ThreadId.make("thread-draft-html-ka-visit");
+    useComposerDraftStore
+      .getState()
+      .setProjectDraftThreadId(scopeProjectRef(ENVIRONMENT_ID, PROJECT_ID), draftId, {
+        threadId: draftThreadId,
+      });
+    using _cleanupDraft = {
+      [Symbol.dispose]: () => {
+        const store = useComposerDraftStore.getState();
+        store.clearProjectDraftThreadId(scopeProjectRef(ENVIRONMENT_ID, PROJECT_ID));
+        store.clearDraftThread(draftId);
+      },
+    };
+    using _environment = installFakeEnvironment([threadA, threadB, threadC, threadD], {
+      extraProjects: [{ id: otherProjectId, title: "other-project" }],
+    });
+    using harness = setupHtmlKeepAliveHarness([threadA.id, threadB.id, threadC.id, threadD.id]);
+    harness.registerFile("/report.html", "alpha-report");
+    harness.registerFile("/other.html", "delta-other");
+
+    const refA = scopeThreadRef(ENVIRONMENT_ID, threadA.id);
+    const refC = scopeThreadRef(ENVIRONMENT_ID, threadC.id);
+    const refD = scopeThreadRef(ENVIRONMENT_ID, threadD.id);
+
+    await using app = await openApp(`/${ENVIRONMENT_ID}/${threadA.id}`);
+    await expect.element(page.getByText(`Answer 0 for ${threadA.id}.`)).toBeVisible();
+
+    await act(() => {
+      const store = useRightPanelStore.getState();
+      store.openFile(refA, "report.html");
+      // Thread C has the right panel open on the empty launcher (activeSurfaceId = null).
+      store.show(refC);
+      store.openFile(refD, "other.html");
+    });
+
+    await vi.waitFor(() =>
+      expect(harness.boots.filter((boot) => boot.id === "alpha-report")).toHaveLength(1),
+    );
+    const iframeA = document.querySelector<HTMLIFrameElement>('iframe[title="report.html"]')!;
+    expect(iframeA).not.toBeNull();
+    // Security boundary: sandbox never grants allow-same-origin.
+    expect(iframeA.getAttribute("sandbox")).toBe(
+      "allow-scripts allow-forms allow-popups allow-downloads",
+    );
+    expect(iframeA.getAttribute("sandbox")).not.toContain("allow-same-origin");
+
+    await page
+      .frameLocator(page.getByTitle("report.html"))
+      .getByRole("button", { name: "Go to Subpage 2" })
+      .click();
+    iframeA.contentWindow!.postMessage(
+      { type: "set-controls", slider: 75, expanded: true, scrollY: 600 },
+      "*",
+    );
+    await vi.waitFor(() => expect(harness.controlsAck.has("alpha-report")).toBe(true));
+
+    // 1. Navigate to Thread B (different project/worktree, right panel CLOSED).
+    await app.router.navigate({ to: `/${ENVIRONMENT_ID}/${threadB.id}` });
+    await expect.element(page.getByText(`Answer 0 for ${threadB.id}.`)).toBeVisible();
+    expect(document.querySelector('iframe[title="report.html"]')).toBe(iframeA);
+
+    // 2. Navigate to a New Draft route (unmounts server ChatView!).
+    await app.router.navigate({ to: "/draft/$draftId", params: { draftId } });
+    await expect.element(page.getByTestId("composer-editor")).toBeVisible();
+    expect(document.querySelector('iframe[title="report.html"]')).toBe(iframeA);
+
+    // 3. Navigate to a cold-loading unlisted server thread route (temporarily removes ChatView!).
+    await app.router.navigate({ to: `/${ENVIRONMENT_ID}/thread-cold-unlisted-ka` });
+    expect(document.querySelector('iframe[title="report.html"]')).toBe(iframeA);
+
+    // 4. Navigate to Thread C (right panel OPEN on empty launcher).
+    await app.router.navigate({ to: `/${ENVIRONMENT_ID}/${threadC.id}` });
+    await expect.element(page.getByText("Open a surface")).toBeVisible();
+    expect(document.querySelector('iframe[title="report.html"]')).toBe(iframeA);
+
+    // 5. Navigate to Thread D (another HTML preview open concurrently).
+    await app.router.navigate({ to: `/${ENVIRONMENT_ID}/${threadD.id}` });
+    await vi.waitFor(() =>
+      expect(harness.boots.filter((boot) => boot.id === "delta-other")).toHaveLength(1),
+    );
+    expect(document.querySelector('iframe[title="report.html"]')).toBe(iframeA);
+
+    // 6. Navigate back to Thread A: exact same iframe DOM node, zero reload, full JS/DOM state intact.
+    await app.router.navigate({ to: `/${ENVIRONMENT_ID}/${threadA.id}` });
+    await expect.element(page.getByText(`Answer 0 for ${threadA.id}.`)).toBeVisible();
+    expect(document.querySelector('iframe[title="report.html"]')).toBe(iframeA);
+    expect(harness.boots.filter((boot) => boot.id === "alpha-report")).toHaveLength(1);
+    expect(await harness.readFrameState(iframeA, "alpha-report")).toMatchObject({
+      id: "alpha-report",
+      page: "Subpage 2",
+      viewText: "Subpage 2",
+      slider: "75",
+      expanded: true,
+      scrollY: 600,
+    });
+
+    // Closing both open HTML tabs immediately unmounts their iframes.
+    await act(() => {
+      const store = useRightPanelStore.getState();
+      store.closeSurface(refD, "file:other.html");
+      store.closeSurface(refA, "file:report.html");
+    });
+    await vi.waitFor(() => expect(document.querySelectorAll("iframe")).toHaveLength(0));
+    await vi.waitFor(() =>
+      expect(document.querySelector('[data-preview-panel-mode="inline"]')).toBeNull(),
+    );
+  });
+
+  it("preserves workspace HTML and HTML attachments across same-thread tab switches without reloading", async () => {
+    const viewport = { width: window.innerWidth, height: window.innerHeight };
+    await using _viewport = {
+      [Symbol.asyncDispose]: () => page.viewport(viewport.width, viewport.height),
+    };
+    await page.viewport(1400, 900);
+
+    const thread = threadWithHistory("html-ka-same", 1);
+    const ref = scopeThreadRef(ENVIRONMENT_ID, thread.id);
+    using _environment = installFakeEnvironment([thread]);
+    using harness = setupHtmlKeepAliveHarness([thread.id]);
+    harness.registerFile("/guide.htm", "ws-guide");
+    harness.registerAttachment("att-html-1", "att-widget");
+
+    await using _app = await openApp(`/${ENVIRONMENT_ID}/${thread.id}`);
+    await expect.element(page.getByText(`Answer 0 for ${thread.id}.`)).toBeVisible();
+
+    await act(() => {
+      const store = useRightPanelStore.getState();
+      store.openFile(ref, "guide.htm");
+      store.openAttachment(ref, {
+        type: "file",
+        id: "att-html-1",
+        name: "widget.html",
+        mimeType: "text/html",
+        sizeBytes: 128,
+      });
+      store.openFile(ref, "src/index.ts");
+      store.open(ref, "diff");
+      store.activateSurface(ref, "file:guide.htm");
+    });
+
+    await vi.waitFor(() =>
+      expect(harness.boots.filter((boot) => boot.id === "ws-guide")).toHaveLength(1),
+    );
+    const wsIframe = document.querySelector<HTMLIFrameElement>('iframe[title="guide.htm"]')!;
+    await page
+      .frameLocator(page.getByTitle("guide.htm"))
+      .getByRole("button", { name: "Go to Subpage 2" })
+      .click();
+
+    await act(() => useRightPanelStore.getState().activateSurface(ref, "attachment:att-html-1"));
+    await vi.waitFor(() =>
+      expect(harness.boots.filter((boot) => boot.id === "att-widget")).toHaveLength(1),
+    );
+    // Only the kept host authorizes the attachment URL (no duplicate request from AttachmentFilePreview).
+    expect(
+      harness.assetRequests.filter((request) => request.attachmentId === "att-html-1"),
+    ).toEqual([expect.objectContaining({ attachmentId: "att-html-1" })]);
+    const attIframe = document.querySelector<HTMLIFrameElement>('iframe[title="widget.html"]')!;
+    await page
+      .frameLocator(page.getByTitle("widget.html"))
+      .getByRole("button", { name: "Go to Subpage 2" })
+      .click();
+
+    // Switch through non-HTML file tab, Diff tab, source-mode toggle, and right panel close/reopen.
+    await act(() => useRightPanelStore.getState().activateSurface(ref, "file:src/index.ts"));
+    await expect.element(page.getByRole("button", { name: "index.ts", exact: true })).toBeVisible();
+    await act(() => useRightPanelStore.getState().activateSurface(ref, "diff"));
+    await act(() => useRightPanelStore.getState().close(ref));
+    await act(() => useRightPanelStore.getState().show(ref));
+
+    // Return to workspace HTML, toggle to HTML source and back: neither workspace nor attachment HTML reloads.
+    await act(() => useRightPanelStore.getState().activateSurface(ref, "file:guide.htm"));
+    await userEvent.click(page.getByRole("button", { name: "Show HTML source" }));
+    await expect.element(page.getByRole("button", { name: "Show rendered page" })).toBeVisible();
+    // Both iframes stay parked (never unmounted) while viewing source.
+    expect(document.querySelector('iframe[title="guide.htm"]')).toBe(wsIframe);
+    expect(document.querySelector('iframe[title="widget.html"]')).toBe(attIframe);
+    await userEvent.click(page.getByRole("button", { name: "Show rendered page" }));
+
+    expect(document.querySelector('iframe[title="guide.htm"]')).toBe(wsIframe);
+    expect(harness.boots.filter((boot) => boot.id === "ws-guide")).toHaveLength(1);
+    expect(await harness.readFrameState(wsIframe, "ws-guide")).toMatchObject({
+      page: "Subpage 2",
+      viewText: "Subpage 2",
+    });
+
+    await act(() => useRightPanelStore.getState().activateSurface(ref, "attachment:att-html-1"));
+    expect(document.querySelector('iframe[title="widget.html"]')).toBe(attIframe);
+    expect(harness.boots.filter((boot) => boot.id === "att-widget")).toHaveLength(1);
+    expect(await harness.readFrameState(attIframe, "att-widget")).toMatchObject({
+      page: "Subpage 2",
+      viewText: "Subpage 2",
+    });
+
+    // Periodic signed-URL refresh (e.g. 30-min bucket rotation) returning a different URL must not
+    // reload or reset the already-loaded immutable HTML attachment iframe.
+    harness.registerAttachment("att-html-1", "att-widget", "v1-reissued-bucket");
+    await act(() => {
+      appAtomRegistry.refresh(
+        assetEnvironment.createUrl({
+          environmentId: ENVIRONMENT_ID,
+          input: {
+            resource: {
+              _tag: "attachment",
+              attachmentId: "att-html-1",
+              fileName: "widget.html",
+              mimeType: "text/html",
+              disposition: "inline",
+            },
+          },
+        }),
+      );
+    });
+    await vi.waitFor(() =>
+      expect(
+        harness.assetRequests.filter((request) => request.attachmentId === "att-html-1"),
+      ).toHaveLength(2),
+    );
+    expect(document.querySelector('iframe[title="widget.html"]')).toBe(attIframe);
+    expect(harness.boots.filter((boot) => boot.id === "att-widget")).toHaveLength(1);
+    expect(await harness.readFrameState(attIframe, "att-widget")).toMatchObject({
+      page: "Subpage 2",
+      viewText: "Subpage 2",
+    });
+  });
+
+  it("evicts the LRU HTML frame past capacity 5, keeps surviving siblings reload-free, and unmounts background closed tabs or deleted threads immediately", async () => {
+    const viewport = { width: window.innerWidth, height: window.innerHeight };
+    await using _viewport = {
+      [Symbol.asyncDispose]: () => page.viewport(viewport.width, viewport.height),
+    };
+    await page.viewport(1400, 900);
+
+    const threads = Array.from({ length: 6 }, (_, index) =>
+      threadWithHistory(`html-ka-lru-${index + 1}`, 1),
+    );
+    const refs = threads.map((thread) => scopeThreadRef(ENVIRONMENT_ID, thread.id));
+    using _environment = installFakeEnvironment(threads);
+    using harness = setupHtmlKeepAliveHarness(threads.map((thread) => thread.id));
+
+    for (const [index] of threads.entries()) {
+      harness.registerFile(`/page-${index + 1}.html`, `lru-${index + 1}`);
+    }
+
+    await using app = await openApp(`/${ENVIRONMENT_ID}/${threads[0]!.id}`);
+    await expect.element(page.getByText(`Answer 0 for ${threads[0]!.id}.`)).toBeVisible();
+
+    await act(() => {
+      const store = useRightPanelStore.getState();
+      for (const [index, ref] of refs.entries()) {
+        store.openFile(ref, `page-${index + 1}.html`);
+      }
+    });
+
+    await vi.waitFor(() =>
+      expect(harness.boots.filter((boot) => boot.id === "lru-1")).toHaveLength(1),
+    );
+    const iframe1 = document.querySelector<HTMLIFrameElement>('iframe[title="page-1.html"]')!;
+
+    for (let i = 1; i < 5; i += 1) {
+      await app.router.navigate({ to: `/${ENVIRONMENT_ID}/${threads[i]!.id}` });
+      await vi.waitFor(() =>
+        expect(harness.boots.filter((boot) => boot.id === `lru-${i + 1}`)).toHaveLength(1),
+      );
+    }
+    expect(document.querySelectorAll('iframe[title^="page-"]')).toHaveLength(5);
+
+    // Re-visit thread 1 so thread 2 is LRU when thread 6 opens.
+    await app.router.navigate({ to: `/${ENVIRONMENT_ID}/${threads[0]!.id}` });
+    await app.router.navigate({ to: `/${ENVIRONMENT_ID}/${threads[5]!.id}` });
+    await vi.waitFor(() =>
+      expect(harness.boots.filter((boot) => boot.id === "lru-6")).toHaveLength(1),
+    );
+
+    expect(document.querySelectorAll('iframe[title^="page-"]')).toHaveLength(5);
+    expect(document.querySelector('iframe[title="page-2.html"]')).toBeNull();
+    expect(document.querySelector('iframe[title="page-1.html"]')).toBe(iframe1);
+    for (const id of ["lru-1", "lru-3", "lru-4", "lru-5", "lru-6"]) {
+      expect(harness.boots.filter((boot) => boot.id === id)).toHaveLength(1);
+    }
+
+    // Closing a background thread's HTML tab immediately unmounts its iframe.
+    await act(() => useRightPanelStore.getState().closeSurface(refs[2]!, "file:page-3.html"));
+    await vi.waitFor(() =>
+      expect(document.querySelector('iframe[title="page-3.html"]')).toBeNull(),
+    );
+    expect(document.querySelectorAll('iframe[title^="page-"]')).toHaveLength(4);
+
+    // Deleting a background thread immediately unmounts its iframe.
+    await act(() => useRightPanelStore.getState().removeThread(refs[3]!));
+    await vi.waitFor(() =>
+      expect(document.querySelector('iframe[title="page-4.html"]')).toBeNull(),
+    );
+    expect(document.querySelectorAll('iframe[title^="page-"]')).toHaveLength(3);
+  });
+
+  it("pauses background workspace refetches while hidden, ignores unchanged signed URL renewals, and hot-reloads when the file changes on return", async () => {
+    const viewport = { width: window.innerWidth, height: window.innerHeight };
+    await using _viewport = {
+      [Symbol.asyncDispose]: () => page.viewport(viewport.width, viewport.height),
+    };
+    await page.viewport(1400, 900);
+
+    const threadA = threadWithHistory("html-ka-mut-a", 1);
+    const threadB = threadWithHistory("html-ka-mut-b", 1);
+    const refA = scopeThreadRef(ENVIRONMENT_ID, threadA.id);
+    const refB = scopeThreadRef(ENVIRONMENT_ID, threadB.id);
+    using _environment = installFakeEnvironment([threadA, threadB]);
+    using harness = setupHtmlKeepAliveHarness([threadA.id, threadB.id]);
+    harness.registerFile("/live.html", "live-page", "v1", "rev-1");
+
+    await using app = await openApp(`/${ENVIRONMENT_ID}/${threadA.id}`);
+    await expect.element(page.getByText(`Answer 0 for ${threadA.id}.`)).toBeVisible();
+
+    await act(() => useRightPanelStore.getState().openFile(refA, "live.html"));
+    await vi.waitFor(() =>
+      expect(harness.boots.filter((boot) => boot.id === "live-page")).toHaveLength(1),
+    );
+    const iframeBefore = document.querySelector<HTMLIFrameElement>('iframe[title="live.html"]')!;
+    await page
+      .frameLocator(page.getByTitle("live.html"))
+      .getByRole("button", { name: "Go to Subpage 2" })
+      .click();
+
+    const mutationIdOf = (ref: ReturnType<typeof scopeThreadRef>) =>
+      appAtomRegistry.get(environmentThreadDetails.workspaceMutationIdAtom(ref));
+    const pushCommandComplete = (thread: typeof threadA, id: string, ordinal: number) =>
+      pushThreadEvent({
+        id: EventId.make(`event-${id}`),
+        type: "turn-item.updated",
+        threadId: thread.id,
+        occurredAt: thread.items[0]!.updatedAt,
+        payload: {
+          ...thread.items[0]!,
+          id: TurnItemId.make(id),
+          ordinal,
+          status: "completed",
+          completedAt: thread.items[0]!.updatedAt,
+          type: "command_execution",
+          input: `echo ${id}`,
+          output: "",
+          exitCode: 0,
+        } as never,
+      } as never);
+
+    // Switch to Thread B and complete commands there; Thread A's hidden preview must not refetch.
+    await app.router.navigate({ to: `/${ENVIRONMENT_ID}/${threadB.id}` });
+    await expect.element(page.getByText(`Answer 0 for ${threadB.id}.`)).toBeVisible();
+    const requestCountBefore = harness.assetRequests.filter(
+      (request) => request.threadId === threadA.id,
+    ).length;
+    const mutationB0 = mutationIdOf(refB);
+    pushCommandComplete(threadB, "cmd-b-1", 3);
+    pushCommandComplete(threadB, "cmd-b-2", 4);
+    await vi.waitFor(() => expect(mutationIdOf(refB)).not.toBe(mutationB0));
+    expect(harness.assetRequests.filter((request) => request.threadId === threadA.id).length).toBe(
+      requestCountBefore,
+    );
+
+    // Return to Thread A and advance its workspaceMutationId while fileRevision stays "rev-1"
+    // (simulating a signed URL renewal on an unchanged HTML file): must NOT reload the iframe.
+    harness.registerFile("/live.html", "live-page", "v1-renewed", "rev-1");
+    await app.router.navigate({ to: `/${ENVIRONMENT_ID}/${threadA.id}` });
+    await expect.element(page.getByText(`Answer 0 for ${threadA.id}.`)).toBeVisible();
+    const mutationA0 = mutationIdOf(refA);
+    const requestCountBeforeUnchanged = harness.assetRequests.filter(
+      (request) => request.threadId === threadA.id,
+    ).length;
+    pushCommandComplete(threadA, "cmd-a-unchanged", 3);
+    await vi.waitFor(() => expect(mutationIdOf(refA)).not.toBe(mutationA0));
+    await vi.waitFor(() =>
+      expect(
+        harness.assetRequests.filter((request) => request.threadId === threadA.id).length,
+      ).toBeGreaterThan(requestCountBeforeUnchanged),
+    );
+    expect(document.querySelector('iframe[title="live.html"]')).toBe(iframeBefore);
+    expect(harness.boots.filter((boot) => boot.id === "live-page")).toHaveLength(1);
+    expect(await harness.readFrameState(iframeBefore, "live-page")).toMatchObject({
+      page: "Subpage 2",
+      viewText: "Subpage 2",
+    });
+
+    // Now another thread sharing the same workspace modifies the HTML file on disk (fileRevision
+    // advances "rev-1" -> "rev-2") with ZERO commands or Git commits on Thread A.
+    // While hidden on Thread B, no v2 boot happens; returning to Thread A rechecks fileRevision
+    // and hot-reloads to v2.
+    await app.router.navigate({ to: `/${ENVIRONMENT_ID}/${threadB.id}` });
+    await expect.element(page.getByText(`Answer 0 for ${threadB.id}.`)).toBeVisible();
+    harness.registerFile("/live.html", "live-page", "v2", "rev-2");
+    pushCommandComplete(threadB, "cmd-b-shared-edit", 5);
+    // Still hidden: no v2 boot until we switch back to Thread A.
+    expect(harness.boots.some((boot) => boot.version === "v2")).toBe(false);
+
+    await app.router.navigate({ to: `/${ENVIRONMENT_ID}/${threadA.id}` });
+    await vi.waitFor(() =>
+      expect(harness.boots.some((boot) => boot.id === "live-page" && boot.version === "v2")).toBe(
+        true,
+      ),
+    );
+    const activeIframeAfter = await vi.waitFor(() => {
+      const frames = document.querySelectorAll<HTMLIFrameElement>('iframe[title="live.html"]');
+      expect(frames).toHaveLength(1);
+      return frames[0]!;
+    });
+    expect(await harness.readFrameState(activeIframeAfter, "live-page")).toMatchObject({
+      version: "v2",
+      title: "live-page (v2)",
+    });
+  });
+
+  it("keeps live HTML iframe state across narrow-viewport sheet <-> maximized inline transitions and default open file explorer", async () => {
+    const viewport = { width: window.innerWidth, height: window.innerHeight };
+    await using _viewport = {
+      [Symbol.asyncDispose]: () => page.viewport(viewport.width, viewport.height),
+    };
+    await page.viewport(760, 840);
+
+    const threadA = threadWithHistory("html-ka-narrow-a", 1);
+    const threadB = threadWithHistory("html-ka-narrow-b", 1);
+    const refA = scopeThreadRef(ENVIRONMENT_ID, threadA.id);
+    using _environment = installFakeEnvironment([threadA, threadB]);
+    using harness = setupHtmlKeepAliveHarness([threadA.id, threadB.id]);
+    // Override harness default to test with the default open file explorer enabled.
+    localStorage.setItem("t3code.fileExplorerOpen", "true");
+    harness.registerFile("/narrow.html", "narrow-page");
+
+    await using app = await openApp(`/${ENVIRONMENT_ID}/${threadA.id}`);
+    await expect.element(page.getByText(`Answer 0 for ${threadA.id}.`)).toBeVisible();
+
+    await act(() => useRightPanelStore.getState().openFile(refA, "narrow.html"));
+    await vi.waitFor(() =>
+      expect(harness.boots.filter((boot) => boot.id === "narrow-page")).toHaveLength(1),
+    );
+    const iframe = document.querySelector<HTMLIFrameElement>('iframe[title="narrow.html"]')!;
+    expect(iframe).not.toBeNull();
+    // In narrow viewport, RightPanelSheet hosts the slot and lifts the kept HTML layer above the sheet.
+    const slot = document.querySelector<HTMLElement>("[data-kept-html-preview-slot]")!;
+    expect(slot).not.toBeNull();
+    const sheetViewport = slot.closest<HTMLElement>('[data-slot="sheet-viewport"]');
+    expect(sheetViewport).not.toBeNull();
+    const host = document.querySelector<HTMLElement>("[data-kept-html-preview-host]")!;
+    expect(host.dataset.keptHtmlPreviewActive).toBe("true");
+    expect(Number(host.style.zIndex)).toBeGreaterThan(
+      Number(getComputedStyle(sheetViewport!).zIndex),
+    );
+    expect(slot.getAttribute("aria-owns")).toBe(host.id);
+    expect(host.getBoundingClientRect().width).toBeGreaterThan(0);
+
+    // Clicking inside the lifted iframe works without dismissing the modal sheet.
+    await page
+      .frameLocator(page.getByTitle("narrow.html"))
+      .getByRole("button", { name: "Go to Subpage 2" })
+      .click();
+    expect(useRightPanelStore.getState().byThreadKey[scopedThreadKey(refA)]?.isOpen).toBe(true);
+    expect(await harness.readFrameState(iframe, "narrow-page")).toMatchObject({
+      page: "Subpage 2",
+      viewText: "Subpage 2",
+    });
+
+    // Keyboard Tab from the toolbar control before the slot enters the lifted iframe, and Shift+Tab exits cleanly back into the sheet.
+    const sheetPopup = slot.closest<HTMLElement>('[data-slot="sheet-popup"]')!;
+    expect(sheetPopup).not.toBeNull();
+    const showSourceButton = page.getByRole("button", { name: "Show HTML source" }).element();
+    expect(showSourceButton).toBeInstanceOf(HTMLElement);
+    // Focus the last tabbable control immediately before the slot inside the sheet.
+    const beforeSlotControls = Array.from(
+      sheetPopup.querySelectorAll<HTMLElement>(
+        'button:not(:disabled), [href], input:not(:disabled), [tabindex]:not([tabindex="-1"]):not([data-base-ui-focus-guard])',
+      ),
+    ).filter(
+      (node) =>
+        Boolean(node.compareDocumentPosition(slot) & Node.DOCUMENT_POSITION_FOLLOWING) &&
+        node.checkVisibility({ visibilityProperty: true }),
+    );
+    const prevControl = beforeSlotControls.at(-1)!;
+    expect(prevControl).toBeDefined();
+    prevControl.focus();
+    expect(document.activeElement).toBe(prevControl);
+
+    await userEvent.tab();
+    await vi.waitFor(() => expect(document.activeElement).toBe(iframe));
+    await userEvent.tab({ shift: true });
+    await vi.waitFor(() => expect(document.activeElement).toBe(prevControl));
+    expect(useRightPanelStore.getState().byThreadKey[scopedThreadKey(refA)]?.isOpen).toBe(true);
+
+    // Maximize switches from RightPanelSheet -> inline RightPanelTabs.
+    await act(() => useRightPanelStore.getState().setMaximized(refA, true));
+    await vi.waitFor(() =>
+      expect(document.querySelector('[data-preview-panel-mode="inline"]')).not.toBeNull(),
+    );
+    expect(document.querySelector('iframe[title="narrow.html"]')).toBe(iframe);
+    expect(host.dataset.keptHtmlPreviewActive).toBe("true");
+    expect(host.getBoundingClientRect().width).toBeGreaterThan(0);
+
+    // Switch to another thread (unmaximized, panel closed) and back, then restore sheet mode.
+    await app.router.navigate({ to: `/${ENVIRONMENT_ID}/${threadB.id}` });
+    await expect.element(page.getByText(`Answer 0 for ${threadB.id}.`)).toBeVisible();
+    expect(document.querySelector('iframe[title="narrow.html"]')).toBe(iframe);
+    expect(host.dataset.keptHtmlPreviewActive).toBe("false");
+
+    await app.router.navigate({ to: `/${ENVIRONMENT_ID}/${threadA.id}` });
+    // Returning to thread A restores its maximized inline preview before unmaximizing back to sheet mode.
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-preview-panel-mode="inline"]')).not.toBeNull();
+      expect(host.dataset.keptHtmlPreviewActive).toBe("true");
+    });
+    await act(() => useRightPanelStore.getState().setMaximized(refA, false));
+    await vi.waitFor(() =>
+      expect(
+        document
+          .querySelector("[data-kept-html-preview-slot]")
+          ?.closest('[data-slot="sheet-viewport"]'),
+      ).not.toBeNull(),
+    );
+
+    expect(document.querySelector('iframe[title="narrow.html"]')).toBe(iframe);
+    expect(host.dataset.keptHtmlPreviewActive).toBe("true");
+    expect(host.getBoundingClientRect().width).toBeGreaterThan(0);
+
+    // Closing and reopening the narrow sheet hides the lifted layer immediately and restores it without reloading.
+    await act(() => useRightPanelStore.getState().close(refA));
+    await vi.waitFor(() => expect(host.dataset.keptHtmlPreviewActive).toBe("false"));
+    expect(document.querySelector('iframe[title="narrow.html"]')).toBe(iframe);
+
+    await act(() => useRightPanelStore.getState().show(refA));
+    await vi.waitFor(() => expect(host.dataset.keptHtmlPreviewActive).toBe("true"));
+    expect(document.querySelector('iframe[title="narrow.html"]')).toBe(iframe);
+    expect(host.getBoundingClientRect().width).toBeGreaterThan(0);
+    expect(harness.boots.filter((boot) => boot.id === "narrow-page")).toHaveLength(1);
+    expect(await harness.readFrameState(iframe, "narrow-page")).toMatchObject({
+      page: "Subpage 2",
+      viewText: "Subpage 2",
+    });
+  });
+
+  it("re-claims and renders cleanly when closing the last HTML tab and reopening it during panel exit animation", async () => {
+    const viewport = { width: window.innerWidth, height: window.innerHeight };
+    await using _viewport = {
+      [Symbol.asyncDispose]: () => page.viewport(viewport.width, viewport.height),
+    };
+    await page.viewport(1400, 900);
+
+    const thread = threadWithHistory("html-ka-reopen", 1);
+    const ref = scopeThreadRef(ENVIRONMENT_ID, thread.id);
+    using _environment = installFakeEnvironment([thread]);
+    using harness = setupHtmlKeepAliveHarness([thread.id]);
+    harness.registerFile("/reopen.html", "reopen-page");
+
+    await using _app = await openApp(`/${ENVIRONMENT_ID}/${thread.id}`, () => {
+      __setClientSettingsForTests({
+        ...DEFAULT_CLIENT_SETTINGS,
+        onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+        panelAnimationDurationMs: 250,
+      });
+    });
+    await expect.element(page.getByText(`Answer 0 for ${thread.id}.`)).toBeVisible();
+    // Wait until AppSidebarLayout lifts its initial route paint suppression so exit animations are active.
+    await vi.waitFor(() =>
+      expect(document.querySelector('[data-panel-animations="true"]')).not.toBeNull(),
+    );
+
+    await act(() => useRightPanelStore.getState().openFile(ref, "reopen.html"));
+    await vi.waitFor(() =>
+      expect(harness.boots.filter((boot) => boot.id === "reopen-page")).toHaveLength(1),
+    );
+    const originalSlot = document.querySelector<HTMLElement>("[data-kept-html-preview-slot]")!;
+    expect(originalSlot).not.toBeNull();
+    const firstIframe = document.querySelector<HTMLIFrameElement>('iframe[title="reopen.html"]')!;
+    expect(firstIframe).not.toBeNull();
+
+    // Close the last HTML tab: kept host prunes immediately while the exit animation keeps the original slot mounted.
+    await act(() => useRightPanelStore.getState().closeSurface(ref, "file:reopen.html"));
+    await vi.waitFor(() =>
+      expect(document.querySelector("[data-kept-html-preview-host]")).toBeNull(),
+    );
+    expect(originalSlot.isConnected).toBe(true);
+
+    // Reopen the same path before the exit timer unmounts the retained slot: same slot must reclaim ownership cleanly.
+    await act(() => useRightPanelStore.getState().openFile(ref, "reopen.html"));
+    await vi.waitFor(() =>
+      expect(harness.boots.filter((boot) => boot.id === "reopen-page")).toHaveLength(2),
+    );
+    expect(document.querySelector("[data-kept-html-preview-slot]")).toBe(originalSlot);
+    const reopenedHost = document.querySelector<HTMLElement>("[data-kept-html-preview-host]")!;
+    expect(reopenedHost).not.toBeNull();
+    expect(reopenedHost.dataset.keptHtmlPreviewActive).toBe("true");
+    expect(reopenedHost.getBoundingClientRect().width).toBeGreaterThan(0);
+
+    const reopenedIframe = document.querySelector<HTMLIFrameElement>(
+      'iframe[title="reopen.html"]',
+    )!;
+    expect(reopenedIframe).not.toBeNull();
+    expect(reopenedIframe).not.toBe(firstIframe);
+    await page
+      .frameLocator(page.getByTitle("reopen.html"))
+      .getByRole("button", { name: "Go to Subpage 2" })
+      .click();
+    expect(await harness.readFrameState(reopenedIframe, "reopen-page")).toMatchObject({
+      page: "Subpage 2",
+      viewText: "Subpage 2",
+    });
+  });
 });

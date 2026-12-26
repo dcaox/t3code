@@ -1,6 +1,7 @@
 import { voiceMessageDuration } from "@t3tools/shared/speech";
 import { useAtomValue } from "@effect/atom-react";
 import { clientHostEnvironmentAtom } from "~/state/clientHostEnvironment";
+import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { filePreviewDelimiter } from "@t3tools/shared/delimitedPreview";
 import type { AssetResource } from "@t3tools/contracts/assets";
@@ -57,6 +58,8 @@ import { previewFailureText } from "./previewFailureMessages";
 import { PreviewImage } from "./PreviewImage";
 import { AudioPreview, browserCanPlayAudio } from "./AudioPreview";
 import { BrowserDocumentFrame } from "./BrowserDocumentFrame";
+import { KeptHtmlPreviewSlot, useHasKeptHtmlHost } from "./KeptHtmlPreviewHost";
+import { keptHtmlPreviewKey } from "./keptHtmlPreview.logic";
 import { DelimitedTablePreview } from "./DelimitedTablePreview";
 import {
   FILE_SURFACE_SUBHEADER_CLASS,
@@ -152,6 +155,8 @@ export function AttachmentFilePreview(props: {
    */
   actionsTarget?: HTMLElement | null | undefined;
   hideSave?: boolean | undefined;
+  /** Keep rendered remote HTML attachments alive in the per-window host across tab/thread switches. */
+  keepAlive?: boolean | undefined;
 }) {
   const isClientHost = useAtomValue(clientHostEnvironmentAtom(props.asset?.environmentId ?? null));
   const isLocalFile = !!props.file || isClientHost;
@@ -337,10 +342,38 @@ export function AttachmentFilePreview(props: {
         ? content !== null || unsupported !== null
         : loadedViewerUrl.current === url || ["image", "audio", "video"].includes(kind)),
   );
+  const hasKeptHtmlHost = useHasKeptHtmlHost();
+  const keptHtmlAttachmentTarget =
+    props.keepAlive &&
+    kind === "html" &&
+    rendered &&
+    !props.file &&
+    props.threadRef !== undefined &&
+    props.asset !== undefined &&
+    "attachmentId" in props.asset
+      ? {
+          kind: "attachment" as const,
+          key: keptHtmlPreviewKey(
+            "attachment",
+            scopedThreadKey(props.threadRef),
+            `attachment:${props.asset.attachmentId}`,
+          ),
+          threadKey: scopedThreadKey(props.threadRef),
+          surfaceId: `attachment:${props.asset.attachmentId}`,
+          environmentId: props.asset.environmentId,
+          threadRef: props.threadRef,
+          attachmentId: props.asset.attachmentId,
+          name: props.name,
+          mimeType: props.mimeType,
+          htmlRender: props.htmlRender === true,
+          isLocalFile,
+        }
+      : null;
+  const usesKeptHtmlSlot = hasKeptHtmlHost && keptHtmlAttachmentTarget !== null;
   const request = JSON.stringify([props.asset?.environmentId, resource, revision]);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- authorizes a remote attachment URL from the server and ignores the result after cleanup
   useEffect(() => {
-    if (props.file) return;
+    if (props.file || usesKeptHtmlSlot) return;
     // Losing or regaining the connection changes `refresh`, not the file: what is open stays, and
     // reconnecting loads again only what has not finished. That includes every HTML file, as only
     // an HTML render tells when it is complete.
@@ -375,7 +408,7 @@ export function AttachmentFilePreview(props: {
     return () => {
       cancelled = true;
     };
-  }, [props.file, refresh, request]);
+  }, [props.file, usesKeptHtmlSlot, refresh, request]);
   const defaultWordWrap = useClientSettings((settings) => settings.wordWrap);
   const [wordWrapOverride, setWordWrapOverride] = useState<boolean | null>(null);
   const wordWrap = wordWrapOverride ?? defaultWordWrap;
@@ -430,7 +463,37 @@ export function AttachmentFilePreview(props: {
     loadedViewerUrl.current = url;
   };
 
-  const body = failure ? (
+  const body = keptHtmlAttachmentTarget ? (
+    <KeptHtmlPreviewSlot
+      key={keptHtmlAttachmentTarget.key}
+      target={keptHtmlAttachmentTarget}
+      fallback={
+        failure ? (
+          <FileSurfaceFailure
+            message={failure}
+            onRetry={() => {
+              setError(null);
+              setRevision((value) => value + 1);
+            }}
+          />
+        ) : !url ? (
+          <FileSurfaceLoading />
+        ) : (
+          <BrowserDocumentFrame
+            src={url}
+            title={props.name}
+            pdf={false}
+            isLocalFile={isLocalFile}
+            htmlRender={props.htmlRender === true}
+            threadRef={props.threadRef}
+            documentId={props.name}
+            reconnects={reconnects}
+            onComplete={handleViewerLoad}
+          />
+        )
+      }
+    />
+  ) : failure ? (
     <FileSurfaceFailure
       message={failure}
       onRetry={() => {
@@ -673,7 +736,7 @@ export function AttachmentFilePreview(props: {
           <FolderOpenIcon className="size-3.5" />
         </FileSurfaceAction>
       ) : null}
-      {url && !props.hideSave ? (
+      {(url || usesKeptHtmlSlot) && !props.hideSave ? (
         <FileSurfaceAction
           label={saving ? gt`Preparing file…` : gt`Save file`}
           disabled={saving}
@@ -682,7 +745,7 @@ export function AttachmentFilePreview(props: {
           <DownloadIcon className="size-3.5" />
         </FileSurfaceAction>
       ) : null}
-      {props.onAttachFile && url ? (
+      {props.onAttachFile && (url || usesKeptHtmlSlot) ? (
         <FileSurfaceAction
           label={gt`Add to chat`}
           disabled={attaching}
