@@ -13,8 +13,12 @@ import {
   MCP_APP_MAX_HTML_BYTES,
 } from "@t3tools/shared/mcpApp";
 import {
+  FILE_PREVIEW_FIND_SCRIPT,
   FILE_PREVIEW_SCROLL_SCRIPT,
+  HTML_PREVIEW_FIND_SHORTCUTS_VALUE,
   HTML_RENDER_ESCAPE_SCRIPT,
+  HTML_RENDER_FIND_PARAM,
+  HTML_RENDER_FIND_SCRIPT,
   HTML_RENDER_FULLSCREEN_PARAM,
   HTML_RENDER_SELECTION_PARAM,
   HTML_RENDER_SELECTION_SCRIPT,
@@ -367,29 +371,42 @@ export const assetFileResponse = Effect.fn("assetFileResponse")(function* (
     !asset.download &&
     headers["Content-Type"] === "text/html; charset=utf-8"
   ) {
-    const fs = yield* FileSystem.FileSystem;
-    const info = yield* fs.stat(asset.path);
-    const modifiedAt = Option.getOrUndefined(info.mtime);
-    if (modifiedAt !== undefined) {
-      // The page is the file plus the script, so a T3 update that changes the script must miss.
-      const scriptHash = Hash.string(asset.htmlRenderScript).toString(16);
-      headers.ETag = weakFileEtag(info.size, modifiedAt.getTime(), `${scriptHash}-`);
-    }
-    if (matchesIfNoneMatch(conditionalHeaders?.ifNoneMatch, headers.ETag)) {
-      return HttpServerResponse.empty({
-        status: 304,
-        headers: { ...headers, Vary: "Accept-Encoding" },
-      });
+    const scriptBytes = new TextEncoder().encode(asset.htmlRenderScript);
+    if (!isFilePreview) {
+      const fs = yield* FileSystem.FileSystem;
+      const info = yield* fs.stat(asset.path);
+      const modifiedAt = Option.getOrUndefined(info.mtime);
+      if (modifiedAt !== undefined) {
+        // The page is the file plus the script, so a T3 update that changes the script must miss.
+        const scriptHash = Hash.string(asset.htmlRenderScript).toString(16);
+        headers.ETag = weakFileEtag(info.size, modifiedAt.getTime(), `${scriptHash}-`);
+      }
+      if (matchesIfNoneMatch(conditionalHeaders?.ifNoneMatch, headers.ETag)) {
+        return HttpServerResponse.empty({
+          status: 304,
+          headers: { ...headers, Vary: "Accept-Encoding" },
+        });
+      }
     }
     if (method === "HEAD") {
       return HttpServerResponse.stream(Stream.empty, { status: 200, headers });
     }
-    return HttpServerResponse.stream(
-      fs
-        .stream(asset.path)
-        .pipe(Stream.concat(Stream.make(new TextEncoder().encode(asset.htmlRenderScript)))),
-      { headers },
-    );
+    if (asset.file) {
+      const mediaInfo = yield* statMediaFile(asset.path, asset.file);
+      const mediaStream = streamMediaFile(asset.file, 0n, mediaInfo.size);
+      if (mediaStream) {
+        return HttpServerResponse.stream(
+          mediaStream.pipe(Stream.concat(Stream.make(scriptBytes))),
+          { headers },
+        );
+      }
+    } else {
+      const fs = yield* FileSystem.FileSystem;
+      return HttpServerResponse.stream(
+        fs.stream(asset.path).pipe(Stream.concat(Stream.make(scriptBytes))),
+        { headers },
+      );
+    }
   }
   const mediaFile = asset.file;
   const mediaInfo = mediaFile ? yield* statMediaFile(asset.path, mediaFile) : undefined;
@@ -937,6 +954,13 @@ export const layerAssetRoute = HttpRouter.add(
         ),
       );
     }
+    const findParam = url.value.searchParams.get(HTML_RENDER_FIND_PARAM);
+    const findScript =
+      findParam === null
+        ? ""
+        : findParam === HTML_PREVIEW_FIND_SHORTCUTS_VALUE
+          ? FILE_PREVIEW_FIND_SCRIPT
+          : HTML_RENDER_FIND_SCRIPT;
     return yield* assetFileResponse(
       {
         ...asset,
@@ -946,7 +970,8 @@ export const layerAssetRoute = HttpRouter.add(
             : "") +
           (url.value.searchParams.has(HTML_RENDER_SELECTION_PARAM)
             ? HTML_RENDER_SELECTION_SCRIPT
-            : ""),
+            : "") +
+          findScript,
       },
       request.method === "GET" ? request.headers.range : undefined,
       request.headers["if-range"],

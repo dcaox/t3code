@@ -1,9 +1,16 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  FILE_PREVIEW_FIND_SCRIPT,
+  FILE_PREVIEW_SCROLL_SCRIPT,
+  filePreviewFindClearMessage,
+  filePreviewFindMessage,
+  filePreviewFindStepMessage,
+  HTML_RENDER_FIND_SCRIPT,
   htmlRenderFrameHeight,
   htmlRenderFitHeight,
   injectHtmlRenderBootstrap,
+  readFilePreviewFindState,
   readHtmlRenderImageRequest,
   readHtmlRenderLinkRequest,
 } from "./htmlRender.ts";
@@ -190,5 +197,85 @@ describe("htmlRenderFromToolItem", () => {
     ] as const) {
       expect(htmlRenderFromToolItem({ toolName, output })).toEqual(reference);
     }
+  });
+});
+
+describe("file preview find protocol", () => {
+  it("constructs well-formed JSON-RPC find messages and validates find state payloads", () => {
+    expect(filePreviewFindMessage("latency", 3)).toEqual({
+      jsonrpc: "2.0",
+      method: "t3/file-preview/find",
+      params: { query: "latency", requestId: 3 },
+    });
+    expect(filePreviewFindStepMessage(-1, 4)).toEqual({
+      jsonrpc: "2.0",
+      method: "t3/file-preview/find-step",
+      params: { direction: -1, requestId: 4 },
+    });
+    expect(filePreviewFindClearMessage()).toEqual({
+      jsonrpc: "2.0",
+      method: "t3/file-preview/find-clear",
+      params: {},
+    });
+
+    expect(
+      readFilePreviewFindState({
+        jsonrpc: "2.0",
+        method: "t3/notifications/file-preview-find-state",
+        params: { requestId: 2, total: 5, activeIndex: 0 },
+      }),
+    ).toEqual({ requestId: 2, total: 5, activeIndex: 0 });
+    expect(
+      readFilePreviewFindState({
+        jsonrpc: "2.0",
+        method: "t3/notifications/file-preview-find-state",
+        params: { requestId: 2, total: 3000, activeIndex: 0, truncated: true },
+      }),
+    ).toEqual({ requestId: 2, total: 3000, activeIndex: 0, truncated: true });
+    expect(
+      readFilePreviewFindState({
+        jsonrpc: "2.0",
+        method: "t3/notifications/file-preview-find-state",
+        params: { requestId: 2, total: 0, activeIndex: -1 },
+      }),
+    ).toEqual({ requestId: 2, total: 0, activeIndex: -1 });
+
+    for (const invalid of [
+      null,
+      { jsonrpc: "2.0", method: "other", params: { requestId: 1, total: 1, activeIndex: 0 } },
+      {
+        jsonrpc: "2.0",
+        method: "t3/notifications/file-preview-find-state",
+        params: { requestId: -1, total: 1, activeIndex: 0 },
+      },
+      {
+        jsonrpc: "2.0",
+        method: "t3/notifications/file-preview-find-state",
+        params: { requestId: 1, total: 0, activeIndex: 0 },
+      },
+      {
+        jsonrpc: "2.0",
+        method: "t3/notifications/file-preview-find-state",
+        params: { requestId: 1, total: 2, activeIndex: 2 },
+      },
+      {
+        jsonrpc: "2.0",
+        method: "t3/notifications/file-preview-find-state",
+        params: { requestId: 1.5, total: 2, activeIndex: 0 },
+      },
+    ]) {
+      expect(readFilePreviewFindState(invalid)).toBeUndefined();
+    }
+  });
+
+  it("bundles find bridge into FILE_PREVIEW_SCROLL_SCRIPT, FILE_PREVIEW_FIND_SCRIPT, and HTML_RENDER_FIND_SCRIPT as pure ASCII while keeping scrollY", () => {
+    expect(FILE_PREVIEW_SCROLL_SCRIPT).toContain("scrollY");
+    expect(FILE_PREVIEW_SCROLL_SCRIPT).toContain("t3/file-preview/find");
+    expect(FILE_PREVIEW_SCROLL_SCRIPT).toContain("t3/notifications/file-preview-find-state");
+    expect(HTML_RENDER_FIND_SCRIPT).toMatch(/^<script>[\t\n\r -~]+<\/script>$/);
+    expect(HTML_RENDER_FIND_SCRIPT).toContain("t3/file-preview/find");
+    expect(FILE_PREVIEW_FIND_SCRIPT).toMatch(/^<script>[\t\n\r -~]+<\/script>$/);
+    expect(FILE_PREVIEW_FIND_SCRIPT).toContain("t3/file-preview/find");
+    expect(FILE_PREVIEW_FIND_SCRIPT).toContain("t3/notifications/keydown");
   });
 });

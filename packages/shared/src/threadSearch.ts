@@ -1,13 +1,17 @@
 // A typed straight apostrophe or double quote finds a curly one: iOS keyboards type "’" and "“”".
-const FOLDABLE_CHARACTER = /[ς‘’“”]/;
+// Keep ASCII \uXXXX escapes so bundled preview find scripts stay pure ASCII across non-UTF-8 pages.
+const FOLDABLE_CHARACTER = /[\u03c2\u2018\u2019\u201c\u201d]/;
 const foldCharacters = (text: string) =>
   FOLDABLE_CHARACTER.test(text)
-    ? text.replace(/ς/g, "σ").replace(/[‘’]/g, "'").replace(/[“”]/g, '"')
+    ? text
+        .replace(/\u03c2/g, "\u03c3")
+        .replace(/[\u2018\u2019]/g, "'")
+        .replace(/[\u201c\u201d]/g, '"')
     : text;
 
 // Lowercasing İ adds a combining dot, the only case change that alters length. Fold it to i to keep source offsets.
 const foldThreadSearchCase = (text: string) =>
-  foldCharacters(text.replaceAll("İ", "i").toLowerCase());
+  foldCharacters(text.replaceAll("\u0130", "i").toLowerCase());
 
 const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 // İ can also be stored as I and a combining dot, which a plain i finds too.
@@ -106,8 +110,11 @@ function scanThreadSearchOccurrences(
   query: string,
   offsets?: number[],
   lengths?: number[],
+  maxMatches?: number,
 ): number {
-  if (text.length === 0 || query.length === 0) return 0;
+  if (text.length === 0 || query.length === 0 || (maxMatches !== undefined && maxMatches <= 0)) {
+    return 0;
+  }
 
   const compiled = compileThreadSearchQuery(query);
   const { folded: foldedQuery, dotted, unfolded } = compiled;
@@ -130,6 +137,7 @@ function scanThreadSearchOccurrences(
       offsets?.push(match.index);
       lengths?.push(match[0].length);
       count += 1;
+      if (maxMatches !== undefined && count >= maxMatches) break;
     }
     return count;
   }
@@ -143,6 +151,7 @@ function scanThreadSearchOccurrences(
       offsets?.push(offset);
       lengths?.push(foldedQuery.length);
       count += 1;
+      if (maxMatches !== undefined && count >= maxMatches) break;
     }
     cursor = offset + foldedQuery.length;
   }
@@ -158,8 +167,9 @@ export function findThreadSearchOccurrences(
   text: string,
   query: string,
   lengths?: number[],
+  maxMatches?: number,
 ): number[] {
   const offsets: number[] = [];
-  scanThreadSearchOccurrences(text, query, offsets, lengths);
+  scanThreadSearchOccurrences(text, query, offsets, lengths, maxMatches);
   return offsets;
 }

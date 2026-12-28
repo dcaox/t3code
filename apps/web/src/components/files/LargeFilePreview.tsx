@@ -44,6 +44,8 @@ export default function LargeFilePreview(props: {
   readonly revealLine: number | null;
   readonly revealRequestId: number;
   readonly wordWrap: boolean;
+  readonly actionsTarget?: HTMLElement | null | undefined;
+  readonly persistTocState?: boolean;
   readonly onQuoteSelection?: (selection: ReadOnlySourceQuoteSelection) => void;
 }) {
   const plain = props.delimiter !== null || props.sizeBytes > FULL_TEXT_MAX_BYTES;
@@ -104,6 +106,8 @@ function MarkdownText(
       relativePath={props.name}
       threadRef={props.threadRef}
       workspaceMutationId={props.workspaceMutationId}
+      actionsTarget={props.actionsTarget}
+      persistTocState={props.persistTocState === true}
     />
   );
 }

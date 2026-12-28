@@ -32,6 +32,11 @@ import {
 import { rehypeChipPunctuation } from "../components/chat/markdownChipPunctuation";
 import { createHeadingIds, rehypeHeadingIds } from "../components/chat/markdownFragments";
 import { rehypeTextDirection } from "../components/chat/markdownTextDirection";
+import {
+  extractHastHeadings,
+  type MarkdownHeading,
+  withPieceHeadingOrdinals,
+} from "../components/files/markdownToc";
 import { setBareLinkMeasure } from "@t3tools/shared/markdownClipboard";
 import { THREAD_FIND_BLOCK_TAGS } from "@t3tools/shared/threadFindBlockTags";
 import { CLOSES_PARAGRAPH, hastSize, type HtmlBlock, htmlBlocks, TAG, VOID } from "./htmlBlocks";
@@ -2055,6 +2060,8 @@ export interface WordsBlocks {
   readonly hast: (first: number, last: number, mathSearch?: boolean) => Root;
   /** The ids in those blocks when headings have them all, which is quicker to tell than `hast`. */
   readonly headingIds: (first: number, last: number) => readonly string[] | null;
+  /** Visible headings in those blocks in document order, with assigned ids. */
+  readonly headings: (first: number, last: number) => readonly MarkdownHeading[] | null;
 }
 
 /**
@@ -2118,6 +2125,7 @@ export function wordsBlocks(markdown: string, math: boolean): WordsBlocks {
   // A repeated heading's id counts those before it, so they are read once the blocks after are.
   const headingIds = createHeadingIds();
   const idsByBlock = new Map<number, ReadonlyArray<string | undefined>>();
+  const headingsByBlock = new Map<number, readonly MarkdownHeading[]>();
   let idsUpTo = 0;
   let isReserved = false;
   const readIdsUpTo = (block: number) => {
@@ -2135,7 +2143,9 @@ export function wordsBlocks(markdown: string, math: boolean): WordsBlocks {
     }
     for (; idsUpTo < block; idsUpTo++) {
       if (!HEADING_TAG.test(part(idsUpTo, idsUpTo + 1))) continue;
-      idsByBlock.set(idsUpTo, headingIds.assign(contentOf(idsUpTo, idsUpTo + 1, false)));
+      const blockHast = contentOf(idsUpTo, idsUpTo + 1, false);
+      idsByBlock.set(idsUpTo, headingIds.assign(blockHast));
+      headingsByBlock.set(idsUpTo, extractHastHeadings(blockHast));
     }
   };
 
@@ -2143,6 +2153,15 @@ export function wordsBlocks(markdown: string, math: boolean): WordsBlocks {
     const ids: Array<string | undefined> = [];
     for (let index = first; index < last; index++) ids.push(...(idsByBlock.get(index) ?? []));
     return ids;
+  };
+
+  const headingsIn = (first: number, last: number): readonly MarkdownHeading[] => {
+    const found: MarkdownHeading[] = [];
+    for (let index = first; index < last; index++) {
+      const blockHeadings = headingsByBlock.get(index);
+      if (blockHeadings) found.push(...blockHeadings);
+    }
+    return withPieceHeadingOrdinals(found);
   };
 
   return {
@@ -2154,6 +2173,7 @@ export function wordsBlocks(markdown: string, math: boolean): WordsBlocks {
         readIdsUpTo(first);
         if (idsUpTo === first) {
           idsByBlock.set(first, headingIds.assign(hast));
+          headingsByBlock.set(first, extractHastHeadings(hast));
           idsUpTo = last;
         } else {
           headingIds.restore(hast, idsIn(first, last));
@@ -2167,6 +2187,11 @@ export function wordsBlocks(markdown: string, math: boolean): WordsBlocks {
       if (isWhole || HAS_ID.test(part(first, last))) return null;
       readIdsUpTo(last);
       return idsIn(first, last).filter((id) => id !== undefined);
+    },
+    headings: (first, last) => {
+      if (isWhole) return null;
+      readIdsUpTo(last);
+      return headingsIn(first, last);
     },
   };
 }

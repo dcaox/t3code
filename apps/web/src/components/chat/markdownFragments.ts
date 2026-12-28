@@ -81,7 +81,7 @@ type HeadingHastNode = {
 };
 
 // Math counts as its TeX source, as on GitHub, not as the glyphs its SVG draws.
-function headingText(node: HeadingHastNode): string {
+export function headingText(node: HeadingHastNode): string {
   if (node.properties?.dataMarkdownMath !== undefined) {
     return String(node.children?.[0]?.properties?.ariaLabel ?? "");
   }

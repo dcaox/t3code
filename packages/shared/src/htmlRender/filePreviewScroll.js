@@ -1,3 +1,4 @@
+import { installHtmlPreviewFind } from "./filePreviewFind.js";
 import {
   FILE_PREVIEW_RESTORE_SCROLL_METHOD,
   FILE_PREVIEW_SCROLL_METHOD,
@@ -6,6 +7,7 @@ import {
 
 const host = window.parent;
 if (host !== window) {
+  installHtmlPreviewFind({ forwardShortcuts: true });
   let frame = 0;
   window.addEventListener(
     "scroll",

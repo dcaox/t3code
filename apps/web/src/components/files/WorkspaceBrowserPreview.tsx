@@ -74,6 +74,7 @@ export function WorkspaceBrowserPreview(props: {
   /** Re-queries the server's fileRevision on return from hidden without reloading unchanged files. */
   readonly checkRevision?: number;
   readonly hideSave?: boolean;
+  readonly findToggleRequestId?: number | undefined;
 }) {
   const messages = useMessages();
   const isLocalFile = useAtomValue(clientHostEnvironmentAtom(props.environmentId));
@@ -170,6 +171,7 @@ export function WorkspaceBrowserPreview(props: {
       pdf={pdf}
       isLocalFile={isLocalFile}
       threadRef={props.threadRef}
+      findToggleRequestId={props.findToggleRequestId}
       pdfActions={
         props.hideSave ? null : (
           <WorkspaceFileSaveAction

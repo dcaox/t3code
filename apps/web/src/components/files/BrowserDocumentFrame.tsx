@@ -17,10 +17,13 @@ import {
   type FilePreviewScroll,
   filePreviewRestoreScrollMessage,
   isFilePreviewScrollRestored,
+  readFilePreviewFindState,
   readFilePreviewScroll,
   type HtmlRenderShortcut,
   htmlRenderShortcutsMessage,
+  HTML_PREVIEW_FIND_SHORTCUTS_VALUE,
   HTML_RENDER_CONTAIN_SCROLL_FRAGMENT,
+  HTML_RENDER_FIND_PARAM,
   HTML_RENDER_INERT_LINKS_FRAGMENT,
   htmlRenderThemeFragment,
   htmlRenderThemeMessage,
@@ -51,6 +54,7 @@ import {
 } from "react";
 import { isElectron } from "~/env";
 import { FileSurfaceLoading } from "./fileSurfaceChrome";
+import { useHtmlDocumentFind } from "./HtmlDocumentFind";
 import { createPositionMemory, PreviewPositionKey } from "./previewPosition";
 import type { PdfViewState } from "./PdfViewer";
 
@@ -193,6 +197,8 @@ export function BrowserDocumentFrame(props: {
   readonly onComplete?: () => void;
   /** Toolbar actions for the in-app PDF viewer; Chromium's own viewer brings its own. */
   readonly pdfActions?: ReactNode;
+  /** Incremented by the host Find toolbar button to toggle the HTML find bar. */
+  readonly findToggleRequestId?: number | undefined;
 }) {
   const key = props.documentKey ?? props.src;
   return props.pdf ? (
@@ -213,6 +219,8 @@ export function BrowserDocumentFrame(props: {
       title={props.title}
       threadRef={props.threadRef}
       className="min-h-0 flex-1"
+      enableFind
+      findToggleRequestId={props.findToggleRequestId}
       {...(props.onComplete ? { onComplete: props.onComplete } : {})}
     />
   ) : (
@@ -221,6 +229,8 @@ export function BrowserDocumentFrame(props: {
       documentKey={key}
       src={props.src}
       title={props.title}
+      threadRef={props.threadRef}
+      findToggleRequestId={props.findToggleRequestId}
     />
   );
 }
@@ -271,6 +281,18 @@ function postMessageFrom(view: Window, target: Window, message: unknown) {
   else post(target, message);
 }
 
+function withFilePreviewFindParam(src: string): string {
+  if (src.startsWith("blob:") || src.startsWith("data:")) return src;
+  const hashIndex = src.indexOf("#");
+  const base = hashIndex >= 0 ? src.slice(0, hashIndex) : src;
+  const hash = hashIndex >= 0 ? src.slice(hashIndex) : "";
+  if (new RegExp(`[?&]${HTML_RENDER_FIND_PARAM}(?:=|&|$)`).test(base)) {
+    return src;
+  }
+  const sep = base.includes("?") ? "&" : "?";
+  return `${base}${sep}${HTML_RENDER_FIND_PARAM}=${HTML_PREVIEW_FIND_SHORTCUTS_VALUE}${hash}`;
+}
+
 // URL renewals keep a revision's first URL, so they do not discard form input or scroll. A new
 // revision loads beneath the page on screen, takes its scroll position and replaces it once
 // painted, so no blank frame shows and the reader keeps their place.
@@ -278,23 +300,95 @@ function FileDocument(props: {
   readonly documentKey: string;
   readonly src: string;
   readonly title: string;
+  readonly threadRef?: ScopedThreadRef | undefined;
+  readonly findToggleRequestId?: number | undefined;
 }) {
+  const frameSrc = withFilePreviewFindParam(props.src);
   const [frames, setFrames] = useState<FileDocumentFrames>(() => ({
-    shown: { key: props.documentKey, src: props.src },
+    shown: { key: props.documentKey, src: frameSrc },
     next: null,
   }));
   if ((frames.next ?? frames.shown).key !== props.documentKey) {
     setFrames({
       shown: frames.shown,
       next:
-        frames.shown.key === props.documentKey ? null : { key: props.documentKey, src: props.src },
+        frames.shown.key === props.documentKey ? null : { key: props.documentKey, src: frameSrc },
     });
   }
   const view = useOwnerWindow();
+  const [surface, setSurface] = useState<HTMLDivElement | null>(null);
   const { next } = frames;
   const shownFrame = useRef<HTMLIFrameElement>(null);
   const nextFrame = useRef<HTMLIFrameElement>(null);
   const positionKey = useContext(PreviewPositionKey);
+  const keybindings = useAtomValue(primaryServerKeybindingsAtom);
+  const environmentKeybindings = useAtomValue(
+    serverEnvironment.configValueAtom(props.threadRef?.environmentId ?? null),
+    (config) => config?.keybindings,
+  );
+  const mac = isMacPlatform(navigator.platform);
+  const resolveShortcut = (shortcut: KeybindingShortcut): HtmlRenderShortcut => ({
+    key: shortcut.key,
+    metaKey: shortcut.metaKey || (shortcut.modKey && mac),
+    ctrlKey: shortcut.ctrlKey || (shortcut.modKey && !mac),
+    shiftKey: shortcut.shiftKey,
+    altKey: shortcut.altKey,
+  });
+  const findShortcutsByKey = new Map<string, HtmlRenderShortcut>();
+  for (const { command, shortcut } of keybindings) {
+    if (command === "preview.find" && (shortcut.metaKey || shortcut.ctrlKey || shortcut.modKey)) {
+      findShortcutsByKey.set(shortcutConflictKey(shortcut), resolveShortcut(shortcut));
+    }
+  }
+  if (findShortcutsByKey.size === 0) {
+    findShortcutsByKey.set("default-find", {
+      key: "f",
+      metaKey: mac,
+      ctrlKey: !mac,
+      shiftKey: false,
+      altKey: false,
+    });
+  }
+  const findShortcuts = [...findShortcutsByKey.values()];
+  const findBlocked = [...keybindings, ...(environmentKeybindings ?? [])]
+    .filter((binding) => binding.command !== "preview.find" && binding.command !== "chat.find")
+    .map((binding) => resolveShortcut(binding.shortcut));
+  const postFindShortcutsTo = (page: Window | null) => {
+    if (!page) return;
+    postMessageFrom(view, page, htmlRenderShortcutsMessage(findShortcuts, findBlocked));
+  };
+  const postFindShortcuts = useEffectEvent(() => {
+    postFindShortcutsTo(shownFrame.current?.contentWindow ?? null);
+    postFindShortcutsTo(nextFrame.current?.contentWindow ?? null);
+  });
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- syncs resolved preview.find shortcut bindings into the sandboxed HTML iframe
+  useEffect(() => {
+    postFindShortcuts();
+  }, [findBlocked, findShortcuts]);
+
+  const isFindShortcut = useEffectEvent(
+    (key: NonNullable<ReturnType<typeof readHtmlRenderKeyDown>>) => {
+      const matches = (shortcut: HtmlRenderShortcut) =>
+        matchesKeybindingShortcut(key, { ...shortcut, modKey: false }, navigator.platform);
+      const allowed = findShortcuts.filter(matches);
+      return (
+        allowed.length > 0 &&
+        !findBlocked.some(matches) &&
+        (key.key.length === 1 ||
+          key.key === "Dead" ||
+          allowed.some((shortcut) => shortcut.key === normalizeEventKey(key.key)))
+      );
+    },
+  );
+
+  const find = useHtmlDocumentFind({
+    enabled: true,
+    surface,
+    getTargetFrame: () => shownFrame.current,
+    postToFrame: (target, message) => postMessageFrom(view, target, message),
+    findToggleRequestId: props.findToggleRequestId,
+  });
+
   // The page reports its scroll position (see FILE_PREVIEW_SCROLL_SCRIPT); the next revision
   // scrolls there before it is uncovered, and a remount scrolls there once its page loads.
   const [saved] = useState(() => savedScrolls.get(positionKey) ?? null);
@@ -313,15 +407,35 @@ function FileDocument(props: {
         restoreOnLoad.current = null;
         savedScrolls.set(positionKey, position);
       }
-    } else if (
+      return;
+    }
+    if (
       next !== null &&
       event.source === nextFrame.current?.contentWindow &&
       isFilePreviewScrollRestored(event.data)
     ) {
       reveal(next);
+      return;
+    }
+    if (event.source !== shownFrame.current?.contentWindow) return;
+    const findState = readFilePreviewFindState(event.data);
+    if (findState !== undefined) {
+      find.handleFindState(findState);
+      return;
+    }
+    if (view.document.activeElement !== shownFrame.current) return;
+    const key = readHtmlRenderKeyDown(event.data);
+    if (key === undefined) return;
+    if (key.key === "Escape") {
+      if (find.open) find.closeFind();
+      return;
+    }
+    if (view.navigator.userActivation?.isActive === false) return;
+    if (isFindShortcut(key)) {
+      find.openFind();
     }
   });
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- listens for the frames' scroll reports
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- listens for the frames' scroll, find, and shortcut reports
   useEffect(() => {
     const onMessage = (event: MessageEvent) => onFrameMessage(event);
     view.addEventListener("message", onMessage);
@@ -333,36 +447,58 @@ function FileDocument(props: {
     const timer = setTimeout(() => setFrames(showRevision(next)), FILE_DOCUMENT_SWAP_TIMEOUT_MS);
     return () => clearTimeout(timer);
   }, [next]);
+  const syncShownFrameFind = useEffectEvent(() => {
+    const page = shownFrame.current?.contentWindow ?? null;
+    if (!page) return;
+    postFindShortcutsTo(page);
+    find.handleFrameLoad(page);
+  });
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- resyncs active find highlights when a reloaded revision swaps into view
+  useEffect(() => {
+    syncShownFrameFind();
+  }, [frames.shown.key]);
+
   // The shown frame stays last so it paints on top and is never moved, which would reload it.
   return (
-    <div className="relative min-h-0 flex-1">
-      {[next, frames.shown].map((revision) =>
-        revision === null ? null : (
-          <iframe
-            key={revision.key}
-            ref={revision === next ? nextFrame : shownFrame}
-            src={revision.src}
-            title={props.title}
-            className="absolute inset-0 size-full border-0"
-            style={{ backgroundColor: "Canvas" }}
-            sandbox="allow-scripts allow-forms allow-popups allow-downloads"
-            inert={revision === next}
-            aria-hidden={revision === next ? true : undefined}
-            onLoad={(event) => {
-              const restore = revision === next ? scroll.current : restoreOnLoad.current;
-              restoreOnLoad.current = null;
-              if (restore === null) {
-                if (revision === next) reveal(revision);
-                return;
-              }
-              const page = event.currentTarget.contentWindow;
-              if (page !== null) {
-                postMessageFrom(view, page, filePreviewRestoreScrollMessage(restore));
-              }
-            }}
-          />
-        ),
-      )}
+    <div
+      ref={setSurface}
+      className="flex min-h-0 min-w-0 flex-1 flex-col"
+      onKeyDown={find.handleSurfaceKeyDown}
+    >
+      {find.renderFindBar()}
+      <div className="relative min-h-0 flex-1">
+        {[next, frames.shown].map((revision) =>
+          revision === null ? null : (
+            <iframe
+              key={revision.key}
+              ref={revision === next ? nextFrame : shownFrame}
+              src={revision.src}
+              title={props.title}
+              className="absolute inset-0 size-full border-0"
+              style={{ backgroundColor: "Canvas" }}
+              sandbox="allow-scripts allow-forms allow-popups allow-downloads"
+              inert={revision === next}
+              aria-hidden={revision === next ? true : undefined}
+              onLoad={(event) => {
+                const page = event.currentTarget.contentWindow;
+                postFindShortcutsTo(page);
+                if (revision === frames.shown) {
+                  find.handleFrameLoad(page);
+                }
+                const restore = revision === next ? scroll.current : restoreOnLoad.current;
+                restoreOnLoad.current = null;
+                if (restore === null) {
+                  if (revision === next) reveal(revision);
+                  return;
+                }
+                if (page !== null) {
+                  postMessageFrom(view, page, filePreviewRestoreScrollMessage(restore));
+                }
+              }}
+            />
+          ),
+        )}
+      </div>
     </div>
   );
 }
@@ -390,8 +526,13 @@ export function HtmlRenderDocument(props: {
   readonly containScroll?: boolean | undefined;
   /** Reports fullscreen changes so virtualized rows can stay mounted. */
   readonly onFullscreenChange?: ((fullscreen: boolean) => void) | undefined;
+  /** Enables the in-app find bar for standalone preview surfaces (disabled for inline chat cards). */
+  readonly enableFind?: boolean;
+  /** Incremented by the host Find toolbar button to toggle the HTML find bar. */
+  readonly findToggleRequestId?: number | undefined;
 }) {
   const theme = useHtmlRenderTheme();
+  const [surface, setSurface] = useState<HTMLDivElement | null>(null);
   const [selection, setSelection] = useState<ReturnType<typeof readHtmlRenderSelection>>(null);
   const tooLong = selection && selection.text.length > ASSISTANT_CITATION_MAX_TEXT_LENGTH;
   const menuRef = useRef<HTMLDivElement>(null);
@@ -409,10 +550,24 @@ export function HtmlRenderDocument(props: {
     });
   const internalFrameRef = useRef<HTMLIFrameElement>(null);
   const frameRef = props.frameRef ?? internalFrameRef;
-  const [src] = useState(
-    () =>
-      `${props.src.split("#", 1)[0]}${htmlRenderThemeFragment(theme)}${HTML_RENDER_INERT_LINKS_FRAGMENT}${props.containScroll ? HTML_RENDER_CONTAIN_SCROLL_FRAGMENT : ""}`,
-  );
+  const find = useHtmlDocumentFind({
+    enabled: props.enableFind === true,
+    surface,
+    getTargetFrame: () => frameRef.current,
+    postToFrame: (target, message) => {
+      const frame = frameRef.current;
+      postMessageFrom(frame?.ownerDocument.defaultView ?? window, target, message);
+    },
+    findToggleRequestId: props.findToggleRequestId,
+  });
+  const [src] = useState(() => {
+    const base = props.src.split("#", 1)[0] ?? props.src;
+    const withFind =
+      props.enableFind === true && !base.startsWith("blob:")
+        ? `${base}${base.includes("?") ? "&" : "?"}${HTML_RENDER_FIND_PARAM}=`
+        : base;
+    return `${withFind}${htmlRenderThemeFragment(theme)}${HTML_RENDER_INERT_LINKS_FRAGMENT}${props.containScroll ? HTML_RENDER_CONTAIN_SCROLL_FRAGMENT : ""}`;
+  });
   const [loaded, setLoaded] = useState(false);
   const reveal = useHtmlRenderReveal(frameRef, props.awaitingHeight !== true || loaded);
   const progress = useRef({ hasHeight: false, hasLoaded: false });
@@ -525,6 +680,13 @@ export function HtmlRenderDocument(props: {
       props.onContentHeight?.(followHeight(size.height, event.timeStamp), size);
       return;
     }
+    if (props.enableFind) {
+      const findState = readFilePreviewFindState(event.data);
+      if (findState !== undefined) {
+        find.handleFindState(findState);
+        return;
+      }
+    }
     const active = frame.ownerDocument.activeElement;
     if (props.onCite || props.onAskInSideChat) {
       const selected = readHtmlRenderSelection(event.data);
@@ -539,6 +701,10 @@ export function HtmlRenderDocument(props: {
     const key = readHtmlRenderKeyDown(event.data);
     // Escape does not grant transient user activation.
     if (key?.key === "Escape") {
+      if (props.enableFind && find.open) {
+        find.closeFind();
+        return;
+      }
       if (expandedImage === null) props.onUnhandledEscape?.();
       return;
     }
@@ -552,6 +718,14 @@ export function HtmlRenderDocument(props: {
     }
     if (key !== undefined) {
       if (isShortcut(key)) {
+        if (
+          props.enableFind &&
+          resolveShortcutCommand(key, keybindings, { context: { previewFocus: true } }) ===
+            "preview.find"
+        ) {
+          find.openFind();
+          return;
+        }
         // A page can report any key. Focus the toolbar so Enter cannot activate a button.
         if (resolveShortcutCommand(key, keybindings) === "chat.citeSelection") {
           pendingCite.current = { chord: key, held: { ...key, modKey: false } };
@@ -582,37 +756,56 @@ export function HtmlRenderDocument(props: {
     view.addEventListener("message", onMessage);
     return () => view.removeEventListener("message", onMessage);
   }, [frameRef]);
+  const iframeElement = (
+    <iframe
+      ref={frameRef}
+      src={src}
+      title={props.title}
+      // Never allow-same-origin: the opaque origin keeps the page out of the app's session.
+      sandbox="allow-scripts allow-forms"
+      // Lets a page's video or image viewer take the screen.
+      allow="fullscreen"
+      loading={props.onUnhandledEscape === undefined ? "lazy" : "eager"}
+      onLoad={(event) => {
+        setLoaded(true);
+        setSelection(null);
+        report("hasLoaded");
+        const frame = event.currentTarget;
+        // A navigation can leave the frame element focused while keys still go to the old document.
+        if (props.onUnhandledEscape !== undefined && frame.ownerDocument.activeElement === frame) {
+          frame.contentWindow?.focus();
+        }
+        // Covers a theme change that landed while the page was loading.
+        postTheme();
+        postShortcuts();
+        if (props.enableFind) {
+          find.handleFrameLoad(frame.contentWindow);
+        }
+      }}
+      // Match the blank document's scheme to avoid dark-mode white flashes, then follow the app after load.
+      className={cn(
+        "border-0 scheme-light",
+        reveal,
+        props.enableFind ? "block size-full" : props.className,
+      )}
+      style={loaded ? { colorScheme: theme.appearance } : undefined}
+    />
+  );
+
   return (
     <>
-      <iframe
-        ref={frameRef}
-        src={src}
-        title={props.title}
-        // Never allow-same-origin: the opaque origin keeps the page out of the app's session.
-        sandbox="allow-scripts allow-forms"
-        // Lets a page's video or image viewer take the screen.
-        allow="fullscreen"
-        loading={props.onUnhandledEscape === undefined ? "lazy" : "eager"}
-        onLoad={(event) => {
-          setLoaded(true);
-          setSelection(null);
-          report("hasLoaded");
-          const frame = event.currentTarget;
-          // A navigation can leave the frame element focused while keys still go to the old document.
-          if (
-            props.onUnhandledEscape !== undefined &&
-            frame.ownerDocument.activeElement === frame
-          ) {
-            frame.contentWindow?.focus();
-          }
-          // Covers a theme change that landed while the page was loading.
-          postTheme();
-          postShortcuts();
-        }}
-        // Match the blank document's scheme to avoid dark-mode white flashes, then follow the app after load.
-        className={cn("border-0 scheme-light", reveal, props.className)}
-        style={loaded ? { colorScheme: theme.appearance } : undefined}
-      />
+      {props.enableFind ? (
+        <div
+          ref={setSurface}
+          className={cn("flex min-h-0 min-w-0 flex-1 flex-col", props.className)}
+          onKeyDown={find.handleSurfaceKeyDown}
+        >
+          {find.renderFindBar()}
+          <div className="relative min-h-0 flex-1">{iframeElement}</div>
+        </div>
+      ) : (
+        iframeElement
+      )}
       {(props.onCite || props.onAskInSideChat) && selection ? (
         <AssistantSelectionMenu
           ref={(menu) => {

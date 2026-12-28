@@ -1,5 +1,6 @@
 import { decodeUndeclaredUtf8Html } from "@t3tools/client-runtime/file-preview";
 import { filePreviewKind, hostPreviewMimeTypeFromExtension } from "@t3tools/shared/filePreview";
+import { FILE_PREVIEW_FIND_SCRIPT } from "@t3tools/shared/htmlRender";
 import { isSvgAttachment } from "@t3tools/shared/image";
 import * as Base64 from "effect/encoding/Base64";
 
@@ -21,9 +22,18 @@ export function archiveImageUrl(
   return { url, revoke: () => URL.revokeObjectURL(url) };
 }
 
+function hasUtf16Bom(bytes: Uint8Array): boolean {
+  return (
+    bytes.byteLength >= 2 &&
+    ((bytes[0] === 0xfe && bytes[1] === 0xff) || (bytes[0] === 0xff && bytes[1] === 0xfe))
+  );
+}
+
 /**
  * A URL for a local file, such as a draft attachment: SVG as a data: URL, like archive images.
  * Browsers read a page that declares no encoding as Windows-1252, so undeclared UTF-8 is labeled.
+ * Local HTML blobs also receive the pure-ASCII find bridge script so in-page Find works inside
+ * the opaque-origin sandboxed iframe without relaxing `sandbox`.
  */
 export async function localFileUrl(
   file: Blob,
@@ -33,11 +43,19 @@ export async function localFileUrl(
     const bytes = new Uint8Array(await file.arrayBuffer());
     return { url: `data:image/svg+xml;base64,${Base64.encode(bytes)}`, revoke: () => undefined };
   }
-  const needsUtf8Label =
-    filePreviewKind({ name, mimeType: file.type }) === "html" &&
-    decodeUndeclaredUtf8Html(await file.arrayBuffer()) !== null;
-  const url = URL.createObjectURL(
-    needsUtf8Label ? file.slice(0, file.size, "text/html;charset=utf-8") : file,
-  );
+  if (filePreviewKind({ name, mimeType: file.type }) === "html") {
+    const buffer = await file.arrayBuffer();
+    const bytes = new Uint8Array(buffer);
+    const needsUtf8Label = decodeUndeclaredUtf8Html(buffer) !== null;
+    const type = needsUtf8Label ? "text/html;charset=utf-8" : file.type || "text/html";
+    const blob = hasUtf16Bom(bytes)
+      ? needsUtf8Label
+        ? file.slice(0, file.size, type)
+        : file
+      : new Blob([file, FILE_PREVIEW_FIND_SCRIPT], { type });
+    const url = URL.createObjectURL(blob);
+    return { url, revoke: () => URL.revokeObjectURL(url) };
+  }
+  const url = URL.createObjectURL(file);
   return { url, revoke: () => URL.revokeObjectURL(url) };
 }

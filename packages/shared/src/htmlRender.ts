@@ -19,11 +19,17 @@ import {
   FILE_PREVIEW_SCROLL_METHOD,
   FILE_PREVIEW_RESTORE_SCROLL_METHOD,
   FILE_PREVIEW_SCROLL_RESTORED_METHOD,
+  FILE_PREVIEW_FIND_METHOD,
+  FILE_PREVIEW_FIND_STEP_METHOD,
+  FILE_PREVIEW_FIND_CLEAR_METHOD,
+  FILE_PREVIEW_FIND_STATE_METHOD,
 } from "./htmlRender/protocol.ts";
 import {
   base as baseCss,
   bootstrap,
   escape,
+  find as filePreviewFind,
+  findWithShortcuts as filePreviewFindWithShortcuts,
   nativeOpenImage,
   selection,
   filePreviewScroll,
@@ -632,6 +638,70 @@ export function filePreviewRestoreScrollMessage(scroll: FilePreviewScroll) {
     params: { x: scroll.x, y: scroll.y },
   } as const;
 }
+
+export interface FilePreviewFindState {
+  readonly requestId: number;
+  readonly total: number;
+  readonly activeIndex: number;
+  readonly truncated?: boolean;
+}
+
+export function filePreviewFindMessage(query: string, requestId: number) {
+  return {
+    jsonrpc: "2.0",
+    method: FILE_PREVIEW_FIND_METHOD,
+    params: { query, requestId },
+  } as const;
+}
+
+export function filePreviewFindStepMessage(direction: 1 | -1, requestId: number) {
+  return {
+    jsonrpc: "2.0",
+    method: FILE_PREVIEW_FIND_STEP_METHOD,
+    params: { direction, requestId },
+  } as const;
+}
+
+export function filePreviewFindClearMessage() {
+  return {
+    jsonrpc: "2.0",
+    method: FILE_PREVIEW_FIND_CLEAR_METHOD,
+    params: {},
+  } as const;
+}
+
+export function readFilePreviewFindState(data: unknown): FilePreviewFindState | undefined {
+  if (typeof data !== "object" || data === null) return undefined;
+  const { jsonrpc, method, params } = data as Record<string, unknown>;
+  if (jsonrpc !== "2.0" || method !== FILE_PREVIEW_FIND_STATE_METHOD) return undefined;
+  if (typeof params !== "object" || params === null) return undefined;
+  const { requestId, total, activeIndex, truncated } = params as Record<string, unknown>;
+  if (
+    typeof requestId !== "number" ||
+    !Number.isSafeInteger(requestId) ||
+    requestId < 0 ||
+    typeof total !== "number" ||
+    !Number.isSafeInteger(total) ||
+    total < 0 ||
+    typeof activeIndex !== "number" ||
+    !Number.isSafeInteger(activeIndex) ||
+    activeIndex < -1 ||
+    (total === 0 ? activeIndex !== -1 : activeIndex >= total)
+  ) {
+    return undefined;
+  }
+  return {
+    requestId,
+    total,
+    activeIndex,
+    ...(truncated === true ? { truncated: true } : {}),
+  };
+}
+
+export const HTML_RENDER_FIND_PARAM = "t3-find";
+export const HTML_PREVIEW_FIND_SHORTCUTS_VALUE = "shortcuts";
+export const HTML_RENDER_FIND_SCRIPT = `<script>${filePreviewFind}</script>`;
+export const FILE_PREVIEW_FIND_SCRIPT = `<script>${filePreviewFindWithShortcuts}</script>`;
 
 export const HTML_RENDER_SELECTION_PARAM = "t3-selection";
 export const HTML_RENDER_SELECTION_SCRIPT = `<script>${selection}</script>`;

@@ -31,6 +31,7 @@ import {
   Code2Icon,
   CopyIcon,
   EyeIcon,
+  SearchIcon,
   Table2Icon,
 } from "lucide-react";
 import { msg, T, useGT, useMessages, Var } from "gt-react";
@@ -42,6 +43,7 @@ import { useFormattingLocale } from "~/i18n/I18nProvider";
 import { useAssetUrlRefresh } from "~/assets/assetUrls";
 import { textDirection } from "~/textDirection";
 import ChatMarkdown from "~/components/ChatMarkdown";
+import { renderedMarkdownFragmentId } from "~/components/chat/markdownFragments";
 import { maskMarkdownFrontmatter } from "@t3tools/shared/markdownFrontmatter";
 import { Button } from "~/components/ui/button";
 import { ScrollArea } from "~/components/ui/scroll-area";
@@ -69,6 +71,9 @@ import {
   FileSurfaceNotice,
   selectRenderedContentOnSelectAll,
 } from "./fileSurfaceChrome";
+import { markdownPieces } from "./markdownPieces";
+import { MarkdownTocPane, MarkdownTocToggleAction, useMarkdownTocOpen } from "./MarkdownToc";
+import { extractMarkdownToc, type MarkdownTocEntry } from "./markdownToc";
 import { RenderedMarkdownFind } from "./RenderedMarkdownFind";
 
 const LargeTextViewer = lazy(() => import("./LargeTextViewer"));
@@ -239,6 +244,11 @@ export function AttachmentFilePreview(props: {
   const [reconnects, setReconnects] = useState(0);
   const [renderedPreferred, setRendered] = useState(true);
   const rendered = renderedPreferred && props.sourceOnly !== true;
+  const [markdownTocOpen, setMarkdownTocOpen] = useMarkdownTocOpen(false);
+  const [activeAttachmentTocKey, setActiveAttachmentTocKey] = useState<string | null>(null);
+  const [htmlFindToggleId, setHtmlFindToggleId] = useState(0);
+  const attachmentMarkdownRef = useRef<HTMLDivElement | null>(null);
+  const mathEnabled = useClientSettings((settings) => settings.mathRenderingEnabled);
   const [revision, setRevision] = useState(0);
   const [content, setContent] = useState<{ text: string; truncated: boolean } | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -367,6 +377,7 @@ export function AttachmentFilePreview(props: {
           mimeType: props.mimeType,
           htmlRender: props.htmlRender === true,
           isLocalFile,
+          findToggleRequestId: htmlFindToggleId,
         }
       : null;
   const usesKeptHtmlSlot = hasKeptHtmlHost && keptHtmlAttachmentTarget !== null;
@@ -463,6 +474,41 @@ export function AttachmentFilePreview(props: {
     loadedViewerUrl.current = url;
   };
 
+  const attachmentMarkdownToc =
+    kind === "markdown" && rendered && content
+      ? extractMarkdownToc(markdownPieces(content.text, mathEnabled))
+      : [];
+  const showAttachmentMarkdownToc = markdownTocOpen && attachmentMarkdownToc.length > 0;
+  const handleSelectAttachmentToc = (entry: MarkdownTocEntry) => {
+    setActiveAttachmentTocKey(entry.key);
+    const root = attachmentMarkdownRef.current;
+    if (!root) return;
+    let target: HTMLElement | null = null;
+    if (entry.id) {
+      for (const element of root.querySelectorAll<HTMLElement>("[id]")) {
+        if (renderedMarkdownFragmentId(element.id) === entry.id) {
+          target = element;
+          break;
+        }
+      }
+    }
+    if (!target) {
+      const targetIndex = attachmentMarkdownToc.indexOf(entry);
+      if (targetIndex >= 0) {
+        let seen = 0;
+        for (const heading of root.querySelectorAll<HTMLElement>("h1, h2, h3, h4, h5, h6")) {
+          if (heading.classList.contains("sr-only")) continue;
+          if (seen === targetIndex) {
+            target = heading;
+            break;
+          }
+          seen += 1;
+        }
+      }
+    }
+    target?.scrollIntoView({ block: "start" });
+  };
+
   const body = keptHtmlAttachmentTarget ? (
     <KeptHtmlPreviewSlot
       key={keptHtmlAttachmentTarget.key}
@@ -488,6 +534,7 @@ export function AttachmentFilePreview(props: {
             threadRef={props.threadRef}
             documentId={props.name}
             reconnects={reconnects}
+            findToggleRequestId={htmlFindToggleId}
             onComplete={handleViewerLoad}
           />
         )
@@ -537,19 +584,29 @@ export function AttachmentFilePreview(props: {
       </Suspense>
     ) : kind === "markdown" && rendered ? (
       <RenderedMarkdownFind fileKey={url} content={content.text} rowCount={1}>
-        <ScrollArea
-          className="min-h-0 flex-1"
-          aria-keyshortcuts="Space Shift+Space"
-          onKeyDown={selectRenderedContentOnSelectAll}
-        >
-          <div data-markdown-find-row={0}>
-            <ChatMarkdown
-              text={maskMarkdownFrontmatter(content.text)}
-              cwd={undefined}
-              className="mx-auto max-w-4xl px-6 py-5"
+        <div className="@container relative flex min-h-0 flex-1 overflow-hidden">
+          {showAttachmentMarkdownToc ? (
+            <MarkdownTocPane
+              entries={attachmentMarkdownToc}
+              activeKey={activeAttachmentTocKey ?? attachmentMarkdownToc[0]?.key ?? null}
+              onSelect={handleSelectAttachmentToc}
+              onClose={() => setMarkdownTocOpen(false)}
             />
-          </div>
-        </ScrollArea>
+          ) : null}
+          <ScrollArea
+            className="min-h-0 min-w-0 flex-1"
+            aria-keyshortcuts="Space Shift+Space"
+            onKeyDown={selectRenderedContentOnSelectAll}
+          >
+            <div ref={attachmentMarkdownRef} data-markdown-find-row={0}>
+              <ChatMarkdown
+                text={maskMarkdownFrontmatter(content.text)}
+                cwd={undefined}
+                className="mx-auto max-w-4xl px-6 py-5"
+              />
+            </div>
+          </ScrollArea>
+        </div>
       </RenderedMarkdownFind>
     ) : (
       <ReadOnlySourcePreview name={props.name} text={content.text} wordWrap={wordWrap} />
@@ -590,6 +647,7 @@ export function AttachmentFilePreview(props: {
       // The page that loads after a reconnect replaces the open one once it is ready.
       documentId={kind === "html" ? props.name : undefined}
       reconnects={reconnects}
+      findToggleRequestId={kind === "html" ? htmlFindToggleId : undefined}
       onComplete={handleViewerLoad}
       // Each mount signs or creates a new URL, so the URL cannot identify the file across visits.
       // A draft keeps its Blob key after upload, so finishing the upload does not reload the PDF.
@@ -682,6 +740,21 @@ export function AttachmentFilePreview(props: {
         >
           <WrapTextIcon className="size-3.5" />
         </FileSurfaceAction>
+      ) : null}
+      {kind === "html" && rendered && (url || usesKeptHtmlSlot) ? (
+        <FileSurfaceAction
+          label={gt`Find in file`}
+          onPress={() => setHtmlFindToggleId((value) => value + 1)}
+        >
+          <SearchIcon className="size-3.5" />
+        </FileSurfaceAction>
+      ) : null}
+      {kind === "markdown" && rendered && content ? (
+        <MarkdownTocToggleAction
+          open={markdownTocOpen}
+          hasHeadings={attachmentMarkdownToc.length > 0}
+          onToggle={() => setMarkdownTocOpen((value) => !value)}
+        />
       ) : null}
       {renderedMode ? (
         <FileSurfaceAction

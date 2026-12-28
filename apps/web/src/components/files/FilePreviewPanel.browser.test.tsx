@@ -1400,6 +1400,63 @@ describe("rendered Markdown fragment links", () => {
       expect(document.querySelector("[data-markdown-fragment-back]")).toBeNull(),
     );
   });
+
+  it("toggles the table of contents sidebar, jumps to virtualized headings, and integrates with the fragment back stack", async () => {
+    using _settings = setup();
+    const style = document.createElement("style");
+    style.textContent = appCss;
+    document.head.append(style);
+    using _style = { [Symbol.dispose]: () => style.remove() };
+    const filler = Array.from(
+      { length: 18 },
+      (_, index) => `### Filler ${index}\n\n${"Paragraph words. ".repeat(80)}`,
+    ).join("\n\n");
+    const doc = [
+      "# 架构总览",
+      "",
+      "## Setup",
+      "",
+      filler,
+      "",
+      "## Setup",
+      "",
+      "## 尾声总结",
+      "",
+      "End of document.",
+    ].join("\n");
+
+    await using screen = await render(
+      <div
+        data-preview-panel-mode="split"
+        style={{ height: 600, width: 900, display: "flex", flexDirection: "column" }}
+      >
+        {markdownPreview(false, doc, "toc-test.md")}
+      </div>,
+    );
+
+    const topHeading = screen.getByRole("heading", { name: "架构总览" });
+    await expect.element(topHeading).toBeInViewport();
+    expect(document.querySelector("[data-markdown-toc]")).toBeNull();
+
+    // Open TOC from header button.
+    const tocToggle = screen.getByRole("button", { name: "Show table of contents" });
+    await userEvent.click(tocToggle);
+    await expect
+      .element(screen.getByRole("navigation", { name: "Table of contents" }))
+      .toBeVisible();
+
+    // Jump to a far virtualized heading via TOC; back button appears so reader can return.
+    await userEvent.click(screen.getByRole("button", { name: "尾声总结" }));
+    await expect.element(screen.getByRole("heading", { name: "尾声总结" })).toBeInViewport();
+    const backButton = screen.getByRole("button", { name: "Back to previous position" });
+    await expect.element(backButton).toBeVisible();
+
+    // Return via Back button, then close TOC to release reading width.
+    await userEvent.click(backButton);
+    await expect.element(topHeading).toBeInViewport();
+    await userEvent.click(screen.getByRole("button", { name: "Hide table of contents" }));
+    expect(document.querySelector("[data-markdown-toc]")).toBeNull();
+  });
 });
 describe("rendered Markdown relative images", () => {
   it.each([["2026-11-23T14:05/README.md", "/workspace/2026-11-23T14:05/diagram.png"]])(

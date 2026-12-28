@@ -16,6 +16,7 @@ import { OwnerWindowContext } from "~/lib/ownerWindow";
 import { render } from "../../../test/render";
 
 import { HtmlRenderDialog } from "../chat/HtmlRenderDialog";
+import { localFileUrl } from "./archiveImageUrl";
 import { BrowserDocumentFrame, HtmlRenderDocument } from "./BrowserDocumentFrame";
 import { PreviewPositionKey } from "./previewPosition";
 
@@ -682,5 +683,126 @@ describe("BrowserDocumentFrame", () => {
       reports.filter((report) => report.source === shown).map((report) => report.y),
       "the next revision was uncovered before it took the reader's position",
     ).toContain(1200);
+  });
+
+  it("supports in-page find from Ctrl+F inside a sandboxed HTML iframe, steps matches, ignores scripts/hidden nodes, and clears on Escape", async () => {
+    using _platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
+    const html = `<!doctype html><html><head><style>.hidden{display:none} .needle-css{color:red}</style></head><body>
+      <script>const needle = "ignored-in-script";</script>
+      <div class="hidden">Needle hidden</div>
+      <p>First <b>Needle</b> match</p>
+      <div style="height:2200px"></div>
+      <p>Second needle match</p>
+    </body></html>`;
+    const src = URL.createObjectURL(
+      new Blob([html + FILE_PREVIEW_SCROLL_SCRIPT], { type: "text/html" }),
+    );
+    using _url = { [Symbol.dispose]: () => URL.revokeObjectURL(src) };
+
+    await using screen = await render(
+      <div className="flex h-75 w-100 flex-col">
+        <BrowserDocumentFrame src={src} title="Searchable" pdf={false} documentId="searchable" />
+      </div>,
+    );
+
+    const frame = screen.getByTitle("Searchable");
+    const iframeEl = frame.element() as HTMLIFrameElement;
+    expect(iframeEl.getAttribute("sandbox")).not.toContain("allow-same-origin");
+
+    await page.frameLocator(frame).getByText("First").click();
+    for (const type of ["rawKeyDown", "keyUp"] as const) {
+      await cdp().send("Input.dispatchKeyEvent", {
+        type,
+        modifiers: 2,
+        key: "f",
+        code: "KeyF",
+        windowsVirtualKeyCode: 70,
+      });
+    }
+
+    const searchbox = screen.getByRole("searchbox", { name: "Find in file" });
+    await expect.element(searchbox).toBeVisible();
+    await expect.element(searchbox).toHaveFocus();
+
+    await userEvent.type(searchbox, "needle");
+    await expect.element(screen.getByRole("status")).toHaveTextContent("1/2");
+
+    await userEvent.keyboard("{Enter}");
+    await expect.element(screen.getByRole("status")).toHaveTextContent("2/2");
+
+    await userEvent.keyboard("{Shift>}{Enter}{/Shift}");
+    await expect.element(screen.getByRole("status")).toHaveTextContent("1/2");
+
+    await userEvent.keyboard("{Escape}");
+    await expect.element(searchbox).not.toBeInTheDocument();
+  });
+
+  it("shows Find unavailable instead of 0/0 when an HTML iframe lacks the find script", async () => {
+    const html = `<!doctype html><html><body><p>Uninstrumented needle text</p></body></html>`;
+    const src = URL.createObjectURL(new Blob([html], { type: "text/html" }));
+    using _url = { [Symbol.dispose]: () => URL.revokeObjectURL(src) };
+
+    const view = (findToggleRequestId: number) => (
+      <div className="flex h-75 w-100 flex-col">
+        <BrowserDocumentFrame
+          src={src}
+          title="Uninstrumented"
+          pdf={false}
+          documentId="uninstrumented"
+          findToggleRequestId={findToggleRequestId}
+        />
+      </div>
+    );
+    await using screen = await render(view(0));
+
+    const iframeEl = screen.getByTitle("Uninstrumented").element() as HTMLIFrameElement;
+    expect(iframeEl.getAttribute("sandbox")).not.toContain("allow-same-origin");
+
+    await screen.rerender(view(1));
+    const searchbox = screen.getByRole("searchbox", { name: "Find in file" });
+    await expect.element(searchbox).toBeVisible();
+    await userEvent.type(searchbox, "needle");
+
+    await vi.waitFor(
+      () => {
+        const status = screen.getByRole("status").element();
+        expect(status.textContent).toBe("Find unavailable");
+      },
+      { timeout: 3000 },
+    );
+    expect(screen.getByRole("button", { name: "Next match" }).element()).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Previous match" }).element()).toBeDisabled();
+  });
+
+  it("supports in-page find on local HTML Blobs built via localFileUrl without relaxing sandbox", async () => {
+    const local = await localFileUrl(
+      new Blob([`<!doctype html><html><body><p>Local alpha</p><p>Second alpha</p></body></html>`], {
+        type: "text/html",
+      }),
+      "local.html",
+    );
+    using _url = { [Symbol.dispose]: () => local.revoke() };
+
+    const view = (findToggleRequestId: number) => (
+      <div className="flex h-75 w-100 flex-col">
+        <BrowserDocumentFrame
+          src={local.url}
+          title="LocalHtml"
+          pdf={false}
+          documentId="local-html"
+          findToggleRequestId={findToggleRequestId}
+        />
+      </div>
+    );
+    await using screen = await render(view(0));
+
+    const iframeEl = screen.getByTitle("LocalHtml").element() as HTMLIFrameElement;
+    expect(iframeEl.getAttribute("sandbox")).not.toContain("allow-same-origin");
+
+    await screen.rerender(view(1));
+    const searchbox = screen.getByRole("searchbox", { name: "Find in file" });
+    await expect.element(searchbox).toBeVisible();
+    await userEvent.type(searchbox, "alpha");
+    await expect.element(screen.getByRole("status")).toHaveTextContent("1/2");
   });
 });

@@ -14,6 +14,7 @@ import {
   useState,
   type MouseEvent as ReactMouseEvent,
 } from "react";
+import { createPortal } from "react-dom";
 
 import { markdownFileChips, type MarkdownLinkBase } from "~/components/chat/markdownFileChips";
 import { renderedMarkdownFragmentId } from "~/components/chat/markdownFragments";
@@ -37,6 +38,8 @@ import {
   type MarkdownScrollPosition,
 } from "./markdownFragmentHistory";
 import { findMarkdownFragment, type MarkdownPiece } from "./markdownPieces";
+import { MarkdownTocPane, MarkdownTocToggleAction, useMarkdownTocOpen } from "./MarkdownToc";
+import { extractMarkdownToc, type MarkdownTocEntry } from "./markdownToc";
 import { createPositionMemory, previewPositionKey } from "./previewPosition";
 import { RenderedMarkdownFind } from "./RenderedMarkdownFind";
 
@@ -133,6 +136,19 @@ function findScopedFragmentTarget(
   }
   return null;
 }
+
+function findVisibleHeadingByOrdinal(row: HTMLElement, ordinalInPiece: number): HTMLElement | null {
+  let seen = 0;
+  for (const heading of row.querySelectorAll<HTMLElement>("h1, h2, h3, h4, h5, h6")) {
+    if (heading.classList.contains("sr-only")) continue;
+    if (seen === ordinalInPiece) return heading;
+    seen += 1;
+  }
+  return null;
+}
+
+const TOC_OVERLAY_BREAKPOINT_PX = 560;
+const TOC_ACTIVE_HEADING_OFFSET_PX = 36;
 
 /**
  * The virtualized list mounts only some pieces, so a selection that holds all of it copies the
@@ -246,6 +262,10 @@ export function ChunkedMarkdown(props: {
   readonly relativePath: string;
   readonly threadRef: ScopedThreadRef;
   readonly workspaceMutationId: string | null;
+  /** Host header slot for the table-of-contents toggle button. */
+  readonly actionsTarget?: HTMLElement | null | undefined;
+  /** Persist the user's open/closed TOC preference across files (false in modal dialogs). */
+  readonly persistTocState?: boolean;
   readonly onTaskListChange?:
     | ((input: { readonly markerOffset: number; readonly checked: boolean }) => void)
     | undefined;
@@ -259,6 +279,14 @@ export function ChunkedMarkdown(props: {
   const selectedRows = useSelectedRowIndices(container);
   const listRef = useRef<LegendListRef | null>(null);
   const navigationIdRef = useRef(0);
+  const tocEntries = extractMarkdownToc(pieces);
+  const [tocOpen, setTocOpen] = useMarkdownTocOpen(props.persistTocState === true);
+  const showToc = tocOpen && tocEntries.length > 0;
+  const [activeTocState, setActiveTocState] = useState<{
+    readonly positionKey: string;
+    readonly key: string | null;
+  }>({ positionKey: "", key: null });
+  const tocScrollFrameRef = useRef<number | null>(null);
   const configAtom = serverEnvironment.configValueAtom(props.threadRef.environmentId);
   const homeDirectory = useAtomValue(configAtom, (config) => config?.homeDirectory);
   const windowsDrivePaths = useAtomValue(
@@ -285,6 +313,66 @@ export function ChunkedMarkdown(props: {
     historyState.positionKey === positionKey
       ? historyState.depth
       : fragmentHistory.count(positionKey);
+  const activeTocKey =
+    activeTocState.positionKey === positionKey &&
+    tocEntries.some((entry) => entry.key === activeTocState.key)
+      ? activeTocState.key
+      : (tocEntries[0]?.key ?? null);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- cancels any pending active-heading measurement frame on unmount or when TOC closes
+  useEffect(() => {
+    return () => {
+      if (tocScrollFrameRef.current !== null) {
+        view.cancelAnimationFrame(tocScrollFrameRef.current);
+        tocScrollFrameRef.current = null;
+      }
+    };
+  }, [showToc, positionKey, view]);
+
+  const updateActiveTocHeading = useEffectEvent(() => {
+    if (!showToc || tocEntries.length === 0) return;
+    const listContainer = containerRef.current;
+    const listState = listRef.current?.getState();
+    if (!listContainer || !listState) return;
+    const threshold = listContainer.getBoundingClientRect().top + TOC_ACTIVE_HEADING_OFFSET_PX;
+    let currentKey: string | null = null;
+    for (const entry of tocEntries) {
+      if (entry.pieceIndex < listState.start) {
+        currentKey = entry.key;
+        continue;
+      }
+      const row = listContainer.querySelector<HTMLElement>(
+        `[data-markdown-find-row="${entry.pieceIndex}"]`,
+      );
+      if (!row) {
+        if (entry.pieceIndex <= listState.start) currentKey = entry.key;
+        break;
+      }
+      const element = entry.id
+        ? findScopedFragmentTarget(row, entry.id)
+        : findVisibleHeadingByOrdinal(row, entry.ordinalInPiece);
+      if (!element) continue;
+      if (element.getBoundingClientRect().top <= threshold) {
+        currentKey = entry.key;
+      } else {
+        break;
+      }
+    }
+    const resolved = currentKey ?? tocEntries[0]?.key ?? null;
+    setActiveTocState((current) =>
+      current.positionKey === positionKey && current.key === resolved
+        ? current
+        : { positionKey, key: resolved },
+    );
+  });
+
+  const scheduleActiveTocUpdate = () => {
+    if (!showToc || tocScrollFrameRef.current !== null) return;
+    tocScrollFrameRef.current = view.requestAnimationFrame(() => {
+      tocScrollFrameRef.current = null;
+      updateActiveTocHeading();
+    });
+  };
 
   const focusScroller = () => {
     const node = listRef.current?.getScrollableNode() ?? null;
@@ -377,6 +465,51 @@ export function ChunkedMarkdown(props: {
     return shown;
   };
 
+  const navigateToDestination = (destination: {
+    readonly index: number;
+    readonly id: string;
+    readonly ordinalInPiece?: number;
+  }) => {
+    const activeList = listRef.current;
+    if (activeList) {
+      const scrollNode = activeList.getScrollableNode() ?? null;
+      const observedScrollTop = isHTMLElementOfAnyWindow(scrollNode)
+        ? scrollNode.scrollTop
+        : undefined;
+      const origin = captureMarkdownScrollPosition(
+        activeList.getState(),
+        pieces.length,
+        observedScrollTop,
+      );
+      if (origin !== null) {
+        const depth = fragmentHistory.push(positionKey, origin);
+        setHistoryState({ positionKey, depth });
+      }
+    }
+
+    const navId = ++navigationIdRef.current;
+    const { index, id, ordinalInPiece } = destination;
+    const findMounted = () => {
+      const row = containerRef.current?.querySelector<HTMLElement>(
+        `[data-markdown-find-row="${index}"]`,
+      );
+      if (!row) return null;
+      if (id) return findScopedFragmentTarget(row, id);
+      return ordinalInPiece !== undefined ? findVisibleHeadingByOrdinal(row, ordinalInPiece) : null;
+    };
+    const mounted = findMounted();
+    if (mounted) {
+      mounted.scrollIntoView({ block: "start" });
+      focusScroller();
+      return;
+    }
+    void activeList?.scrollToIndex({ index, viewPosition: 0, animated: false }).then(() => {
+      if (navigationIdRef.current !== navId || listRef.current !== activeList) return;
+      findMounted()?.scrollIntoView({ block: "start" });
+      focusScroller();
+    });
+  };
+
   const handleFragmentClickCapture = (event: ReactMouseEvent<HTMLDivElement>) => {
     if (
       event.defaultPrevented ||
@@ -399,43 +532,20 @@ export function ChunkedMarkdown(props: {
 
     event.preventDefault();
     event.stopPropagation();
+    navigateToDestination(destination);
+  };
 
-    const activeList = listRef.current;
-    if (activeList) {
-      const scrollNode = activeList.getScrollableNode() ?? null;
-      const observedScrollTop = isHTMLElementOfAnyWindow(scrollNode)
-        ? scrollNode.scrollTop
-        : undefined;
-      const origin = captureMarkdownScrollPosition(
-        activeList.getState(),
-        pieces.length,
-        observedScrollTop,
-      );
-      if (origin !== null) {
-        const depth = fragmentHistory.push(positionKey, origin);
-        setHistoryState({ positionKey, depth });
-      }
-    }
-
-    const navId = ++navigationIdRef.current;
-    const { index, id } = destination;
-    const findMounted = () => {
-      const row = containerRef.current?.querySelector<HTMLElement>(
-        `[data-markdown-find-row="${index}"]`,
-      );
-      return row ? findScopedFragmentTarget(row, id) : null;
-    };
-    const mounted = findMounted();
-    if (mounted) {
-      mounted.scrollIntoView({ block: "start" });
-      focusScroller();
-      return;
-    }
-    void activeList?.scrollToIndex({ index, viewPosition: 0, animated: false }).then(() => {
-      if (navigationIdRef.current !== navId || listRef.current !== activeList) return;
-      findMounted()?.scrollIntoView({ block: "start" });
-      focusScroller();
+  const handleTocSelect = (entry: MarkdownTocEntry) => {
+    setActiveTocState({ positionKey, key: entry.key });
+    navigateToDestination({
+      index: entry.pieceIndex,
+      id: entry.id,
+      ordinalInPiece: entry.ordinalInPiece,
     });
+    const surfaceWidth = surfaceRef.current?.clientWidth ?? 0;
+    if (surfaceWidth > 0 && surfaceWidth < TOC_OVERLAY_BREAKPOINT_PX) {
+      setTocOpen(false);
+    }
   };
 
   const list = (
@@ -472,6 +582,7 @@ export function ChunkedMarkdown(props: {
             index: list.start,
             viewOffset: list.positionAtIndex(list.start) - list.scroll,
           });
+          scheduleActiveTocUpdate();
         }}
         // Rows re-render only when this changes; a new workspace revision re-mints their images.
         extraData={props.workspaceMutationId}
@@ -515,6 +626,13 @@ export function ChunkedMarkdown(props: {
 
   const backShortcutLabel = isMacPlatform(navigator.platform) ? "⌥←" : "Alt+←";
   const backButtonLabel = gt`Back to previous position`;
+  const tocToggle = (
+    <MarkdownTocToggleAction
+      open={tocOpen}
+      hasHeadings={tocEntries.length > 0}
+      onToggle={() => setTocOpen((current) => !current)}
+    />
+  );
 
   return (
     <RenderedMarkdownFind
@@ -527,33 +645,47 @@ export function ChunkedMarkdown(props: {
         listRef.current?.scrollToIndex({ index: row, viewPosition: 0, animated: false })
       }
     >
-      <div ref={surfaceRef} className="relative flex min-h-0 flex-1 flex-col">
-        {list}
-        {backCount > 0 ? (
-          <div className="pointer-events-none absolute end-5 bottom-4 z-10 select-none">
-            <SharedTooltipTrigger
-              label={`${backButtonLabel} (${backShortcutLabel})`}
-              side="top"
-              render={
-                <Button
-                  variant="glass"
-                  size="sm-pill"
-                  className="pointer-events-auto gap-1.5 text-xs"
-                  aria-label={backButtonLabel}
-                  aria-keyshortcuts="Alt+ArrowLeft"
-                  data-markdown-fragment-back
-                  onClick={handleJumpBack}
-                >
-                  <ArrowLeftIcon className="size-3.5" />
-                  <span>{gt`Back`}</span>
-                  {backCount > 1 ? (
-                    <span className="text-muted-foreground tabular-nums">({backCount})</span>
-                  ) : null}
-                </Button>
-              }
-            />
-          </div>
+      {props.actionsTarget ? createPortal(tocToggle, props.actionsTarget) : null}
+      <div ref={surfaceRef} className="@container relative flex min-h-0 flex-1 overflow-hidden">
+        {showToc ? (
+          <MarkdownTocPane
+            entries={tocEntries}
+            activeKey={activeTocKey}
+            onSelect={handleTocSelect}
+            onClose={() => {
+              setTocOpen(false);
+              focusScroller();
+            }}
+          />
         ) : null}
+        <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+          {list}
+          {backCount > 0 ? (
+            <div className="pointer-events-none absolute end-5 bottom-4 z-10 select-none">
+              <SharedTooltipTrigger
+                label={`${backButtonLabel} (${backShortcutLabel})`}
+                side="top"
+                render={
+                  <Button
+                    variant="glass"
+                    size="sm-pill"
+                    className="pointer-events-auto gap-1.5 text-xs"
+                    aria-label={backButtonLabel}
+                    aria-keyshortcuts="Alt+ArrowLeft"
+                    data-markdown-fragment-back
+                    onClick={handleJumpBack}
+                  >
+                    <ArrowLeftIcon className="size-3.5" />
+                    <span>{gt`Back`}</span>
+                    {backCount > 1 ? (
+                      <span className="text-muted-foreground tabular-nums">({backCount})</span>
+                    ) : null}
+                  </Button>
+                }
+              />
+            </div>
+          ) : null}
+        </div>
       </div>
     </RenderedMarkdownFind>
   );

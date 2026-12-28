@@ -11,6 +11,7 @@ import { transformMarkdownUrls } from "~/components/chat/markdownRenderer";
 import { markdownUrlTransform } from "~/components/chat/markdownUrlTransform";
 import { hastSize } from "~/markdown/htmlBlocks";
 import { wordsBlocks } from "~/markdown/wordsHast";
+import { extractHastHeadings, type MarkdownHeading } from "./markdownToc";
 
 // About one screen of rendered Markdown.
 const PIECE_TARGET_SIZE = 4 * 1024;
@@ -36,6 +37,8 @@ export interface MarkdownPiece {
   readonly findTree: Root;
   /** Every id in `tree`, in order, as they are before `renderedMarkdownFragmentId`. */
   readonly ids: readonly string[];
+  /** Visible headings in `tree` in document order, with rendered fragment ids. */
+  readonly headings: readonly MarkdownHeading[];
   /** The text of a block that is too large to render, to show in its place. */
   readonly plainText: string | undefined;
 }
@@ -154,21 +157,27 @@ function treeIds(node: Nodes): string[] {
   return [...(typeof id === "string" ? [id] : []), ...node.children.flatMap(treeIds)];
 }
 
+const EMPTY_HEADINGS: readonly MarkdownHeading[] = [];
+
 /** Builds a piece's tree when something first shows or searches it. */
 class LazyPiece implements MarkdownPiece {
   #content: Content | undefined;
   #findTree: Root | undefined;
+  #cachedHeadings: readonly MarkdownHeading[] | undefined;
   readonly #read: (mathSearch: boolean) => Content;
   readonly #headingIds: () => readonly string[] | null;
+  readonly #headings: () => readonly MarkdownHeading[] | null;
   readonly #size: number;
   constructor(
     size: number,
     read: (mathSearch: boolean) => Content,
     headingIds: () => readonly string[] | null,
+    headings: () => readonly MarkdownHeading[] | null,
   ) {
     this.#size = size;
     this.#read = read;
     this.#headingIds = headingIds;
+    this.#headings = headings;
   }
   get #built() {
     return (this.#content ??= this.#read(false));
@@ -188,6 +197,10 @@ class LazyPiece implements MarkdownPiece {
   get ids() {
     return this.#headingIds() ?? treeIds(this.tree);
   }
+  get headings() {
+    if (this.#size > PIECE_MAX_SIZE) return EMPTY_HEADINGS;
+    return (this.#cachedHeadings ??= this.#headings() ?? extractHastHeadings(this.tree));
+  }
   get plainText() {
     return this.#size > PIECE_MAX_SIZE
       ? plainText(this.tree).replace(/^\n+/, "").trimEnd()
@@ -201,7 +214,7 @@ class LazyPiece implements MarkdownPiece {
  */
 export function markdownPieces(markdown: string, math: boolean): readonly MarkdownPiece[] {
   const text = maskMarkdownFrontmatter(markdown);
-  const { blocks, hast, headingIds } = wordsBlocks(text, math);
+  const { blocks, hast, headingIds, headings } = wordsBlocks(text, math);
   const read = (first: number, last: number, mathSearch: boolean) => {
     const tree = hast(first, last, mathSearch);
     transformMarkdownUrls(tree, markdownUrlTransform);
@@ -220,6 +233,7 @@ export function markdownPieces(markdown: string, math: boolean): readonly Markdo
           size,
           () => content,
           () => null,
+          () => null,
         );
       });
     }
@@ -230,6 +244,7 @@ export function markdownPieces(markdown: string, math: boolean): readonly Markdo
         size,
         (mathSearch) => toContent(read(first, last, mathSearch), text),
         () => headingIds(first, last),
+        () => headings(first, last),
       ),
     ];
   });

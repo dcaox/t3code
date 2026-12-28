@@ -124,6 +124,7 @@ function KeptWorkspaceHtmlFrame(props: {
         refreshRevision={active ? target.refreshRevision : shown.refreshRevision}
         checkRevision={active ? activationCount : shown.checkRevision}
         hideSave={target.hideSave}
+        findToggleRequestId={target.findToggleRequestId}
       />
     </PreviewPositionKey>
   );
@@ -188,6 +189,7 @@ function KeptAttachmentHtmlFrame(props: { readonly target: KeptAttachmentHtmlTar
       threadRef={target.threadRef}
       documentId={target.name}
       reconnects={page.reconnects}
+      findToggleRequestId={target.findToggleRequestId}
       onComplete={() => setCompleteSrc(page.src)}
     />
   );

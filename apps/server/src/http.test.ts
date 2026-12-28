@@ -42,7 +42,7 @@ import {
   DESKTOP_READINESS_PROOF_PATH,
   isValidDesktopReadinessProof,
 } from "@t3tools/shared/desktopReadinessProof";
-import { FILE_PREVIEW_SCROLL_SCRIPT } from "@t3tools/shared/htmlRender";
+import { FILE_PREVIEW_FIND_SCRIPT, FILE_PREVIEW_SCROLL_SCRIPT } from "@t3tools/shared/htmlRender";
 
 import { openMediaFile } from "./assets/MediaFile.ts";
 import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
@@ -1194,6 +1194,42 @@ describe("asset conditional requests", () => {
         expect(oversized.headers.get("cache-control")).toBe("private, no-cache");
         expect(oversized.headers.get("etag")).toBeNull();
         expect(oversized.headers.get("last-modified")).toBeNull();
+
+        // Oversized file-preview HTML with htmlRenderScript streams the find bridge without buffering or mtime ETag.
+        const oversizedWithFind = HttpServerResponse.toWeb(
+          yield* assetFileResponse(
+            {
+              path: oversizedPage,
+              renderIntent: "file-preview",
+              htmlRenderScript: FILE_PREVIEW_FIND_SCRIPT,
+            },
+            undefined,
+            undefined,
+            "GET",
+            false,
+            { ifNoneMatch: "*" },
+          ),
+        );
+        expect(oversizedWithFind.status).toBe(200);
+        expect(oversizedWithFind.headers.get("cache-control")).toBe("private, no-cache");
+        expect(oversizedWithFind.headers.get("etag")).toBeNull();
+        expect(oversizedWithFind.headers.get("last-modified")).toBeNull();
+        const oversizedBody = yield* Effect.promise(() => oversizedWithFind.text());
+        expect(oversizedBody.endsWith(FILE_PREVIEW_FIND_SCRIPT)).toBe(true);
+
+        // Ordinary HTML attachment (no renderIntent) with htmlRenderScript streams the find bridge with a script-hashed ETag.
+        const plainAttachment = HttpServerResponse.toWeb(
+          yield* assetFileResponse({
+            path: page,
+            mimeType: "text/html",
+            htmlRenderScript: FILE_PREVIEW_FIND_SCRIPT,
+          }),
+        );
+        expect(plainAttachment.status).toBe(200);
+        expect(plainAttachment.headers.get("etag")).toMatch(/^W\/"/);
+        expect(yield* Effect.promise(() => plainAttachment.text())).toBe(
+          "<h1>v2</h1>" + FILE_PREVIEW_FIND_SCRIPT,
+        );
       }).pipe(Effect.provide(layerFileResponse)),
   );
 

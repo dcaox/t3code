@@ -9,6 +9,7 @@ import {
   Code2Icon,
   EyeIcon,
   QuoteIcon,
+  SearchIcon,
   Table2Icon,
 } from "lucide-react";
 import { msg, T, useGT, useMessages, Var, plural, part } from "gt-react";
@@ -1317,6 +1318,8 @@ function RenderedMarkdownSurface({
   threadRef,
   workspaceMutationId,
   readOnly,
+  actionsTarget,
+  persistTocState,
   onPendingChange,
 }: Omit<
   EditableFileSurfaceProps,
@@ -1331,6 +1334,8 @@ function RenderedMarkdownSurface({
   threadRef: ScopedThreadRef;
   readOnly: boolean;
   workspaceMutationId: string | null;
+  actionsTarget?: HTMLElement | null | undefined;
+  persistTocState?: boolean;
 }) {
   const saveTarget = { environmentId, cwd, relativePath };
   useFileSaveSession(saveTarget, onPendingChange);
@@ -1354,6 +1359,8 @@ function RenderedMarkdownSurface({
       relativePath={relativePath}
       threadRef={threadRef}
       workspaceMutationId={workspaceMutationId}
+      actionsTarget={actionsTarget}
+      persistTocState={persistTocState === true}
       onTaskListChange={onTaskListChange}
     />
   );
@@ -1508,6 +1515,7 @@ function FilePreviewPanelContent({
     m,
   );
   const [fileRefreshRevision, setFileRefreshRevision] = useState(0);
+  const [htmlFindToggleId, setHtmlFindToggleId] = useState(0);
   const attemptedPath = file.readError?.resolvedPath ?? file.readError?.operationPath;
   // Folder links fail file reads; retain mutation refresh to detect conversion to files. Host folders own
   // roots; folderTrail keeps descendants.
@@ -1916,6 +1924,14 @@ function FilePreviewPanelContent({
               <WrapTextIcon className="size-3.5" />
             </FileSurfaceAction>
           ) : null}
+          {renderBrowserFile && !isPdf ? (
+            <FileSurfaceAction
+              label={gt`Find in file`}
+              onPress={() => setHtmlFindToggleId((value) => value + 1)}
+            >
+              <SearchIcon className="size-3.5" />
+            </FileSurfaceAction>
+          ) : null}
           {canToggleRendered && renderedMode ? (
             <FileSurfaceAction
               label={renderedToggleLabel(renderedMode, rendered, m)}
@@ -2212,6 +2228,7 @@ function FilePreviewPanelContent({
                   workspaceMutationId,
                   refreshRevision: fileRefreshRevision,
                   hideSave: savesSelection,
+                  findToggleRequestId: htmlFindToggleId,
                 }}
                 fallback={
                   <WorkspaceBrowserPreview
@@ -2225,6 +2242,7 @@ function FilePreviewPanelContent({
                     workspaceMutationId={workspaceMutationId}
                     refreshRevision={fileRefreshRevision}
                     hideSave={savesSelection}
+                    findToggleRequestId={htmlFindToggleId}
                   />
                 }
               />
@@ -2240,6 +2258,7 @@ function FilePreviewPanelContent({
                 workspaceMutationId={workspaceMutationId}
                 refreshRevision={fileRefreshRevision}
                 hideSave={savesSelection}
+                findToggleRequestId={htmlFindToggleId}
               />
             )
           ) : relativePath && absolutePath && showsLargeText ? (
@@ -2261,6 +2280,8 @@ function FilePreviewPanelContent({
               revealLine={revealLine}
               revealRequestId={revealRequestId}
               wordWrap={wordWrap}
+              actionsTarget={showsHeader && renderMarkdown ? documentActionsSlot : undefined}
+              persistTocState={!dialog}
               onQuoteSelection={(selection) => quoteReadOnlySelection(relativePath, selection)}
             />
           ) : relativePath &&
@@ -2336,6 +2357,8 @@ function FilePreviewPanelContent({
                 readOnly={
                   file.data.truncated || file.data.readOnly === true || isHostFile || !canWriteFiles
                 }
+                actionsTarget={showsHeader ? documentActionsSlot : undefined}
+                persistTocState={!dialog}
                 onPendingChange={handlePendingChange}
               />
             ) : tableDelimiter && renderTable ? (
@@ -2524,6 +2547,8 @@ export function WorkspaceLargeTextPreview(props: {
   revealLine: number | null;
   revealRequestId: number;
   wordWrap: boolean;
+  actionsTarget?: HTMLElement | null | undefined;
+  persistTocState?: boolean;
   onQuoteSelection?: (selection: ReadOnlySourceQuoteSelection) => void;
 }) {
   const m = useMessages();
@@ -2604,6 +2629,8 @@ export function WorkspaceLargeTextPreview(props: {
       revealLine={props.revealLine}
       revealRequestId={props.revealRequestId}
       wordWrap={props.wordWrap}
+      actionsTarget={props.actionsTarget}
+      persistTocState={props.persistTocState === true}
       {...(props.onQuoteSelection ? { onQuoteSelection: props.onQuoteSelection } : {})}
     />
   );

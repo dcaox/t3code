@@ -29,6 +29,7 @@ export interface KeptWorkspaceHtmlTarget {
   readonly workspaceMutationId: string | null;
   readonly refreshRevision: number;
   readonly hideSave: boolean;
+  readonly findToggleRequestId?: number | undefined;
 }
 
 export interface KeptAttachmentHtmlTarget {
@@ -43,6 +44,7 @@ export interface KeptAttachmentHtmlTarget {
   readonly mimeType: string;
   readonly htmlRender: boolean;
   readonly isLocalFile: boolean;
+  readonly findToggleRequestId?: number | undefined;
 }
 
 export type KeptHtmlPreviewTarget = KeptWorkspaceHtmlTarget | KeptAttachmentHtmlTarget;
@@ -147,7 +149,8 @@ function sameTarget(left: KeptHtmlPreviewTarget, right: KeptHtmlPreviewTarget): 
       left.positionKey === right.positionKey &&
       left.workspaceMutationId === right.workspaceMutationId &&
       left.refreshRevision === right.refreshRevision &&
-      left.hideSave === right.hideSave
+      left.hideSave === right.hideSave &&
+      left.findToggleRequestId === right.findToggleRequestId
     );
   }
   if (left.kind === "attachment" && right.kind === "attachment") {
@@ -162,7 +165,8 @@ function sameTarget(left: KeptHtmlPreviewTarget, right: KeptHtmlPreviewTarget): 
       left.name === right.name &&
       left.mimeType === right.mimeType &&
       left.htmlRender === right.htmlRender &&
-      left.isLocalFile === right.isLocalFile
+      left.isLocalFile === right.isLocalFile &&
+      left.findToggleRequestId === right.findToggleRequestId
     );
   }
   return false;
