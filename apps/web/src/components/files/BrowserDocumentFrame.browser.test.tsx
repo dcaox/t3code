@@ -709,7 +709,7 @@ describe("BrowserDocumentFrame", () => {
     const iframeEl = frame.element() as HTMLIFrameElement;
     expect(iframeEl.getAttribute("sandbox")).not.toContain("allow-same-origin");
 
-    await page.frameLocator(frame).getByText("First").click();
+    await page.frameLocator(frame).getByText("First", { exact: false }).click();
     for (const type of ["rawKeyDown", "keyUp"] as const) {
       await cdp().send("Input.dispatchKeyEvent", {
         type,
