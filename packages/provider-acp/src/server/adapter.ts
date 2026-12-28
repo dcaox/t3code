@@ -161,13 +161,19 @@ import {
 import * as AcpSessionRuntime from "./AcpSessionRuntime.ts";
 import {
   ACP_AUTO_RETRY_DELAYS_MS,
+  ACP_AUTO_RETRY_MIN_WINDOW_MS,
   ACP_AUTO_RETRY_PROMPT,
+  ACP_AUTO_RETRY_RECONNECT_AFTER_FAILURES,
+  ACP_EMPTY_RESPONSE_MAX_RETRIES,
   ACP_EMPTY_RESPONSE_RETRY_PROMPT,
   ACP_AUTO_RETRY_RECONNECT_TIMEOUT,
   ACP_MAX_NATIVE_RETRY_INACTIVITY_EXTENSIONS,
   ACP_OPEN_SESSION_RETRY_DELAYS_MS,
+  buildAcpAutoRetryDelaysMs,
   isAutoRetryableOpenSessionError,
   isAutoRetryablePromptError,
+  isKnownTransientErrorBannerText,
+  isPermanentAcpError,
   unwrapAcpRequestError,
 } from "./acpAutoRetry.ts";
 import {
@@ -242,8 +248,11 @@ function formatAcpAppContextEntry(entry: AcpAppContextEntry): string {
 
 export {
   ACP_AUTO_RETRY_DELAYS_MS,
+  ACP_AUTO_RETRY_MIN_WINDOW_MS,
   ACP_AUTO_RETRY_PROMPT,
+  ACP_EMPTY_RESPONSE_MAX_RETRIES,
   ACP_OPEN_SESSION_RETRY_DELAYS_MS,
+  buildAcpAutoRetryDelaysMs,
   isAutoRetryableOpenSessionError,
 };
 
@@ -2183,6 +2192,8 @@ interface ActiveAcpTurn {
   readonly subagentsBySessionId: Map<string, ActiveAcpSubagent>;
   readonly pendingSubagentNotifications: Map<string, Array<EffectAcpSchema.SessionNotification>>;
   readonly unawaitedToolCallIds: Set<string>;
+  /** Compaction IDs whose completion has already reset the turn's auto-retry budget. */
+  readonly completedCompactionIds: Set<string>;
   readonly plans: Map<
     string,
     {
@@ -2222,8 +2233,12 @@ interface ActiveAcpTurn {
   outcomeResumed: boolean;
   /** The turn already sent an automatic recovery prompt specifically after a blank reply. */
   blankReplyResumed: boolean;
-  /** Bounded outer auto-retry attempts consumed by this turn. */
+  /** Bounded outer auto-retry attempts consumed by consecutive transient failures. */
   autoRetryCount: number;
+  /** Bounded auto-retry attempts consumed by empty/blank replies (capped separately from 12h network backoff). */
+  blankReplyRetryCount: number;
+  /** Prefix of visible assistant text received in the current prompt attempt, used to detect substantive progress without resetting on error banners. */
+  attemptAssistantText: string;
   /** Active backoff / reconnect recovery fiber, interrupted on Stop, manual steer, or finalize. */
   autoRetryFiber: Fiber.Fiber<void> | undefined;
   /** True once at least one prompt RPC in this turn was dispatched to the agent or produced output. */
@@ -4081,6 +4096,10 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             ? undefined
             : Duration.toMillis(flavor.unsettledReplyVerifyGrace);
         const autoRetryDelaysMs = flavor.autoRetryDelaysMs ?? [];
+        const resetAutoRetryProgress = (context: ActiveAcpTurn) => {
+          context.autoRetryCount = 0;
+          context.blankReplyRetryCount = 0;
+        };
         const cancelAutoRetry = Effect.fnUntraced(function* (context: ActiveAcpTurn) {
           const fiber = context.autoRetryFiber;
           context.autoRetryFiber = undefined;
@@ -6909,6 +6928,16 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             acpSubagentStatusBlocksTurnSettlement(subagent.task.status),
           );
 
+        const hasRunningUnawaitedTurnTools = (context: ActiveAcpTurn): boolean => {
+          for (const toolCallId of context.unawaitedToolCallIds) {
+            const tool = context.tools.get(toolCallId);
+            if (tool === undefined) continue;
+            const status = toolStatus(tool.status);
+            if (status === "pending" || status === "running") return true;
+          }
+          return false;
+        };
+
         const emitTool = Effect.fnUntraced(function* (
           context: ActiveAcpTurn,
           incoming: AcpToolCallState,
@@ -8348,6 +8377,41 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           // The activeSessionId yield may let idle/prompt settlement finalize this context.
           if (context.finalized) return;
           if (
+            update.sessionUpdate === "agent_message_chunk" ||
+            update.sessionUpdate === "agent_message"
+          ) {
+            const incomingText =
+              update.sessionUpdate === "agent_message_chunk"
+                ? (acpContentBlockDisplayText(update.content) ?? "")
+                : (update.content ?? [])
+                    .map((content) => acpContentBlockDisplayText(content) ?? "")
+                    .join("\n");
+            if (incomingText.length > 0 && context.attemptAssistantText.length < 512) {
+              context.attemptAssistantText = (context.attemptAssistantText + incomingText).slice(
+                0,
+                512,
+              );
+            }
+          } else if (
+            context.autoRetryFiber === undefined &&
+            ((update.sessionUpdate === "tool_call" && update.status !== "failed") ||
+              (update.sessionUpdate === "compaction_update" &&
+                (update.status === "completed" || (update.status as string) === "succeeded") &&
+                !context.completedCompactionIds.has(update.compactionId)))
+          ) {
+            if (update.sessionUpdate === "compaction_update") {
+              context.completedCompactionIds.add(update.compactionId);
+            }
+            // A real tool invocation or newly completed compaction confirms upstream progress; reset backoff budget.
+            resetAutoRetryProgress(context);
+          }
+          const isErrorBannerChunk =
+            (update.sessionUpdate === "agent_message_chunk" ||
+              update.sessionUpdate === "agent_message") &&
+            context.attemptAssistantText.trim().length > 0 &&
+            isKnownTransientErrorBannerText(context.attemptAssistantText);
+          if (
+            !isErrorBannerChunk &&
             update.sessionUpdate !== "tool_call_update" &&
             update.sessionUpdate !== "plan" &&
             update.sessionUpdate !== "plan_update" &&
@@ -10333,6 +10397,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
         const activateSession = Effect.fnUntraced(function* (
           sessionId: string,
           threadId: ThreadId | null,
+          options?: { readonly retryStartupErrors?: boolean },
         ) {
           const initialFailure = yield* Ref.modify(initialSessionActivationFailure, (failure) =>
             failure?.sessionId === sessionId ? [failure.error, null] : [undefined, failure],
@@ -10366,7 +10431,10 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                 break;
               }
               const error = attemptExit.failure;
-              const retryDelayMs = openSessionRetryDelaysMs[attempt];
+              const retryDelayMs =
+                options?.retryStartupErrors === false
+                  ? undefined
+                  : openSessionRetryDelaysMs[attempt];
               if (retryDelayMs !== undefined && (yield* isRetryableStartupError(error))) {
                 yield* cleanupFailedStartupAttempt();
                 yield* Effect.logWarning("retrying ACP session activation after transient error", {
@@ -11815,7 +11883,14 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                 failed.threadDisposition !== "broken" &&
                 autoRetryDelaysMs.length > 0 &&
                 isAutoRetryablePromptError(failed.failure, failed.failure, true) &&
-                (yield* scheduleAutoRecovery(context, failed.failure, true, failed.resumeWith))
+                (yield* scheduleAutoRecovery(
+                  context,
+                  failed.failure,
+                  true,
+                  failed.resumeWith,
+                  undefined,
+                  failed.blankReply === true,
+                ))
               ) {
                 return "retired" as const;
               }
@@ -12310,6 +12385,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           },
         ): Effect.Effect<void> => {
           const sequence = ++context.promptSequence;
+          context.attemptAssistantText = "";
           const toolsBefore = context.tools.size;
           const superseded = () => context.promptSequence !== sequence;
           const rollbackOfferedAppContext = () => {
@@ -12574,6 +12650,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                       : false;
                   if (context.finalized) return;
                   if (deferredBackgroundWork || pendingReply) {
+                    resetAutoRetryProgress(context);
                     if (!pendingReply && !pendingSteerReply) {
                       yield* settlePendingPromptSteers(context, status);
                     }
@@ -12655,6 +12732,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                       return;
                     }
                   }
+                  resetAutoRetryProgress(context);
                   yield* finalizeTurn(context, status);
                 }),
               ).pipe(
@@ -12706,6 +12784,13 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                     autoRetryDelaysMs.length > 0 &&
                     isAutoRetryablePromptError(resolvedFailure, failure, agentAnswered)
                   ) {
+                    if (
+                      !agentAnswered &&
+                      context.attemptAssistantText.trim().length > 0 &&
+                      !isKnownTransientErrorBannerText(context.attemptAssistantText)
+                    ) {
+                      resetAutoRetryProgress(context);
+                    }
                     if (!agentAnswered) {
                       yield* requireRuntimeRestart;
                     }
@@ -12999,6 +13084,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               subagentsBySessionId: new Map(),
               pendingSubagentNotifications: new Map(),
               unawaitedToolCallIds: new Set(),
+              completedCompactionIds: new Set(),
               plans: new Map(),
               interrupted: false,
               finalized: false,
@@ -13015,6 +13101,8 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               outcomeResumed: false,
               blankReplyResumed: false,
               autoRetryCount: 0,
+              blankReplyRetryCount: 0,
+              attemptAssistantText: "",
               autoRetryFiber: undefined,
               promptEverDispatched: false,
               nativeRetryDeferred: false,
@@ -13402,7 +13490,12 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                     });
                   }
                   if (options.isAutomaticRecovery !== true) {
+                    const hadAutoRetry = context.autoRetryFiber !== undefined;
                     yield* cancelAutoRetry(context);
+                    resetAutoRetryProgress(context);
+                    if (hadAutoRetry) {
+                      yield* emitProviderRetry(context, "cancelled");
+                    }
                     context.latestAppContext = persistentAppContext(turnInput.appContext);
                   } else {
                     context.replyOpen = false;
@@ -13732,12 +13825,18 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           maxDelayMs?: number,
           isBlankReplyRecovery = false,
         ) {
+          const retryBudget = isBlankReplyRecovery
+            ? Math.min(autoRetryDelaysMs.length, ACP_EMPTY_RESPONSE_MAX_RETRIES)
+            : autoRetryDelaysMs.length;
+          const currentAttemptCount = isBlankReplyRecovery
+            ? context.blankReplyRetryCount
+            : context.autoRetryCount;
           if (
             context.finalized ||
             context.interrupted ||
             context.autoRetryFiber !== undefined ||
-            autoRetryDelaysMs.length === 0 ||
-            context.autoRetryCount >= autoRetryDelaysMs.length
+            retryBudget === 0 ||
+            currentAttemptCount >= retryBudget
           ) {
             return false;
           }
@@ -13774,17 +13873,34 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             const preReconnectHasVersion = preReconnectObserved.has(context.nativeThreadId);
             const preReconnectVersion = preReconnectObserved.get(context.nativeThreadId);
             while (!context.finalized && !context.interrupted) {
-              const attemptIndex = context.autoRetryCount;
+              const attemptIndex = isBlankReplyRecovery
+                ? context.blankReplyRetryCount
+                : context.autoRetryCount;
+              if (attemptIndex >= retryBudget) break;
               const rawDelayMs = autoRetryDelaysMs[attemptIndex];
               if (rawDelayMs === undefined) break;
               const delayMs =
                 maxDelayMs === undefined ? rawDelayMs : Math.min(rawDelayMs, maxDelayMs);
-              context.autoRetryCount = attemptIndex + 1;
+              const nextAttempt = attemptIndex + 1;
+              if (isBlankReplyRecovery) {
+                context.blankReplyRetryCount = nextAttempt;
+              } else {
+                context.autoRetryCount = nextAttempt;
+              }
+              if (
+                !isBlankReplyRecovery &&
+                needsReconnect === false &&
+                attemptIndex >= ACP_AUTO_RETRY_RECONNECT_AFTER_FAILURES &&
+                (canLoadSession || canResumeSession)
+              ) {
+                // After repeated in-place failures, recycle an idle runtime to clear stale HTTP/2 pools.
+                needsReconnect = "ifIdle";
+              }
               yield* reportProviderRetry({
                 sessionId: context.nativeThreadId,
                 failure: currentFailure,
-                attempt: context.autoRetryCount,
-                maxAttempts: autoRetryDelaysMs.length,
+                attempt: nextAttempt,
+                maxAttempts: retryBudget,
                 retryDelayMs: delayMs,
               });
               if (delayMs > 0) {
@@ -13805,11 +13921,15 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                         return "aborted" as const;
                       }
                       // Work can arrive during backoff. Only a live runtime can be reused.
+                      // Never tear down a live runtime while any long-running detached command
+                      // (including post-settle hold-expired commands) or unawaited turn command is running.
                       if (
                         needsReconnect === "ifIdle" &&
                         !(yield* Ref.get(runtimeRestartRequired)) &&
                         (hasSurvivingBackgroundWork(context) ||
                           hasDeferredBackgroundWork(context) ||
+                          hasRunningUnawaitedTurnTools(context) ||
+                          (yield* hasRunningDetachedOutlivingCommands(context.nativeThreadId)) ||
                           (yield* sessionHasPendingBackgroundWork))
                       ) {
                         return "reuse" as const;
@@ -13824,6 +13944,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                         const activated = yield* activateSession(
                           context.nativeThreadId,
                           context.input.threadId,
+                          { retryStartupErrors: false },
                         );
                         yield* Ref.set(activeSessionId, activated.sessionId);
                         if (activated.sessionId === context.nativeThreadId) {
@@ -13907,12 +14028,17 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                   }
                   const err = Cause.squash(reconnected.cause);
                   const { rawError, isAcpRequestError } = unwrapAcpRequestError(err);
+                  const isPermanent = isPermanentAcpError(rawError);
                   currentFailure =
                     flavor.promptFailure?.(rawError) ??
                     makeProviderFailure({
                       cause: rawError,
                       class: isAcpRequestError ? "provider_error" : "transport_error",
-                      ...(!isAcpRequestError ? { retryable: true } : {}),
+                      ...(isPermanent
+                        ? { retryable: false }
+                        : !isAcpRequestError
+                          ? { retryable: true }
+                          : {}),
                     });
                   needsReconnect = true;
                   if (!isAutoRetryablePromptError(currentFailure, rawError, isAcpRequestError)) {
@@ -13985,12 +14111,17 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               context.autoRetryFiber = self;
               const sendErr = Cause.squash(sent.cause);
               const { rawError, isAcpRequestError } = unwrapAcpRequestError(sendErr);
+              const isPermanent = isPermanentAcpError(rawError);
               currentFailure =
                 flavor.promptFailure?.(rawError) ??
                 makeProviderFailure({
                   cause: rawError,
                   class: isAcpRequestError ? "provider_error" : "transport_error",
-                  ...(!isAcpRequestError ? { retryable: true } : {}),
+                  ...(isPermanent
+                    ? { retryable: false }
+                    : !isAcpRequestError
+                      ? { retryable: true }
+                      : {}),
                 });
               needsReconnect = !isAcpRequestError;
               if (!isAutoRetryablePromptError(currentFailure, rawError, isAcpRequestError)) break;

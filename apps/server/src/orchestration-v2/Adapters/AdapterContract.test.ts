@@ -78,6 +78,8 @@ AdapterContract.suite(
           makeRuntime: (input) => Effect.succeed(attach(input)),
           withProcess: (_stop, task) => task,
           defaultModel: Effect.succeed("gemini-3.1-pro"),
+          autoRetryDelaysMs: [],
+          openSessionRetryDelaysMs: [],
         });
       }),
   }),

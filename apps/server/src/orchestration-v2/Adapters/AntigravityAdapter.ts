@@ -160,7 +160,7 @@ export interface AntigravityAdapterOptions {
   readonly onSessionEvent?: AcpAdapterFlavor["onSessionEvent"];
   readonly nativeLogging?: Parameters<typeof makeAcpAdapter>[0]["nativeLogging"];
   readonly continuationRequests?: Parameters<typeof makeAcpAdapter>[0]["continuationRequests"];
-  /** Override outer auto-retry backoff delays (defaults to 5 attempts: 5s/15s/30s/60s/60s). */
+  /** Override outer auto-retry backoff delays (defaults to >= 12h progressive backoff). */
   readonly autoRetryDelaysMs?: ReadonlyArray<number>;
   /** Override cold session open retry backoff delays (defaults to 5 retries: 5s/15s/30s/60s/60s). */
   readonly openSessionRetryDelaysMs?: ReadonlyArray<number>;
@@ -590,7 +590,7 @@ export function makeAntigravityAcpAdapterFlavor(
     requiresSignIn: isAntigravitySignInRequiredError,
     promptFailure: antigravityPromptFailure,
     checksVersionAtHandshake: true,
-    // Bounded outer retry + crash reconnect (5 attempts: 5s -> 15s -> 30s -> 60s -> 60s).
+    // Progressive outer retry + crash reconnect covering >= 12h (5s -> ... -> 30m steady).
     autoRetryDelaysMs: options.autoRetryDelaysMs ?? ACP_AUTO_RETRY_DELAYS_MS,
     // Bounded cold session open retry (5 retries: 5s -> 15s -> 30s -> 60s -> 60s) to absorb transient proxy/auth blips.
     openSessionRetryDelaysMs: options.openSessionRetryDelaysMs ?? ACP_OPEN_SESSION_RETRY_DELAYS_MS,

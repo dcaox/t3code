@@ -4,9 +4,15 @@ import * as NodeSqlite from "node:sqlite";
 import { assert, describe, it } from "@effect/vitest";
 import { ProviderSessionId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { ProviderSetupError } from "@t3tools/contracts/providerSetup";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
-import { makeAcpAdapter } from "@t3tools/provider-acp/server/adapter";
+import {
+  ACP_AUTO_RETRY_DELAYS_MS,
+  ACP_AUTO_RETRY_MIN_WINDOW_MS,
+  ACP_EMPTY_RESPONSE_MAX_RETRIES,
+  makeAcpAdapter,
+} from "@t3tools/provider-acp/server/adapter";
 import {
   acpRequestError,
   acpTransportError,
@@ -24,9 +30,11 @@ import { resolveSelfInvocation } from "@t3tools/shared/nodeRuntime";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import * as Scope from "effect/Scope";
 import * as TestClock from "effect/testing/TestClock";
 import type * as EffectAcpSchema from "effect-acp/compat";
 import * as EffectAcpErrors from "effect-acp/errors";
@@ -76,12 +84,17 @@ const agyInit = () =>
 
 const USER_INPUT_STEP = 14;
 const PLANNER_RESPONSE_STEP = 15;
+const ERROR_MESSAGE_STEP = 17;
 const CHECKPOINT_STEP = 23;
 const STATUS_DONE = 3;
+const NETWORK_ISSUE_BANNER_TEXT =
+  "There was a network issue connecting to the server, please try again.";
 
 function appendNativeSteps(
   dbPath: string,
-  steps: ReadonlyArray<readonly [idx: number, stepType: number, status: number]>,
+  steps: ReadonlyArray<
+    readonly [idx: number, stepType: number, status: number, payload?: Uint8Array | string | null]
+  >,
 ) {
   const db = new NodeSqlite.DatabaseSync(dbPath);
   try {
@@ -91,8 +104,10 @@ function appendNativeSteps(
     const stmt = db.prepare(
       "INSERT OR REPLACE INTO steps (idx, step_type, status, step_payload) VALUES (?, ?, ?, ?);",
     );
-    for (const [idx, stepType, status] of steps) {
-      stmt.run(idx, stepType, status, null);
+    for (const [idx, stepType, status, payload] of steps) {
+      const encoded =
+        typeof payload === "string" ? new TextEncoder().encode(payload) : (payload ?? null);
+      stmt.run(idx, stepType, status, encoded);
     }
   } finally {
     db.close();
@@ -1143,6 +1158,1068 @@ describe("AntigravityDcaoEnhancements", () => {
           appContext: [{ key: "t3_role_init", text: "ROLE_ANCHOR_ACP_V2", delivery: "anchor" }],
         });
         assert.notInclude(receivedPrompts[1] ?? "", "ROLE_ANCHOR_ACP_V2");
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect(
+    "recovers Antigravity network-issue banner across multi-hour progressive backoff without duplicating user bubbles or dead-looping on banner text",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const selfInvocation = yield* resolveSelfInvocation();
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-12h-recover-" });
+        const profile = path.join(dir, "profile");
+        const dbPath = path.join(profile, "antigravity-acp", "conversations", `${SESSION_ID}.db`);
+        yield* fs.makeDirectory(path.dirname(dbPath), { recursive: true });
+        let nextStepIdx = 0;
+        const pushStep = (stepType: number, payload?: string) => {
+          appendNativeSteps(dbPath, [[nextStepIdx++, stepType, STATUS_DONE, payload]]);
+        };
+
+        let runtimeCount = 0;
+        let promptAttempts = 0;
+        const failedAttemptsBeforeRecovery = 10; // 5s -> 15s -> 30s -> 1m -> 2m -> 5m -> 10m -> 15m -> 30m -> 30m (1h33m50s)
+        const instanceId = ProviderInstanceId.make("antigravity-12h-recover");
+        const adapter = yield* makeAntigravityAdapter({
+          instanceId,
+          selfInvocation,
+          profileDirectory: profile,
+          withProcess: (_stop, task) => task,
+          defaultModel: Effect.succeed("gemini-4-neon"),
+          makeRuntime: (runtimeInput) =>
+            Effect.gen(function* () {
+              runtimeCount += 1;
+              const fake = yield* makeFakeAcpRuntime({
+                initializeResult: agyInit(),
+                sessionId: SESSION_ID,
+                configOptions: agyConfigOptions(),
+                modes: agyModes(),
+                models: agyModels(),
+                onPrompt: (_request, _opts, controller) =>
+                  Effect.gen(function* () {
+                    promptAttempts += 1;
+                    pushStep(USER_INPUT_STEP, "prompt");
+                    if (promptAttempts === 1) {
+                      pushStep(PLANNER_RESPONSE_STEP, "partial work");
+                    }
+                    if (promptAttempts <= failedAttemptsBeforeRecovery) {
+                      yield* controller.emitSessionUpdate({
+                        sessionUpdate: "agent_message_chunk",
+                        content: { type: "text", text: NETWORK_ISSUE_BANNER_TEXT },
+                      });
+                      pushStep(ERROR_MESSAGE_STEP, NETWORK_ISSUE_BANNER_TEXT);
+                      return END_TURN;
+                    }
+                    pushStep(PLANNER_RESPONSE_STEP, "Recovered after outage");
+                    yield* controller.emitSessionUpdate(AGY_USAGE);
+                    yield* controller.emitSessionUpdate({
+                      sessionUpdate: "agent_message_chunk",
+                      content: { type: "text", text: "Recovered after multi-hour outage" },
+                    });
+                    return END_TURN;
+                  }),
+              });
+              yield* Effect.addFinalizer(() => fake.controller.close());
+              return fake.attach(runtimeInput);
+            }),
+        });
+
+        const harness = yield* AdapterHarness.open(adapter, {
+          threadId: ThreadId.make("thread-agy-12h-recover"),
+          providerSessionId: ProviderSessionId.make("provider-session-agy-12h-recover"),
+          modelSelection: { instanceId, model: "gemini-4-neon" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: dir,
+        });
+        const thread = yield* harness.ensureThread();
+        const turn = yield* thread.startTurn("Run long overnight job");
+        const terminalFiber = yield* Effect.forkChild(turn.awaitTerminal());
+
+        const observedRetries: Array<{
+          readonly attempt: number;
+          readonly maxAttempts: number | null;
+          readonly retryDelayMs: number | null;
+        }> = [];
+        for (let i = 0; i < failedAttemptsBeforeRecovery; i += 1) {
+          const expectedAttempt = i + 1;
+          const retryEvent = yield* harness.awaitEventOf(
+            "turn_item.updated",
+            (event) =>
+              event.turnItem.runId === turn.runId &&
+              event.turnItem.type === "error" &&
+              event.turnItem.status === "running" &&
+              event.turnItem.retry?.attempt === expectedAttempt,
+          );
+          const retry =
+            retryEvent.turnItem.type === "error" ? retryEvent.turnItem.retry : undefined;
+          assert.isDefined(retry);
+          observedRetries.push(retry!);
+          assert.equal(retry!.maxAttempts, ACP_AUTO_RETRY_DELAYS_MS.length);
+          assert.equal(retry!.retryDelayMs, ACP_AUTO_RETRY_DELAYS_MS[i]);
+          yield* TestClock.adjust(ACP_AUTO_RETRY_DELAYS_MS[i]!);
+        }
+
+        const terminal = yield* Fiber.join(terminalFiber);
+        assert.equal(terminal.status, "completed");
+        assert.equal(promptAttempts, failedAttemptsBeforeRecovery + 1);
+        assert.equal(observedRetries.length, failedAttemptsBeforeRecovery);
+        // Idle runtime recycling kicks in from attempt #3 onward to clear stale HTTP/2 pools.
+        assert.isAbove(runtimeCount, 1);
+
+        // No duplicate user_message bubbles emitted during automatic recovery.
+        const userMessages = harness
+          .events()
+          .filter(
+            (event) => event.type === "turn_item.updated" && event.turnItem.type === "user_message",
+          );
+        assert.equal(userMessages.length, 0);
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect(
+    "exhausts the full >= 12h default backoff schedule before failing when the outage never recovers",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const selfInvocation = yield* resolveSelfInvocation();
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-12h-exhaust-" });
+        const profile = path.join(dir, "profile");
+        const dbPath = path.join(profile, "antigravity-acp", "conversations", `${SESSION_ID}.db`);
+        yield* fs.makeDirectory(path.dirname(dbPath), { recursive: true });
+        let nextStepIdx = 0;
+        const pushStep = (stepType: number, payload?: string) => {
+          appendNativeSteps(dbPath, [[nextStepIdx++, stepType, STATUS_DONE, payload]]);
+        };
+
+        let promptAttempts = 0;
+        const instanceId = ProviderInstanceId.make("antigravity-12h-exhaust");
+        const adapter = yield* makeAntigravityAdapter({
+          instanceId,
+          selfInvocation,
+          profileDirectory: profile,
+          withProcess: (_stop, task) => task,
+          defaultModel: Effect.succeed("gemini-4-neon"),
+          makeRuntime: (runtimeInput) =>
+            Effect.gen(function* () {
+              const fake = yield* makeFakeAcpRuntime({
+                initializeResult: agyInit(),
+                sessionId: SESSION_ID,
+                configOptions: agyConfigOptions(),
+                modes: agyModes(),
+                models: agyModels(),
+                onPrompt: () =>
+                  Effect.sync(() => {
+                    promptAttempts += 1;
+                    pushStep(USER_INPUT_STEP, "prompt");
+                    pushStep(ERROR_MESSAGE_STEP, NETWORK_ISSUE_BANNER_TEXT);
+                    return END_TURN;
+                  }),
+              });
+              yield* Effect.addFinalizer(() => fake.controller.close());
+              return fake.attach(runtimeInput);
+            }),
+        });
+
+        const harness = yield* AdapterHarness.open(adapter, {
+          threadId: ThreadId.make("thread-agy-12h-exhaust"),
+          providerSessionId: ProviderSessionId.make("provider-session-agy-12h-exhaust"),
+          modelSelection: { instanceId, model: "gemini-4-neon" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: dir,
+        });
+        const thread = yield* harness.ensureThread();
+        const turn = yield* thread.startTurn("Never recovers");
+        const terminalFiber = yield* Effect.forkChild(turn.awaitTerminal());
+
+        let totalWaitedMs = 0;
+        for (let i = 0; i < ACP_AUTO_RETRY_DELAYS_MS.length; i += 1) {
+          const expectedAttempt = i + 1;
+          yield* harness.awaitEventOf(
+            "turn_item.updated",
+            (event) =>
+              event.turnItem.runId === turn.runId &&
+              event.turnItem.type === "error" &&
+              event.turnItem.status === "running" &&
+              event.turnItem.retry?.attempt === expectedAttempt,
+          );
+          const delayMs = ACP_AUTO_RETRY_DELAYS_MS[i]!;
+          totalWaitedMs += delayMs;
+          yield* TestClock.adjust(delayMs);
+        }
+
+        const terminal = yield* Fiber.join(terminalFiber);
+        assert.equal(terminal.status, "failed");
+        assert.equal(terminal.failure?.code, "NETWORK_ERROR");
+        assert.equal(terminal.failure?.retryable, true);
+        assert.equal(promptAttempts, ACP_AUTO_RETRY_DELAYS_MS.length + 1);
+        assert.isAtLeast(totalWaitedMs, ACP_AUTO_RETRY_MIN_WINDOW_MS);
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect(
+    "resets backoff counter after real tool progress and keeps blank-reply retries capped independently of the 12h network schedule",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const selfInvocation = yield* resolveSelfInvocation();
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-reset-cap-" });
+        const profile = path.join(dir, "profile");
+        const dbPath = path.join(profile, "antigravity-acp", "conversations", `${SESSION_ID}.db`);
+        yield* fs.makeDirectory(path.dirname(dbPath), { recursive: true });
+        let nextStepIdx = 0;
+        const pushStep = (stepType: number, payload?: string) => {
+          appendNativeSteps(dbPath, [[nextStepIdx++, stepType, STATUS_DONE, payload]]);
+        };
+
+        // Part A: 2 transient errors -> 3rd attempt makes real tool_call progress -> another transient error
+        // must reset back to attempt #1 (5s), NOT continue at attempt #3 (30s).
+        let partAAttempts = 0;
+        const instanceA = ProviderInstanceId.make("antigravity-reset-progress");
+        const adapterA = yield* makeAntigravityAdapter({
+          instanceId: instanceA,
+          selfInvocation,
+          profileDirectory: profile,
+          withProcess: (_stop, task) => task,
+          defaultModel: Effect.succeed("gemini-4-neon"),
+          makeRuntime: (runtimeInput) =>
+            Effect.gen(function* () {
+              const fake = yield* makeFakeAcpRuntime({
+                initializeResult: agyInit(),
+                sessionId: SESSION_ID,
+                configOptions: agyConfigOptions(),
+                modes: agyModes(),
+                models: agyModels(),
+                onPrompt: (_request, _opts, controller) =>
+                  Effect.gen(function* () {
+                    partAAttempts += 1;
+                    pushStep(USER_INPUT_STEP, "prompt");
+                    if (partAAttempts === 1 || partAAttempts === 2) {
+                      pushStep(ERROR_MESSAGE_STEP, NETWORK_ISSUE_BANNER_TEXT);
+                      return END_TURN;
+                    }
+                    if (partAAttempts === 3) {
+                      // Real model progress: tool call succeeds, then a later network drop hits.
+                      yield* controller.emitSessionUpdate({
+                        sessionUpdate: "tool_call",
+                        toolCallId: "call_progress_1",
+                        title: "Read file",
+                        kind: "read",
+                        status: "in_progress",
+                      });
+                      yield* controller.emitSessionUpdate({
+                        sessionUpdate: "tool_call_update",
+                        toolCallId: "call_progress_1",
+                        status: "completed",
+                      });
+                      pushStep(PLANNER_RESPONSE_STEP, "tool done");
+                      pushStep(ERROR_MESSAGE_STEP, NETWORK_ISSUE_BANNER_TEXT);
+                      return END_TURN;
+                    }
+                    pushStep(PLANNER_RESPONSE_STEP, "done");
+                    yield* controller.emitSessionUpdate(AGY_USAGE);
+                    yield* controller.emitSessionUpdate({
+                      sessionUpdate: "agent_message_chunk",
+                      content: { type: "text", text: "Completed after reset" },
+                    });
+                    return END_TURN;
+                  }),
+              });
+              yield* Effect.addFinalizer(() => fake.controller.close());
+              return fake.attach(runtimeInput);
+            }),
+        });
+        const harnessA = yield* AdapterHarness.open(adapterA, {
+          threadId: ThreadId.make("thread-agy-reset-progress"),
+          providerSessionId: ProviderSessionId.make("provider-session-agy-reset-progress"),
+          modelSelection: { instanceId: instanceA, model: "gemini-4-neon" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: dir,
+        });
+        const threadA = yield* harnessA.ensureThread();
+        const turnA = yield* threadA.startTurn("Long task with intermittent blips");
+        const terminalFiberA = yield* Effect.forkChild(turnA.awaitTerminal());
+
+        // Attempt 1 fails -> schedules retry #1 (5s)
+        yield* harnessA.awaitEventOf(
+          "turn_item.updated",
+          (e) =>
+            e.turnItem.runId === turnA.runId &&
+            e.turnItem.type === "error" &&
+            e.turnItem.status === "running" &&
+            e.turnItem.retry?.attempt === 1 &&
+            e.turnItem.retry?.retryDelayMs === 5_000,
+        );
+        yield* TestClock.adjust("5 seconds");
+
+        // Attempt 2 fails -> schedules retry #2 (15s)
+        yield* harnessA.awaitEventOf(
+          "turn_item.updated",
+          (e) =>
+            e.turnItem.runId === turnA.runId &&
+            e.turnItem.type === "error" &&
+            e.turnItem.status === "running" &&
+            e.turnItem.retry?.attempt === 2 &&
+            e.turnItem.retry?.retryDelayMs === 15_000,
+        );
+        yield* TestClock.adjust("15 seconds");
+
+        // Attempt 3 makes tool_call progress, then fails -> backoff MUST reset to attempt #1 (5s)!
+        yield* harnessA.awaitEventOf(
+          "turn_item.updated",
+          (e) =>
+            e.turnItem.runId === turnA.runId &&
+            e.turnItem.type === "error" &&
+            e.turnItem.status === "running" &&
+            e.turnItem.retry?.attempt === 1 &&
+            e.turnItem.retry?.retryDelayMs === 5_000 &&
+            partAAttempts === 3,
+        );
+        yield* TestClock.adjust("5 seconds");
+
+        const terminalA = yield* Fiber.join(terminalFiberA);
+        assert.equal(terminalA.status, "completed");
+        assert.equal(partAAttempts, 4);
+
+        // Part B: Default 12h network schedule MUST still cap blank-reply retries at ACP_EMPTY_RESPONSE_MAX_RETRIES (5).
+        let blankAttempts = 0;
+        const instanceB = ProviderInstanceId.make("antigravity-blank-cap");
+        const adapterB = yield* makeAntigravityAdapter({
+          instanceId: instanceB,
+          selfInvocation,
+          withProcess: (_stop, task) => task,
+          defaultModel: Effect.succeed("gemini-4-neon"),
+          makeRuntime: (runtimeInput) =>
+            Effect.gen(function* () {
+              const fake = yield* makeFakeAcpRuntime({
+                initializeResult: agyInit(),
+                sessionId: SESSION_ID,
+                configOptions: agyConfigOptions(),
+                modes: agyModes(),
+                models: agyModels(),
+                onPrompt: (_request, _opts, controller) =>
+                  Effect.gen(function* () {
+                    blankAttempts += 1;
+                    yield* controller.emitSessionUpdate({
+                      sessionUpdate: "agent_thought_chunk",
+                      content: { type: "text", text: `Thinking ${blankAttempts}` },
+                    });
+                    yield* controller.emitSessionUpdate({
+                      sessionUpdate: "agent_message_chunk",
+                      content: { type: "text", text: "  \n" },
+                    });
+                    yield* controller.emitSessionUpdate(AGY_USAGE);
+                    return END_TURN;
+                  }),
+              });
+              yield* Effect.addFinalizer(() => fake.controller.close());
+              return fake.attach(runtimeInput);
+            }),
+        });
+        const harnessB = yield* AdapterHarness.open(adapterB, {
+          threadId: ThreadId.make("thread-agy-blank-cap"),
+          providerSessionId: ProviderSessionId.make("provider-session-agy-blank-cap"),
+          modelSelection: { instanceId: instanceB, model: "gemini-4-neon" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: dir,
+        });
+        const threadB = yield* harnessB.ensureThread();
+        const turnB = yield* threadB.startTurn("Empty reply cap test");
+        const terminalFiberB = yield* Effect.forkChild(turnB.awaitTerminal());
+        for (let i = 1; i <= ACP_EMPTY_RESPONSE_MAX_RETRIES; i += 1) {
+          yield* harnessB.awaitEventOf(
+            "turn_item.updated",
+            (e) =>
+              e.turnItem.runId === turnB.runId &&
+              e.turnItem.type === "error" &&
+              e.turnItem.status === "running" &&
+              e.turnItem.retry?.attempt === i &&
+              e.turnItem.retry?.maxAttempts === ACP_EMPTY_RESPONSE_MAX_RETRIES,
+          );
+          yield* TestClock.adjust("5 seconds");
+        }
+        const terminalB = yield* Fiber.join(terminalFiberB);
+        assert.equal(terminalB.status, "completed");
+        assert.equal(blankAttempts, ACP_EMPTY_RESPONSE_MAX_RETRIES + 1);
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect(
+    "fails fast on retryable:false errors, cancels backoff on manual steer or session close, and supports delegated child threads",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const selfInvocation = yield* resolveSelfInvocation();
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-cancel-child-" });
+        const profile = path.join(dir, "profile");
+        const dbPath = path.join(profile, "antigravity-acp", "conversations", `${SESSION_ID}.db`);
+        yield* fs.makeDirectory(path.dirname(dbPath), { recursive: true });
+        let nextStepIdx = 0;
+        const pushStep = (stepType: number, payload?: string) => {
+          appendNativeSteps(dbPath, [[nextStepIdx++, stepType, STATUS_DONE, payload]]);
+        };
+
+        // Case 1: retryable: false (Google account VALIDATION_REQUIRED) fails fast with zero retries.
+        let failFastAttempts = 0;
+        const instance1 = ProviderInstanceId.make("antigravity-fail-fast");
+        const adapter1 = yield* makeAntigravityAdapter({
+          instanceId: instance1,
+          selfInvocation,
+          profileDirectory: profile,
+          withProcess: (_stop, task) => task,
+          defaultModel: Effect.succeed("gemini-4-neon"),
+          makeRuntime: (runtimeInput) =>
+            Effect.gen(function* () {
+              const fake = yield* makeFakeAcpRuntime({
+                initializeResult: agyInit(),
+                sessionId: SESSION_ID,
+                configOptions: agyConfigOptions(),
+                modes: agyModes(),
+                models: agyModels(),
+                onPrompt: () =>
+                  Effect.sync(() => {
+                    failFastAttempts += 1;
+                    pushStep(USER_INPUT_STEP, "prompt");
+                    pushStep(
+                      ERROR_MESSAGE_STEP,
+                      JSON.stringify({
+                        error: {
+                          code: 403,
+                          status: "PERMISSION_DENIED",
+                          details: [
+                            {
+                              "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                              domain: "cloudcode-pa.googleapis.com",
+                              reason: "VALIDATION_REQUIRED",
+                            },
+                          ],
+                        },
+                      }),
+                    );
+                    return END_TURN;
+                  }),
+              });
+              yield* Effect.addFinalizer(() => fake.controller.close());
+              return fake.attach(runtimeInput);
+            }),
+        });
+        const harness1 = yield* AdapterHarness.open(adapter1, {
+          threadId: ThreadId.make("thread-agy-fail-fast"),
+          providerSessionId: ProviderSessionId.make("provider-session-agy-fail-fast"),
+          modelSelection: { instanceId: instance1, model: "gemini-4-neon" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: dir,
+        });
+        const thread1 = yield* harness1.ensureThread();
+        const turn1 = yield* thread1.turn("Must fail fast");
+        assert.equal(turn1.terminal.status, "failed");
+        assert.equal(turn1.terminal.failure?.code, "VALIDATION_REQUIRED");
+        assert.equal(turn1.terminal.failure?.retryable, false);
+        assert.equal(failFastAttempts, 1);
+
+        // Case 2: Manual steer during backoff cancels retry timer and completes with the new message.
+        let steerAttempts = 0;
+        const steerReceived: Array<string> = [];
+        const instance2 = ProviderInstanceId.make("antigravity-steer-cancel");
+        const adapter2 = yield* makeAntigravityAdapter({
+          instanceId: instance2,
+          selfInvocation,
+          profileDirectory: profile,
+          withProcess: (_stop, task) => task,
+          defaultModel: Effect.succeed("gemini-4-neon"),
+          makeRuntime: (runtimeInput) =>
+            Effect.gen(function* () {
+              const fake = yield* makeFakeAcpRuntime({
+                initializeResult: agyInit(),
+                sessionId: SESSION_ID,
+                configOptions: agyConfigOptions(),
+                modes: agyModes(),
+                models: agyModels(),
+                onPrompt: (request, _opts, controller) =>
+                  Effect.gen(function* () {
+                    steerAttempts += 1;
+                    const text = request.prompt
+                      .map((part) => (part.type === "text" ? part.text : ""))
+                      .join("\n");
+                    steerReceived.push(text);
+                    pushStep(USER_INPUT_STEP, text);
+                    if (steerAttempts === 1) {
+                      pushStep(ERROR_MESSAGE_STEP, NETWORK_ISSUE_BANNER_TEXT);
+                      return END_TURN;
+                    }
+                    pushStep(PLANNER_RESPONSE_STEP, "Handled steer");
+                    yield* controller.emitSessionUpdate(AGY_USAGE);
+                    yield* controller.emitSessionUpdate({
+                      sessionUpdate: "agent_message_chunk",
+                      content: { type: "text", text: "Handled user steer" },
+                    });
+                    return END_TURN;
+                  }),
+              });
+              yield* Effect.addFinalizer(() => fake.controller.close());
+              return fake.attach(runtimeInput);
+            }),
+        });
+        const harness2 = yield* AdapterHarness.open(adapter2, {
+          threadId: ThreadId.make("thread-agy-steer-cancel"),
+          providerSessionId: ProviderSessionId.make("provider-session-agy-steer-cancel"),
+          modelSelection: { instanceId: instance2, model: "gemini-4-neon" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: dir,
+        });
+        const thread2 = yield* harness2.ensureThread();
+        const turn2 = yield* thread2.startTurn("Initial message before steer");
+        yield* harness2.awaitEventOf(
+          "turn_item.updated",
+          (e) =>
+            e.turnItem.runId === turn2.runId &&
+            e.turnItem.type === "error" &&
+            e.turnItem.status === "running",
+        );
+        yield* turn2.steer("Switch to a new instruction");
+        const turn2Terminal = yield* turn2.awaitTerminal();
+        assert.equal(turn2Terminal.status, "completed");
+        assert.equal(steerAttempts, 2);
+        assert.include(steerReceived[1] ?? "", "Switch to a new instruction");
+        // Advancing clock past the cancelled 5s backoff must NOT fire any zombie retry.
+        yield* TestClock.adjust("1 hour");
+        assert.equal(steerAttempts, 2);
+
+        // Case 3: Closing the session scope (thread archive/delete) during backoff cancels retry permanently.
+        let archivedAttempts = 0;
+        const instance3 = ProviderInstanceId.make("antigravity-archive-cancel");
+        const adapter3 = yield* makeAntigravityAdapter({
+          instanceId: instance3,
+          selfInvocation,
+          profileDirectory: profile,
+          withProcess: (_stop, task) => task,
+          defaultModel: Effect.succeed("gemini-4-neon"),
+          makeRuntime: (runtimeInput) =>
+            Effect.gen(function* () {
+              const fake = yield* makeFakeAcpRuntime({
+                initializeResult: agyInit(),
+                sessionId: SESSION_ID,
+                configOptions: agyConfigOptions(),
+                modes: agyModes(),
+                models: agyModels(),
+                onPrompt: () =>
+                  Effect.sync(() => {
+                    archivedAttempts += 1;
+                    pushStep(USER_INPUT_STEP, "prompt");
+                    pushStep(ERROR_MESSAGE_STEP, NETWORK_ISSUE_BANNER_TEXT);
+                    return END_TURN;
+                  }),
+              });
+              yield* Effect.addFinalizer(() => fake.controller.close());
+              return fake.attach(runtimeInput);
+            }),
+        });
+        const archiveScope = yield* Scope.make();
+        const harness3 = yield* AdapterHarness.open(adapter3, {
+          threadId: ThreadId.make("thread-agy-archive-cancel"),
+          providerSessionId: ProviderSessionId.make("provider-session-agy-archive-cancel"),
+          modelSelection: { instanceId: instance3, model: "gemini-4-neon" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: dir,
+        }).pipe(Effect.provideService(Scope.Scope, archiveScope));
+        const thread3 = yield* harness3.ensureThread();
+        const turn3 = yield* thread3.startTurn("Will be archived mid-backoff");
+        yield* harness3.awaitEventOf(
+          "turn_item.updated",
+          (e) =>
+            e.turnItem.runId === turn3.runId &&
+            e.turnItem.type === "error" &&
+            e.turnItem.status === "running",
+        );
+        yield* Scope.close(archiveScope, Exit.void);
+        yield* TestClock.adjust("2 hours");
+        assert.equal(archivedAttempts, 1);
+
+        // Case 4: Delegated child thread stays alive across transient outage without prematurely failing to parent.
+        let childAttempts = 0;
+        const childOutageFailures = 5;
+        const instance4 = ProviderInstanceId.make("antigravity-delegated-child");
+        const adapter4 = yield* makeAntigravityAdapter({
+          instanceId: instance4,
+          selfInvocation,
+          profileDirectory: profile,
+          withProcess: (_stop, task) => task,
+          defaultModel: Effect.succeed("gemini-4-neon"),
+          makeRuntime: (runtimeInput) =>
+            Effect.gen(function* () {
+              const fake = yield* makeFakeAcpRuntime({
+                initializeResult: agyInit(),
+                sessionId: SESSION_ID,
+                configOptions: agyConfigOptions(),
+                modes: agyModes(),
+                models: agyModels(),
+                onPrompt: (_request, _opts, controller) =>
+                  Effect.gen(function* () {
+                    childAttempts += 1;
+                    pushStep(USER_INPUT_STEP, "delegated prompt");
+                    if (childAttempts <= childOutageFailures) {
+                      pushStep(ERROR_MESSAGE_STEP, NETWORK_ISSUE_BANNER_TEXT);
+                      return END_TURN;
+                    }
+                    pushStep(PLANNER_RESPONSE_STEP, "Child finished");
+                    yield* controller.emitSessionUpdate(AGY_USAGE);
+                    yield* controller.emitSessionUpdate({
+                      sessionUpdate: "agent_message_chunk",
+                      content: { type: "text", text: "Delegated child result" },
+                    });
+                    return END_TURN;
+                  }),
+              });
+              yield* Effect.addFinalizer(() => fake.controller.close());
+              return fake.attach(runtimeInput);
+            }),
+        });
+        const harness4 = yield* AdapterHarness.open(adapter4, {
+          threadId: ThreadId.make("thread-agy-delegated-child"),
+          providerSessionId: ProviderSessionId.make("provider-session-agy-delegated-child"),
+          modelSelection: { instanceId: instance4, model: "gemini-4-neon" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: dir,
+        });
+        const childThread = yield* harness4.ensureThread();
+        const childTurn = yield* childThread.startTurn("Delegated child task", {
+          createdBy: "agent",
+          creationSource: "server",
+          senderThreadId: ThreadId.make("thread-parent-coordinator"),
+        });
+        const childTerminalFiber = yield* Effect.forkChild(childTurn.awaitTerminal());
+        for (let i = 0; i < childOutageFailures; i += 1) {
+          yield* harness4.awaitEventOf(
+            "turn_item.updated",
+            (e) =>
+              e.turnItem.runId === childTurn.runId &&
+              e.turnItem.type === "error" &&
+              e.turnItem.status === "running" &&
+              e.turnItem.retry?.attempt === i + 1,
+          );
+          // Parent must NOT receive any premature turn.terminal while child is retrying.
+          assert.isFalse(harness4.events().some((e) => e.type === "turn.terminal"));
+          yield* TestClock.adjust(ACP_AUTO_RETRY_DELAYS_MS[i]!);
+        }
+        const childTerminal = yield* Fiber.join(childTerminalFiber);
+        assert.equal(childTerminal.status, "completed");
+        assert.equal(childAttempts, childOutageFailures + 1);
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect(
+    "does not kill a running hold-expired detached background command or unawaited current-turn command on ifIdle reconnect",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const selfInvocation = yield* resolveSelfInvocation();
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-ifidle-bg-" });
+        const profile = path.join(dir, "profile");
+        const instanceId = ProviderInstanceId.make("antigravity-ifidle-bg");
+        const dbPath = path.join(profile, "antigravity-acp", "conversations", `${SESSION_ID}.db`);
+        yield* fs.makeDirectory(path.dirname(dbPath), { recursive: true });
+
+        let stepIdx = 0;
+        const pushStep = (stepType: number, text: string) => {
+          stepIdx += 1;
+          appendNativeSteps(dbPath, [[stepIdx, stepType, STATUS_DONE, text]]);
+        };
+
+        let runtimeCount = 0;
+        let promptCalls = 0;
+        const releasePrompt6 = yield* Deferred.make<void>();
+        let activeController:
+          | Parameters<
+              NonNullable<NonNullable<Parameters<typeof makeFakeAcpRuntime>[0]>["onPrompt"]>
+            >[2]
+          | undefined;
+        const longCmd = {
+          toolCallId: "call_long_bg",
+          kind: "execute",
+          title: "long build",
+          rawInput: { CommandLine: "long build", WaitMsBeforeAsync: 10000 },
+        } as const;
+        const currentTurnCmd = {
+          toolCallId: "call_unawaited_curr",
+          kind: "execute",
+          title: "second bg task",
+          rawInput: { CommandLine: "second bg task", WaitMsBeforeAsync: 10000 },
+        } as const;
+
+        const adapter = yield* makeAntigravityAdapter({
+          instanceId,
+          selfInvocation,
+          profileDirectory: profile,
+          withProcess: (_stop, task) => task,
+          defaultModel: Effect.succeed("gemini-4-neon"),
+          continuationRequests: { offer: () => Effect.void },
+          makeRuntime: (runtimeInput) =>
+            Effect.gen(function* () {
+              runtimeCount += 1;
+              const fake = yield* makeFakeAcpRuntime({
+                initializeResult: agyInit(),
+                sessionId: SESSION_ID,
+                configOptions: agyConfigOptions(),
+                modes: agyModes(),
+                models: agyModels(),
+                onPrompt: (_request, _opts, controller) =>
+                  Effect.gen(function* () {
+                    activeController = controller;
+                    promptCalls += 1;
+                    pushStep(USER_INPUT_STEP, `prompt-${promptCalls}`);
+                    if (promptCalls === 1) {
+                      // Turn 1 starts a long background command and settles its prompt while it keeps running.
+                      yield* controller.emitSessionUpdate({
+                        sessionUpdate: "tool_call",
+                        ...longCmd,
+                        status: "in_progress",
+                      });
+                      yield* controller.emitSessionUpdate({
+                        sessionUpdate: "agent_message_chunk",
+                        content: { type: "text", text: "Started long build." },
+                      });
+                      yield* controller.emitSessionUpdate(AGY_USAGE);
+                      pushStep(PLANNER_RESPONSE_STEP, "Started long build.");
+                      return END_TURN;
+                    }
+                    if (promptCalls >= 2 && promptCalls <= 4) {
+                      // Turn 2 hits 3 consecutive transient network errors (triggers needsReconnect="ifIdle" on 3rd attempt).
+                      pushStep(ERROR_MESSAGE_STEP, NETWORK_ISSUE_BANNER_TEXT);
+                      return END_TURN;
+                    }
+                    if (promptCalls === 5) {
+                      pushStep(PLANNER_RESPONSE_STEP, "Turn 2 recovered.");
+                      yield* controller.emitSessionUpdate(AGY_USAGE);
+                      yield* controller.emitSessionUpdate({
+                        sessionUpdate: "agent_message_chunk",
+                        content: { type: "text", text: "Turn 2 recovered." },
+                      });
+                      return END_TURN;
+                    }
+                    if (promptCalls === 6) {
+                      // Turn 3 starts a running command; wait until the caller marks it unawaited, then hit 3 network errors.
+                      yield* controller.emitSessionUpdate({
+                        sessionUpdate: "tool_call",
+                        ...currentTurnCmd,
+                        status: "in_progress",
+                      });
+                      yield* Deferred.await(releasePrompt6);
+                      pushStep(ERROR_MESSAGE_STEP, NETWORK_ISSUE_BANNER_TEXT);
+                      return END_TURN;
+                    }
+                    if (promptCalls === 7 || promptCalls === 8) {
+                      pushStep(ERROR_MESSAGE_STEP, NETWORK_ISSUE_BANNER_TEXT);
+                      return END_TURN;
+                    }
+                    pushStep(PLANNER_RESPONSE_STEP, "Turn 3 recovered.");
+                    yield* controller.emitSessionUpdate(AGY_USAGE);
+                    yield* controller.emitSessionUpdate({
+                      sessionUpdate: "agent_message_chunk",
+                      content: { type: "text", text: "Turn 3 recovered." },
+                    });
+                    return END_TURN;
+                  }),
+              });
+              yield* Effect.addFinalizer(() => fake.controller.close());
+              return fake.attach(runtimeInput);
+            }),
+        });
+
+        const harness = yield* AdapterHarness.open(adapter, {
+          threadId: ThreadId.make("thread-agy-ifidle-bg"),
+          providerSessionId: ProviderSessionId.make("provider-session-agy-ifidle-bg"),
+          modelSelection: { instanceId, model: "gemini-4-neon" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: dir,
+        });
+        const thread = yield* harness.ensureThread();
+
+        // Turn 1: let the 30-minute post-settle hold expire so the command is hold-expired yet still running.
+        const turn1 = yield* thread.startTurn("start long build");
+        yield* harness.awaitEventOf(
+          "turn_item.updated",
+          (e) =>
+            e.turnItem.runId === turn1.runId &&
+            e.turnItem.type === "assistant_message" &&
+            e.turnItem.status === "completed",
+          "turn1 assistant completed",
+        );
+        yield* TestClock.adjust("20 minutes");
+        yield* TestClock.adjust("11 minutes");
+        assert.equal((yield* turn1.awaitTerminal()).status, "completed");
+        assert.isFalse(yield* harness.session.hasPendingBackgroundWork!);
+        assert.isTrue(yield* harness.session.hasRunningDetachedCommand!);
+
+        // Turn 2: 3 consecutive network errors hit needsReconnect="ifIdle"; must reuse live runtime!
+        const turn2 = yield* thread.startTurn("check status while build runs");
+        const turn2Fiber = yield* Effect.forkChild(turn2.awaitTerminal());
+        for (let i = 0; i < 3; i += 1) {
+          yield* harness.awaitEventOf(
+            "turn_item.updated",
+            (e) =>
+              e.turnItem.runId === turn2.runId &&
+              e.turnItem.type === "error" &&
+              e.turnItem.status === "running" &&
+              e.turnItem.retry?.attempt === i + 1,
+            `turn2 retry attempt ${i + 1}`,
+          );
+          yield* TestClock.adjust(ACP_AUTO_RETRY_DELAYS_MS[i]!);
+        }
+        assert.equal((yield* Fiber.join(turn2Fiber)).status, "completed");
+        assert.equal(runtimeCount, 1);
+
+        // Complete the detached hold-expired command so Turn 3 tests an unawaited current-turn command in isolation.
+        yield* activeController!.emitSessionUpdate({
+          sessionUpdate: "tool_call_update",
+          ...longCmd,
+          status: "completed",
+          rawOutput: { output: "Command exited with code 0.", exit_code: 0 },
+        });
+        yield* harness.awaitEventOf(
+          "turn_item.updated",
+          (e) =>
+            e.turnItem.nativeItemRef?.nativeId === longCmd.toolCallId &&
+            e.turnItem.status === "completed",
+          "longCmd completed",
+        );
+        assert.isFalse(yield* harness.session.hasRunningDetachedCommand!);
+
+        // Turn 3: start a command in the current turn, mark it unawaited, then hit 3 network errors.
+        const turn3 = yield* thread.startTurn("start second bg task");
+        const turn3Fiber = yield* Effect.forkChild(turn3.awaitTerminal());
+        yield* harness.awaitEventOf(
+          "turn_item.updated",
+          (e) =>
+            e.turnItem.runId === turn3.runId &&
+            e.turnItem.nativeItemRef?.nativeId === currentTurnCmd.toolCallId &&
+            e.turnItem.status === "running",
+          "currentTurnCmd running",
+        );
+        yield* harness.session.awaitBackgroundTasks!({
+          providerThread: thread.currentProviderThread(),
+          taskIds: [currentTurnCmd.toolCallId],
+          awaited: false,
+        });
+        yield* Deferred.succeed(releasePrompt6, undefined);
+        for (let i = 0; i < 3; i += 1) {
+          yield* harness.awaitEventOf(
+            "turn_item.updated",
+            (e) =>
+              e.turnItem.runId === turn3.runId &&
+              e.turnItem.type === "error" &&
+              e.turnItem.status === "running" &&
+              e.turnItem.retry?.attempt === i + 1,
+            `turn3 retry attempt ${i + 1}`,
+          );
+          yield* TestClock.adjust(ACP_AUTO_RETRY_DELAYS_MS[i]!);
+        }
+        assert.equal((yield* Fiber.join(turn3Fiber)).status, "completed");
+        assert.equal(runtimeCount, 1);
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect(
+    "fails fast on permanent AcpTransportError (auth/setup/disk-full) during reconnect instead of retrying for 12 hours",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const selfInvocation = yield* resolveSelfInvocation();
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-reconnect-perm-" });
+
+        const cases: ReadonlyArray<{
+          readonly name: string;
+          readonly makeReconnectError: (
+            instanceId: ProviderInstanceId,
+          ) => EffectAcpErrors.AcpError | ProviderSetupError;
+        }> = [
+          {
+            name: "auth-sign-in",
+            makeReconnectError: () =>
+              new EffectAcpErrors.AcpTransportError({
+                detail: "Sign in to Antigravity in Settings before you continue.",
+                cause: "sign_in_required",
+              }),
+          },
+          {
+            name: "provider-setup",
+            makeReconnectError: (instanceId) =>
+              new ProviderSetupError({
+                instanceId,
+                operation: "start",
+                detail: "Antigravity binary is missing",
+              }),
+          },
+          {
+            name: "disk-full",
+            makeReconnectError: () =>
+              new EffectAcpErrors.AcpTransportError({
+                detail: "SQLite error: database or disk is full",
+                cause: "disk_full",
+              }),
+          },
+        ];
+
+        for (const testCase of cases) {
+          let runtimeAttempts = 0;
+          const instanceId = ProviderInstanceId.make(`antigravity-perm-${testCase.name}`);
+          const adapter = yield* makeAntigravityAdapter({
+            instanceId,
+            selfInvocation,
+            withProcess: (_stop, task) => task,
+            defaultModel: Effect.succeed("gemini-4-neon"),
+            makeRuntime: (runtimeInput) =>
+              Effect.gen(function* () {
+                runtimeAttempts += 1;
+                if (runtimeAttempts >= 2) {
+                  return yield* Effect.fail(testCase.makeReconnectError(instanceId));
+                }
+                const fake = yield* makeFakeAcpRuntime({
+                  initializeResult: agyInit(),
+                  sessionId: `${SESSION_ID}-${testCase.name}`,
+                  configOptions: agyConfigOptions(),
+                  modes: agyModes(),
+                  models: agyModels(),
+                  onPrompt: (_request, _opts, controller) =>
+                    Effect.gen(function* () {
+                      // First attempt dies with transient transport crash -> triggers reconnect.
+                      yield* controller.terminate(acpTransportError("process exited"));
+                      return yield* Effect.fail(acpTransportError("process exited"));
+                    }),
+                });
+                yield* Effect.addFinalizer(() => fake.controller.close());
+                return fake.attach(runtimeInput);
+              }),
+          });
+
+          const harness = yield* AdapterHarness.open(adapter, {
+            threadId: ThreadId.make(`thread-perm-${testCase.name}`),
+            providerSessionId: ProviderSessionId.make(`ps-perm-${testCase.name}`),
+            modelSelection: { instanceId, model: "gemini-4-neon" },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            cwd: dir,
+          });
+          const thread = yield* harness.ensureThread();
+          const turn = yield* thread.startTurn("Trigger crash then permanent reconnect failure");
+          const terminalFiber = yield* Effect.forkChild(turn.awaitTerminal());
+          yield* harness.awaitEventOf(
+            "turn_item.updated",
+            (e) =>
+              e.turnItem.runId === turn.runId &&
+              e.turnItem.type === "error" &&
+              e.turnItem.status === "running" &&
+              e.turnItem.retry?.attempt === 1,
+          );
+          yield* TestClock.adjust(ACP_AUTO_RETRY_DELAYS_MS[0]!);
+          const terminal = yield* Fiber.join(terminalFiber);
+          assert.equal(terminal.status, "failed", testCase.name);
+          assert.equal(
+            runtimeAttempts,
+            2,
+            `${testCase.name} must stop after the first permanent reconnect failure`,
+          );
+        }
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect(
+    "does not reset auto-retry backoff on failed/cancelled/in_progress compaction_update and exhausts budget cleanly",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const selfInvocation = yield* resolveSelfInvocation();
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-compaction-retry-" });
+        const instanceId = ProviderInstanceId.make("antigravity-compaction-retry");
+        const budget = [1_000, 2_000, 3_000] as const;
+
+        let attempts = 0;
+        const adapter = yield* makeAcpAdapter({
+          instanceId,
+          selfInvocation,
+          flavor: {
+            ...makeAntigravityAcpAdapterFlavor({
+              instanceId,
+              selfInvocation,
+              defaultModel: Effect.succeed("gemini-4-neon"),
+              withProcess: (_close, effect) => effect,
+              random: yield* SecureRandom.SecureRandom,
+              fileSystem: fs,
+              path,
+              host: yield* ProviderHost.ProviderHost,
+              makeRuntime: (runtimeInput) =>
+                Effect.gen(function* () {
+                  const fake = yield* makeFakeAcpRuntime({
+                    initializeResult: agyInit(),
+                    sessionId: SESSION_ID,
+                    configOptions: agyConfigOptions(),
+                    modes: agyModes(),
+                    models: agyModels(),
+                    onPrompt: (_request, _opts, controller) =>
+                      Effect.gen(function* () {
+                        attempts += 1;
+                        // Emit non-completed compaction updates before crashing; none may reset retry budget.
+                        const status =
+                          attempts === 1
+                            ? ("in_progress" as const)
+                            : attempts === 2
+                              ? ("failed" as const)
+                              : ("cancelled" as const);
+                        yield* controller.emitSessionUpdate({
+                          sessionUpdate: "compaction_update",
+                          compactionId: `cmp-${attempts}`,
+                          status,
+                        });
+                        yield* controller.terminate(acpTransportError("connection reset"));
+                        return yield* Effect.fail(acpTransportError("connection reset"));
+                      }),
+                  });
+                  yield* Effect.addFinalizer(() => fake.controller.close());
+                  return fake.attach(runtimeInput);
+                }),
+            }),
+            autoRetryDelaysMs: budget,
+          },
+        });
+
+        const harness = yield* AdapterHarness.open(adapter, {
+          threadId: ThreadId.make("thread-compaction-retry"),
+          providerSessionId: ProviderSessionId.make("ps-compaction-retry"),
+          modelSelection: { instanceId, model: "gemini-4-neon" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: dir,
+        });
+        const thread = yield* harness.ensureThread();
+        const turn = yield* thread.startTurn("Repeated failed compactions then disconnect");
+        const terminalFiber = yield* Effect.forkChild(turn.awaitTerminal());
+        for (let i = 0; i < budget.length; i += 1) {
+          yield* harness.awaitEventOf(
+            "turn_item.updated",
+            (e) =>
+              e.turnItem.runId === turn.runId &&
+              e.turnItem.type === "error" &&
+              e.turnItem.status === "running" &&
+              e.turnItem.retry?.attempt === i + 1,
+          );
+          yield* TestClock.adjust(budget[i]!);
+        }
+        const terminal = yield* Fiber.join(terminalFiber);
+        assert.equal(terminal.status, "failed");
+        assert.equal(attempts, budget.length + 1);
       }).pipe(Effect.provide(layerSession)),
   );
 });
