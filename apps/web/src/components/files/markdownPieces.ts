@@ -11,7 +11,7 @@ import { transformMarkdownUrls } from "~/components/chat/markdownRenderer";
 import { markdownUrlTransform } from "~/components/chat/markdownUrlTransform";
 import { hastSize } from "~/markdown/htmlBlocks";
 import { wordsBlocks } from "~/markdown/wordsHast";
-import { extractHastHeadings, type MarkdownHeading } from "./markdownToc";
+import { extractHastHeadings, type MarkdownHeading } from "./markdownToc.logic";
 
 // About one screen of rendered Markdown.
 const PIECE_TARGET_SIZE = 4 * 1024;

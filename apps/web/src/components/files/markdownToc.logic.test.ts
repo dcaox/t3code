@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import { findMarkdownFragment, markdownPieces } from "./markdownPieces";
-import { extractMarkdownToc, minMarkdownTocLevel } from "./markdownToc";
+import { extractMarkdownToc, minMarkdownTocLevel } from "./markdownToc.logic";
 
 const filler = `${"Paragraph filler text for chunk splitting. ".repeat(300)}\n\n`;
 

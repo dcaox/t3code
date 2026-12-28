@@ -7,7 +7,7 @@ import { Button } from "~/components/ui/button";
 import { getLocalStorageItem, setLocalStorageItem } from "~/hooks/useLocalStorage";
 import { cn } from "~/lib/utils";
 import { FileSurfaceAction } from "./fileSurfaceChrome";
-import { type MarkdownTocEntry, minMarkdownTocLevel } from "./markdownToc";
+import { type MarkdownTocEntry, minMarkdownTocLevel } from "./markdownToc.logic";
 
 export const MARKDOWN_TOC_STORAGE_KEY = "t3code.markdownTocOpen";
 

@@ -73,7 +73,7 @@ import {
 } from "./fileSurfaceChrome";
 import { markdownPieces } from "./markdownPieces";
 import { MarkdownTocPane, MarkdownTocToggleAction, useMarkdownTocOpen } from "./MarkdownToc";
-import { extractMarkdownToc, type MarkdownTocEntry } from "./markdownToc";
+import { extractMarkdownToc, type MarkdownTocEntry } from "./markdownToc.logic";
 import { RenderedMarkdownFind } from "./RenderedMarkdownFind";
 
 const LargeTextViewer = lazy(() => import("./LargeTextViewer"));

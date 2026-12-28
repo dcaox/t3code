@@ -36,7 +36,7 @@ import {
   extractHastHeadings,
   type MarkdownHeading,
   withPieceHeadingOrdinals,
-} from "../components/files/markdownToc";
+} from "../components/files/markdownToc.logic";
 import { setBareLinkMeasure } from "@t3tools/shared/markdownClipboard";
 import { THREAD_FIND_BLOCK_TAGS } from "@t3tools/shared/threadFindBlockTags";
 import { CLOSES_PARAGRAPH, hastSize, type HtmlBlock, htmlBlocks, TAG, VOID } from "./htmlBlocks";
