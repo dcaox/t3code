@@ -4,18 +4,38 @@ import { LegendList, type LegendListRef } from "@legendapp/list/react";
 import { buildFileLinkParentSuffixByPath, fileLinkLabel } from "@t3tools/shared/fileLinks";
 import { isMarkdownFileLinkLabel } from "@t3tools/shared/markdownLinks";
 import { THREAD_FIND_BLOCK_TAGS } from "@t3tools/shared/threadFindBlockTags";
+import { useGT } from "gt-react";
 import type { Nodes, Root } from "hast";
-import { useEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
+import { ArrowLeftIcon } from "lucide-react";
+import {
+  useEffect,
+  useEffectEvent,
+  useRef,
+  useState,
+  type MouseEvent as ReactMouseEvent,
+} from "react";
 
 import { markdownFileChips, type MarkdownLinkBase } from "~/components/chat/markdownFileChips";
 import { renderedMarkdownFragmentId } from "~/components/chat/markdownFragments";
 import { hastPlainTextDeep } from "~/components/chat/markdownHast.logic";
+import { Button } from "~/components/ui/button";
+import { SharedTooltipTrigger } from "~/components/ui/shared-tooltip";
 import { Spinner } from "~/components/ui/spinner";
+import { isEditableFocused } from "~/lib/editableFocus";
+import { isHTMLElementOfAnyWindow, useOwnerWindow } from "~/lib/ownerWindow";
+import { isTerminalFocused } from "~/lib/terminalFocus";
+import { isMacPlatform } from "~/lib/utils";
 import { type MarkdownFileLinkMeta, normalizeMarkdownLinkHrefKey } from "~/markdown-links";
 import { serverEnvironment } from "~/state/server";
 import { FileMarkdownPreview, fileMarkdownBaseDir } from "./FileMarkdownPreview";
 import { selectRenderedContentOnSelectAll } from "./fileSurfaceChrome";
 import { countLineBreaks } from "./fullFileText";
+import {
+  captureMarkdownScrollPosition,
+  clampMarkdownScrollPosition,
+  createMarkdownFragmentHistoryStore,
+  type MarkdownScrollPosition,
+} from "./markdownFragmentHistory";
 import { findMarkdownFragment, type MarkdownPiece } from "./markdownPieces";
 import { createPositionMemory, previewPositionKey } from "./previewPosition";
 import { RenderedMarkdownFind } from "./RenderedMarkdownFind";
@@ -101,10 +121,8 @@ export function renderedMarkdownText(tree: Root, base: MarkdownLinkBase): string
 // for old text are dropped with them.
 const findTextByTree = new WeakMap<Root, string>();
 
-const savedPositions = createPositionMemory<{
-  readonly index: number;
-  readonly viewOffset: number;
-}>();
+const savedPositions = createPositionMemory<MarkdownScrollPosition>();
+const fragmentHistory = createMarkdownFragmentHistoryStore();
 
 function findScopedFragmentTarget(
   container: HTMLElement,
@@ -233,10 +251,14 @@ export function ChunkedMarkdown(props: {
     | undefined;
 }) {
   const { text, pieces } = props;
+  const gt = useGT();
+  const view = useOwnerWindow();
+  const surfaceRef = useRef<HTMLDivElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [container, setContainer] = useState<HTMLDivElement | null>(null);
   const selectedRows = useSelectedRowIndices(container);
   const listRef = useRef<LegendListRef | null>(null);
+  const navigationIdRef = useRef(0);
   const configAtom = serverEnvironment.configValueAtom(props.threadRef.environmentId);
   const homeDirectory = useAtomValue(configAtom, (config) => config?.homeDirectory);
   const windowsDrivePaths = useAtomValue(
@@ -249,6 +271,83 @@ export function ChunkedMarkdown(props: {
     props.cwd,
     props.relativePath,
   );
+  const [historyState, setHistoryState] = useState(() => ({
+    positionKey,
+    depth: fragmentHistory.count(positionKey),
+  }));
+  if (historyState.positionKey !== positionKey) {
+    setHistoryState({
+      positionKey,
+      depth: fragmentHistory.count(positionKey),
+    });
+  }
+  const backCount =
+    historyState.positionKey === positionKey
+      ? historyState.depth
+      : fragmentHistory.count(positionKey);
+
+  const focusScroller = () => {
+    const node = listRef.current?.getScrollableNode() ?? null;
+    if (isHTMLElementOfAnyWindow(node) && node.isConnected) {
+      node.focus({ preventScroll: true });
+    }
+  };
+
+  const handleJumpBack = () => {
+    const { position, remaining } = fragmentHistory.pop(positionKey);
+    setHistoryState({ positionKey, depth: remaining });
+    if (!position) return;
+
+    navigationIdRef.current += 1;
+    const target = clampMarkdownScrollPosition(position, pieces.length);
+    savedPositions.set(positionKey, target);
+    void listRef.current?.scrollToIndex({
+      index: target.index,
+      viewPosition: 0,
+      viewOffset: target.viewOffset,
+      animated: false,
+    });
+    // Keep keyboard focus inside the preview if the floating Back button unmounts at depth 0.
+    if (remaining === 0) {
+      focusScroller();
+    }
+  };
+
+  const jumpBackFromShortcut = useEffectEvent(handleJumpBack);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes to Alt+ArrowLeft on the owner window while this preview has fragment jump history
+  useEffect(() => {
+    if (backCount === 0) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (
+        event.defaultPrevented ||
+        event.isComposing ||
+        event.keyCode === 229 ||
+        event.key !== "ArrowLeft" ||
+        !event.altKey ||
+        event.metaKey ||
+        event.ctrlKey ||
+        event.shiftKey
+      ) {
+        return;
+      }
+      const surface = surfaceRef.current;
+      if (!surface || surface.getClientRects().length === 0) return;
+      const doc = view.document;
+      if (isEditableFocused(event.target) || isTerminalFocused(doc)) return;
+      const focused = doc.activeElement;
+      const host = surface.closest('[role="dialog"], [data-preview-panel-mode]');
+      const inPreview = host
+        ? host.contains(focused) && focused?.closest("[data-file-browser-panel]") == null
+        : surface.contains(focused);
+      if (!inPreview) return;
+      event.preventDefault();
+      event.stopPropagation();
+      jumpBackFromShortcut();
+    };
+    view.addEventListener("keydown", onKeyDown, true);
+    return () => view.removeEventListener("keydown", onKeyDown, true);
+  }, [backCount, view]);
+
   const saved = savedPositions.get(positionKey);
   // The list applies its initial index once, so wait for the saved piece to stream in.
   const awaitingSaved = props.loading && saved !== undefined && saved.index >= pieces.length;
@@ -300,6 +399,25 @@ export function ChunkedMarkdown(props: {
 
     event.preventDefault();
     event.stopPropagation();
+
+    const activeList = listRef.current;
+    if (activeList) {
+      const scrollNode = activeList.getScrollableNode() ?? null;
+      const observedScrollTop = isHTMLElementOfAnyWindow(scrollNode)
+        ? scrollNode.scrollTop
+        : undefined;
+      const origin = captureMarkdownScrollPosition(
+        activeList.getState(),
+        pieces.length,
+        observedScrollTop,
+      );
+      if (origin !== null) {
+        const depth = fragmentHistory.push(positionKey, origin);
+        setHistoryState({ positionKey, depth });
+      }
+    }
+
+    const navId = ++navigationIdRef.current;
     const { index, id } = destination;
     const findMounted = () => {
       const row = containerRef.current?.querySelector<HTMLElement>(
@@ -310,11 +428,14 @@ export function ChunkedMarkdown(props: {
     const mounted = findMounted();
     if (mounted) {
       mounted.scrollIntoView({ block: "start" });
+      focusScroller();
       return;
     }
-    void listRef.current
-      ?.scrollToIndex({ index, viewPosition: 0, animated: false })
-      .then(() => findMounted()?.scrollIntoView({ block: "start" }));
+    void activeList?.scrollToIndex({ index, viewPosition: 0, animated: false }).then(() => {
+      if (navigationIdRef.current !== navId || listRef.current !== activeList) return;
+      findMounted()?.scrollIntoView({ block: "start" });
+      focusScroller();
+    });
   };
 
   const list = (
@@ -392,6 +513,9 @@ export function ChunkedMarkdown(props: {
     </div>
   );
 
+  const backShortcutLabel = isMacPlatform(navigator.platform) ? "⌥←" : "Alt+←";
+  const backButtonLabel = gt`Back to previous position`;
+
   return (
     <RenderedMarkdownFind
       fileKey={positionKey}
@@ -403,7 +527,34 @@ export function ChunkedMarkdown(props: {
         listRef.current?.scrollToIndex({ index: row, viewPosition: 0, animated: false })
       }
     >
-      {list}
+      <div ref={surfaceRef} className="relative flex min-h-0 flex-1 flex-col">
+        {list}
+        {backCount > 0 ? (
+          <div className="pointer-events-none absolute end-5 bottom-4 z-10 select-none">
+            <SharedTooltipTrigger
+              label={`${backButtonLabel} (${backShortcutLabel})`}
+              side="top"
+              render={
+                <Button
+                  variant="glass"
+                  size="sm-pill"
+                  className="pointer-events-auto gap-1.5 text-xs"
+                  aria-label={backButtonLabel}
+                  aria-keyshortcuts="Alt+ArrowLeft"
+                  data-markdown-fragment-back
+                  onClick={handleJumpBack}
+                >
+                  <ArrowLeftIcon className="size-3.5" />
+                  <span>{gt`Back`}</span>
+                  {backCount > 1 ? (
+                    <span className="text-muted-foreground tabular-nums">({backCount})</span>
+                  ) : null}
+                </Button>
+              }
+            />
+          </div>
+        ) : null}
+      </div>
     </RenderedMarkdownFind>
   );
 }

@@ -1313,6 +1313,93 @@ describe("rendered Markdown fragment links", () => {
     await userEvent.click(screen.getByRole("link", { name: "Back" }));
     await expect.element(screen.getByRole("heading", { name: "Setup" })).toBeInViewport();
   });
+
+  it("returns to prior reading positions across nested jumps via button and Alt+ArrowLeft, ignores missing anchors, and isolates per file", async () => {
+    using _settings = setup();
+    const style = document.createElement("style");
+    style.textContent = appCss;
+    document.head.append(style);
+    using _style = { [Symbol.dispose]: () => style.remove() };
+    const upper = Array.from(
+      { length: 18 },
+      (_, index) => `## Upper ${index}\n\n${"Words. ".repeat(80)}`,
+    ).join("\n\n");
+    const lower = Array.from(
+      { length: 18 },
+      (_, index) => `## Lower ${index}\n\n${"More words. ".repeat(80)}`,
+    ).join("\n\n");
+    const docA = [
+      "# Top Heading",
+      "",
+      "[Go Middle](#middle-section) · [Missing](#no-such-anchor)",
+      "",
+      upper,
+      "",
+      "## Middle Section",
+      "",
+      "[Go Bottom](#bottom-section)",
+      "",
+      lower,
+      "",
+      "## Bottom Section",
+      "",
+      "End of document.",
+    ].join("\n");
+    const docB = "# Second Document\n\nPlain content without jumps.\n";
+
+    const view = (contents: string, relativePath: string) => (
+      <div
+        data-preview-panel-mode="split"
+        style={{ height: 600, display: "flex", flexDirection: "column" }}
+      >
+        {markdownPreview(false, contents, relativePath)}
+      </div>
+    );
+
+    await using screen = await render(view(docA, "fragment-history-a.md"));
+    const topHeading = screen.getByRole("heading", { name: "Top Heading" });
+    await expect.element(topHeading).toBeInViewport();
+
+    // Missing anchor must not push onto the return stack or show the Back button.
+    await userEvent.click(screen.getByRole("link", { name: "Missing" }));
+    expect(document.querySelector("[data-markdown-fragment-back]")).toBeNull();
+
+    // First jump: Top -> Middle
+    await userEvent.click(screen.getByRole("link", { name: "Go Middle" }));
+    await expect.element(screen.getByRole("heading", { name: "Middle Section" })).toBeInViewport();
+    const backButton = screen.getByRole("button", { name: "Back to previous position" });
+    await expect.element(backButton).toBeVisible();
+    expect(backButton.element().textContent).not.toContain("(2)");
+
+    // Second jump: Middle -> Bottom (depth 2)
+    await userEvent.click(screen.getByRole("link", { name: "Go Bottom" }));
+    await expect.element(screen.getByRole("heading", { name: "Bottom Section" })).toBeInViewport();
+    await expect.element(backButton).toBeVisible();
+    expect(backButton.element().textContent).toContain("(2)");
+
+    // Switching to another document isolates the stack.
+    await screen.rerender(view(docB, "fragment-history-b.md"));
+    await expect.element(screen.getByRole("heading", { name: "Second Document" })).toBeInViewport();
+    expect(document.querySelector("[data-markdown-fragment-back]")).toBeNull();
+
+    // Switching back restores docA's stack depth.
+    await screen.rerender(view(docA, "fragment-history-a.md"));
+    await expect.element(backButton).toBeVisible();
+    expect(backButton.element().textContent).toContain("(2)");
+
+    // Click Back once: Bottom -> Middle (depth 1).
+    await userEvent.click(backButton);
+    await expect.element(screen.getByRole("heading", { name: "Middle Section" })).toBeInViewport();
+    await expect.element(backButton).toBeVisible();
+    expect(backButton.element().textContent).not.toContain("(2)");
+
+    // Keyboard shortcut Alt+ArrowLeft pops the remaining entry: Middle -> Top (depth 0).
+    await userEvent.keyboard("{Alt>}{ArrowLeft}{/Alt}");
+    await expect.element(topHeading).toBeInViewport();
+    await vi.waitFor(() =>
+      expect(document.querySelector("[data-markdown-fragment-back]")).toBeNull(),
+    );
+  });
 });
 describe("rendered Markdown relative images", () => {
   it.each([["2026-11-23T14:05/README.md", "/workspace/2026-11-23T14:05/diagram.png"]])(
