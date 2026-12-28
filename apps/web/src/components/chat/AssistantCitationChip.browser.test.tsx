@@ -215,6 +215,73 @@ describe("citation comment source disappearance", () => {
   });
 });
 
+describe("citation comment popover placement", () => {
+  it("opens below selected text with spacing instead of covering it", async () => {
+    mocks.observeSource.mockReset().mockReturnValue(mocks.dispose);
+    const source = document.createElement("p");
+    source.textContent = "hello cited passage";
+    source.style.position = "fixed";
+    source.style.top = "80px";
+    source.style.left = "120px";
+    source.style.width = "320px";
+    source.style.margin = "0";
+    document.body.append(source);
+    const range = document.createRange();
+    range.selectNodeContents(source);
+    const sourceAnchor = {
+      source,
+      range,
+      viewport: document.body,
+    } as AssistantCitationSourceAnchor;
+    try {
+      const onSave = vi.fn(() => true);
+      await using _screen = await mount(sourceAnchor, onSave);
+      await vi.waitFor(() => {
+        const popup = document.querySelector<HTMLElement>('[data-slot="popover-popup"]');
+        expect(popup).not.toBeNull();
+        const selectionRect = range.getBoundingClientRect();
+        const popupRect = popup!.getBoundingClientRect();
+        expect(popupRect.top).toBeGreaterThanOrEqual(selectionRect.bottom + 7);
+      });
+    } finally {
+      source.remove();
+    }
+  });
+
+  it("flips cleanly above every line of a multi-line selection near the bottom of the viewport", async () => {
+    mocks.observeSource.mockReset().mockReturnValue(mocks.dispose);
+    const source = document.createElement("p");
+    source.textContent =
+      "First selected line of text that wraps cleanly across multiple lines near the viewport bottom.";
+    source.style.position = "fixed";
+    source.style.bottom = "16px";
+    source.style.left = "120px";
+    source.style.width = "220px";
+    source.style.margin = "0";
+    document.body.append(source);
+    const range = document.createRange();
+    range.selectNodeContents(source);
+    const sourceAnchor = {
+      source,
+      range,
+      viewport: document.body,
+    } as AssistantCitationSourceAnchor;
+    try {
+      const onSave = vi.fn(() => true);
+      await using _screen = await mount(sourceAnchor, onSave);
+      await vi.waitFor(() => {
+        const popup = document.querySelector<HTMLElement>('[data-slot="popover-popup"]');
+        expect(popup).not.toBeNull();
+        const selectionRect = range.getBoundingClientRect();
+        const popupRect = popup!.getBoundingClientRect();
+        expect(popupRect.bottom).toBeLessThanOrEqual(selectionRect.top - 7);
+      });
+    } finally {
+      source.remove();
+    }
+  });
+});
+
 describe("citation comment Enter shortcuts", () => {
   it("does not save on Alt+Enter or Ctrl+Alt+Enter", async () => {
     using source = setup();
