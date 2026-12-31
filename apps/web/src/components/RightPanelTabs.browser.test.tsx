@@ -2,6 +2,7 @@ import "~/index.css";
 
 import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { DEFAULT_RESOLVED_KEYBINDINGS } from "@t3tools/shared/keybindings";
+import { useState } from "react";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
@@ -13,6 +14,7 @@ import { subscribePreviewAction } from "./preview/previewActionBus";
 
 const navigateHistory = vi.hoisted(() => vi.fn());
 const showContextMenu = vi.hoisted(() => vi.fn());
+vi.mock(import("~/env"), async (original) => ({ ...(await original()), isElectron: true }));
 vi.mock("../navigationHistory", () => ({ canNavigateHistory: () => true, navigateHistory }));
 vi.mock(import("../localApi"), async (original) => ({
   ...(await original()),
@@ -298,4 +300,360 @@ it("closes the tab even when the pointer moves past the drag threshold", async (
   });
   expect(onMoveSurfaces).not.toHaveBeenCalled();
   expect(onCloseSurface).toHaveBeenCalledExactlyOnceWith(DIFF_SURFACE);
+});
+
+function fileSurface(relativePath: string, tabMode?: "preview"): RightPanelSurface {
+  return {
+    id: `file:${relativePath}`,
+    kind: "file",
+    relativePath,
+    revealLine: null,
+    revealRequestId: 1,
+    ...(tabMode ? { tabMode } : {}),
+  };
+}
+
+function dispatchPointer(
+  target: EventTarget,
+  type: "pointerdown" | "pointermove" | "pointerup" | "pointercancel",
+  options: {
+    clientX: number;
+    clientY: number;
+    button?: number;
+    pointerType?: string;
+    shiftKey?: boolean;
+  },
+) {
+  target.dispatchEvent(
+    new PointerEvent(type, {
+      bubbles: true,
+      cancelable: true,
+      isPrimary: true,
+      pointerType: options.pointerType ?? "mouse",
+      button: options.button ?? 0,
+      buttons: type === "pointerup" || type === "pointercancel" ? 0 : 1,
+      clientX: options.clientX,
+      clientY: options.clientY,
+      shiftKey: options.shiftKey ?? false,
+    }),
+  );
+}
+
+function ControlledRightPanelTabs(props: {
+  initialActive: RightPanelSurface;
+  surfaces: RightPanelSurface[];
+  overrides?: Partial<RightPanelTabsProps>;
+}) {
+  const [activeId, setActiveId] = useState(props.initialActive.id);
+  const { onActivate, ...restOverrides } = props.overrides ?? {};
+  const activeSurface =
+    props.surfaces.find((surface) => surface.id === activeId) ?? props.initialActive;
+  return panel(activeSurface, props.surfaces, {
+    ...restOverrides,
+    onActivate: (surface) => {
+      setActiveId(surface.id);
+      onActivate?.(surface);
+    },
+  });
+}
+
+describe("tab switching, drag activation, and hit targets", () => {
+  it("switches immediately on downward pointer drift without activating drag or swallowing clicks", async () => {
+    const fileA = fileSurface("src/alpha.ts");
+    const fileB = fileSurface("src/beta.ts");
+    const onActivate = vi.fn();
+    const onMoveSurfaces = vi.fn();
+    await using screen = await render(
+      <ControlledRightPanelTabs
+        initialActive={fileA}
+        surfaces={[fileA, fileB]}
+        overrides={{ onActivate, onMoveSurfaces }}
+      />,
+    );
+
+    const betaButton = screen.getByRole("button", { name: "beta.ts" }).element();
+    const rect = betaButton.getBoundingClientRect();
+    const startX = rect.left + rect.width / 2;
+    const startY = rect.top + rect.height / 2;
+
+    // Press on inactive tab and drift downward > 8px (past old 6px threshold) toward file body.
+    await act(() => {
+      dispatchPointer(betaButton, "pointerdown", { clientX: startX, clientY: startY });
+    });
+    expect(onActivate).toHaveBeenCalledExactlyOnceWith(fileB);
+    expect(betaButton.closest("[data-active-tab]")?.getAttribute("data-active-tab")).toBe("true");
+
+    await act(() => {
+      dispatchPointer(document, "pointermove", { clientX: startX + 2, clientY: startY + 14 });
+      dispatchPointer(document, "pointerup", { clientX: startX + 2, clientY: startY + 14 });
+      betaButton.dispatchEvent(
+        new MouseEvent("click", {
+          bubbles: true,
+          cancelable: true,
+          clientX: startX + 2,
+          clientY: startY + 14,
+          detail: 1,
+        }),
+      );
+    });
+
+    // Deduped click does not call onActivate a second time; vertical drift cancels drag cleanly.
+    expect(onActivate).toHaveBeenCalledTimes(1);
+    expect(onMoveSurfaces).not.toHaveBeenCalled();
+
+    // No 50ms capture-phase click swallower was installed, so an immediate follow-up click works.
+    const alphaButton = screen.getByRole("button", { name: "alpha.ts" }).element();
+    const alphaRect = alphaButton.getBoundingClientRect();
+    await act(() => {
+      dispatchPointer(alphaButton, "pointerdown", {
+        clientX: alphaRect.left + alphaRect.width / 2,
+        clientY: alphaRect.top + alphaRect.height / 2,
+      });
+      // Release outside the tab (no click fires on alphaButton).
+      dispatchPointer(document, "pointerup", {
+        clientX: alphaRect.left + alphaRect.width / 2,
+        clientY: alphaRect.top + 120,
+      });
+    });
+    expect(onActivate).toHaveBeenCalledTimes(2);
+    expect(onActivate).toHaveBeenLastCalledWith(fileA);
+
+    // Wait past the micro/macrotask reset and verify keyboard activation is never blocked by stale ref.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await act(() => {
+      alphaButton.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+      alphaButton.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+    });
+    expect(onActivate).toHaveBeenCalledTimes(3);
+  });
+
+  it("activates once and does not drag on small horizontal jitter within the 8px threshold", async () => {
+    const fileA = fileSurface("src/alpha.ts");
+    const fileB = fileSurface("src/beta.ts");
+    const onActivate = vi.fn();
+    const onMoveSurfaces = vi.fn();
+    await using screen = await render(panel(fileA, [fileA, fileB], { onActivate, onMoveSurfaces }));
+
+    const betaButton = screen.getByRole("button", { name: "beta.ts" }).element();
+    const rect = betaButton.getBoundingClientRect();
+    const startX = rect.left + rect.width / 2;
+    const startY = rect.top + rect.height / 2;
+
+    // 7px horizontal drift (would have activated drag under old distance: 6) and release in place.
+    await act(() => {
+      dispatchPointer(betaButton, "pointerdown", { clientX: startX, clientY: startY });
+      dispatchPointer(document, "pointermove", { clientX: startX + 7, clientY: startY + 2 });
+      dispatchPointer(document, "pointerup", { clientX: startX + 7, clientY: startY + 2 });
+      betaButton.dispatchEvent(
+        new MouseEvent("click", {
+          bubbles: true,
+          cancelable: true,
+          clientX: startX + 7,
+          clientY: startY + 2,
+          detail: 1,
+        }),
+      );
+    });
+
+    expect(onMoveSurfaces).not.toHaveBeenCalled();
+    expect(onActivate).toHaveBeenCalledExactlyOnceWith(fileB);
+  });
+
+  it("keeps horizontal drag reorder, Shift multi-select, double-click keep-open, and touch scroll intact", async () => {
+    const fileA = fileSurface("src/a.ts");
+    const fileB = fileSurface("src/b.ts", "preview");
+    const fileC = fileSurface("src/c.ts");
+    const onActivate = vi.fn();
+    const onKeepFile = vi.fn();
+    const onMoveSurfaces = vi.fn();
+    await using screen = await render(
+      <ControlledRightPanelTabs
+        initialActive={fileA}
+        surfaces={[fileA, fileB, fileC]}
+        overrides={{ onActivate, onKeepFile, onMoveSurfaces, layoutControls: <span /> }}
+      />,
+    );
+
+    const alphaButton = screen.getByRole("button", { name: "a.ts" }).element();
+    const betaButton = screen.getByRole("button", { name: "b.ts" }).element();
+    const gammaButton = screen.getByRole("button", { name: "c.ts" }).element();
+
+    // Touch pointerdown does not switch prematurely (protects horizontal touch scroll).
+    const betaRect = betaButton.getBoundingClientRect();
+    await act(() => {
+      dispatchPointer(betaButton, "pointerdown", {
+        clientX: betaRect.left + betaRect.width / 2,
+        clientY: betaRect.top + betaRect.height / 2,
+        pointerType: "touch",
+      });
+      dispatchPointer(document, "pointercancel", {
+        clientX: betaRect.left + betaRect.width / 2,
+        clientY: betaRect.top + betaRect.height / 2,
+        pointerType: "touch",
+      });
+    });
+    expect(onActivate).not.toHaveBeenCalled();
+
+    // Shift-click extends multi-selection without switching on pointerdown.
+    await act(() => {
+      dispatchPointer(betaButton, "pointerdown", {
+        clientX: betaRect.left + betaRect.width / 2,
+        clientY: betaRect.top + betaRect.height / 2,
+        shiftKey: true,
+      });
+      dispatchPointer(document, "pointerup", {
+        clientX: betaRect.left + betaRect.width / 2,
+        clientY: betaRect.top + betaRect.height / 2,
+        shiftKey: true,
+      });
+      betaButton.dispatchEvent(
+        new MouseEvent("click", { bubbles: true, cancelable: true, shiftKey: true, detail: 1 }),
+      );
+    });
+    expect(onActivate).not.toHaveBeenCalled();
+    expect(alphaButton.closest("[data-selected-tab]")).not.toBeNull();
+    expect(betaButton.closest("[data-selected-tab]")).not.toBeNull();
+
+    // Dragging a selected tab horizontally past 8px drags the whole selected group.
+    const gammaRect = gammaButton.getBoundingClientRect();
+    const dragTabHorizontally = async (
+      source: Element,
+      from: { x: number; y: number },
+      to: { x: number; y: number },
+    ) => {
+      await act(async () => {
+        dispatchPointer(source, "pointerdown", { clientX: from.x, clientY: from.y });
+        dispatchPointer(document, "pointermove", { clientX: from.x + 12, clientY: from.y + 2 });
+        await new Promise((resolve) => requestAnimationFrame(resolve));
+      });
+      await act(async () => {
+        dispatchPointer(document, "pointermove", { clientX: to.x, clientY: to.y });
+        await new Promise((resolve) => requestAnimationFrame(resolve));
+      });
+      await act(async () => {
+        dispatchPointer(document, "pointerup", { clientX: to.x, clientY: to.y });
+        await new Promise((resolve) => requestAnimationFrame(resolve));
+      });
+    };
+
+    await dragTabHorizontally(
+      betaButton,
+      { x: betaRect.left + betaRect.width / 2, y: betaRect.top + betaRect.height / 2 },
+      { x: gammaRect.left + gammaRect.width / 2, y: gammaRect.top + gammaRect.height / 2 },
+    );
+    expect(onActivate).not.toHaveBeenCalled();
+    expect(onMoveSurfaces).toHaveBeenCalledWith([fileA.id, fileB.id], fileC.id);
+
+    // Wait past @dnd-kit's 50ms post-drag click cleanup before starting a separate click gesture.
+    await new Promise((resolve) => setTimeout(resolve, 60));
+
+    // Clicking a selected tab without dragging collapses multi-selection and activates it.
+    await act(() => {
+      dispatchPointer(betaButton, "pointerdown", {
+        clientX: betaRect.left + betaRect.width / 2,
+        clientY: betaRect.top + betaRect.height / 2,
+      });
+      dispatchPointer(document, "pointerup", {
+        clientX: betaRect.left + betaRect.width / 2,
+        clientY: betaRect.top + betaRect.height / 2,
+      });
+      betaButton.dispatchEvent(
+        new MouseEvent("click", { bubbles: true, cancelable: true, detail: 1 }),
+      );
+    });
+    expect(onActivate).toHaveBeenCalledExactlyOnceWith(fileB);
+    expect(betaButton.closest("[data-selected-tab]")).toBeNull();
+
+    // Switch back to a.ts, then double-click inactive preview tab b.ts to activate AND keep open.
+    await userEvent.click(alphaButton);
+    expect(onActivate).toHaveBeenLastCalledWith(fileA);
+    await userEvent.dblClick(betaButton);
+    expect(onActivate).toHaveBeenLastCalledWith(fileB);
+    expect(onKeepFile).toHaveBeenCalledExactlyOnceWith("src/b.ts");
+
+    // Single-tab horizontal drag still reorders cleanly.
+    onMoveSurfaces.mockClear();
+    const alphaRect = alphaButton.getBoundingClientRect();
+    const updatedGammaRect = gammaButton.getBoundingClientRect();
+    await dragTabHorizontally(
+      alphaButton,
+      { x: alphaRect.left + alphaRect.width / 2, y: alphaRect.top + alphaRect.height / 2 },
+      {
+        x: updatedGammaRect.left + updatedGammaRect.width / 2,
+        y: updatedGammaRect.top + updatedGammaRect.height / 2,
+      },
+    );
+    expect(onMoveSurfaces).toHaveBeenCalledWith([fileA.id], fileC.id);
+  });
+
+  it("expands vertical hit targets without vertical scroll overflow and preserves desktop drag-region split", async () => {
+    const fileA = fileSurface("src/alpha.ts");
+    const fileB = fileSurface("src/beta.ts");
+    const onActivate = vi.fn();
+    await using screen = await render(
+      <ControlledRightPanelTabs
+        initialActive={fileA}
+        surfaces={[fileA, fileB]}
+        overrides={{ onActivate }}
+      />,
+    );
+
+    const tabbar = screen.container.querySelector<HTMLElement>("[data-right-panel-tabbar]")!;
+    const tabList = screen.container.querySelector<HTMLElement>("[data-right-panel-tab-list]")!;
+    const viewport = tabList.querySelector<HTMLElement>('[data-slot="scroll-area-viewport"]')!;
+    const cluster = screen.container.querySelector<HTMLElement>("[data-right-panel-tab-cluster]")!;
+    const betaButton = screen.getByRole("button", { name: "beta.ts" }).element();
+    const betaTab = betaButton.closest<HTMLElement>("[data-active-tab]")!;
+
+    // Vertical hit area extends above and below the 28px tab pill without causing vertical scroll.
+    const tabRect = betaTab.getBoundingClientRect();
+    expect(tabRect.height).toBeGreaterThanOrEqual(28);
+    expect(viewport.scrollHeight).toBeLessThanOrEqual(viewport.clientHeight);
+    const centerX = tabRect.left + tabRect.width / 2;
+    expect(document.elementFromPoint(centerX, tabRect.top - 4)).toBe(betaButton);
+    expect(document.elementFromPoint(centerX, tabRect.bottom + 4)).toBe(betaButton);
+
+    // Clicking 4px above the visual pill hits the tab button and switches immediately.
+    const aboveTarget = document.elementFromPoint(centerX, tabRect.top - 4)!;
+    await act(() => {
+      dispatchPointer(aboveTarget, "pointerdown", { clientX: centerX, clientY: tabRect.top - 4 });
+      dispatchPointer(document, "pointerup", { clientX: centerX, clientY: tabRect.top - 4 });
+    });
+    expect(onActivate).toHaveBeenCalledExactlyOnceWith(fileB);
+
+    // Desktop titlebar: tabbar is drag, cluster covering tabs + "+" is no-drag, right blank space stays draggable.
+    const appRegion = (el: Element) => getComputedStyle(el).getPropertyValue("-webkit-app-region");
+    expect(appRegion(tabbar)).toBe("drag");
+    expect(appRegion(cluster)).toBe("no-drag");
+    const clusterRect = cluster.getBoundingClientRect();
+    const tabbarRect = tabbar.getBoundingClientRect();
+    expect(clusterRect.height).toBeCloseTo(tabbarRect.height, 1);
+    // Empty space to the right of the tab cluster sits outside the no-drag cluster.
+    expect(clusterRect.right).toBeLessThan(tabList.getBoundingClientRect().right - 20);
+    expect(appRegion(cluster.parentElement!)).not.toBe("no-drag");
+
+    // Under WCO 40px minimum topbar height, expanded vertical hit target still causes zero vertical overflow.
+    tabbar.style.setProperty("--workspace-topbar-height", "40px");
+    await vi.waitFor(() => {
+      expect(tabbar.getBoundingClientRect().height).toBeCloseTo(40, 1);
+    });
+    expect(viewport.scrollHeight).toBeLessThanOrEqual(viewport.clientHeight);
+
+    // When tabs overflow, the clipped scroll strip owns no-drag and resets descendants (Electron 44 rule).
+    const manyFiles = Array.from({ length: 8 }, (_, index) =>
+      fileSurface(`src/long-module-name-${index}.ts`),
+    );
+    await screen.rerender(
+      <ControlledRightPanelTabs
+        initialActive={manyFiles[0]!}
+        surfaces={manyFiles}
+        overrides={{ onActivate }}
+      />,
+    );
+    await vi.waitFor(() => {
+      expect(tabList.hasAttribute("data-drag-region-clipped-no-drag")).toBe(true);
+    });
+    expect(appRegion(tabList)).toBe("no-drag");
+    expect(appRegion(cluster)).not.toBe("no-drag");
+  });
 });
