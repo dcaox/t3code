@@ -2,14 +2,24 @@ import "~/index.css";
 
 import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { DEFAULT_RESOLVED_KEYBINDINGS } from "@t3tools/shared/keybindings";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
 import { InputGroup, InputGroupAddon, InputGroupInput } from "~/components/ui/input-group";
+import { useBrowserSurfaceStore } from "~/browser/browserSurfaceStore";
+import {
+  DEFAULT_RIGHT_PANEL_PANE_ID,
+  splitPaneInLayout,
+  type RightPanelLayoutNode,
+} from "~/rightPanelSplitLayout";
 import type { RightPanelSurface } from "~/rightPanelStore";
 import { act, render } from "../../test/render";
-import { RightPanelTabs, type RightPanelTabsProps } from "./RightPanelTabs";
+import {
+  RightPanelTabs,
+  type RightPanelTabsHandle,
+  type RightPanelTabsProps,
+} from "./RightPanelTabs";
 import { subscribePreviewAction } from "./preview/previewActionBus";
 
 const navigateHistory = vi.hoisted(() => vi.fn());
@@ -320,6 +330,7 @@ function dispatchPointer(
     clientX: number;
     clientY: number;
     button?: number;
+    pointerId?: number;
     pointerType?: string;
     shiftKey?: boolean;
   },
@@ -329,6 +340,7 @@ function dispatchPointer(
       bubbles: true,
       cancelable: true,
       isPrimary: true,
+      pointerId: options.pointerId ?? 1,
       pointerType: options.pointerType ?? "mouse",
       button: options.button ?? 0,
       buttons: type === "pointerup" || type === "pointercancel" ? 0 : 1,
@@ -655,5 +667,842 @@ describe("tab switching, drag activation, and hit targets", () => {
     });
     expect(appRegion(tabList)).toBe("no-drag");
     expect(appRegion(cluster)).not.toBe("no-drag");
+  });
+});
+
+describe("right-panel split panes", () => {
+  it("renders document and side-chat panes simultaneously, owns drag-region only on top panes, and places layoutControls once on top-right", async () => {
+    const docA = fileSurface("docs/spec.md");
+    const sideChat: RightPanelSurface = {
+      id: "thread:side-chat-1",
+      kind: "thread",
+      threadId: ThreadId.make("side-chat-1"),
+    };
+    const horizontalSplit = splitPaneInLayout(
+      { isOpen: true, surfaces: [docA, sideChat], activeSurfaceId: sideChat.id },
+      DEFAULT_RIGHT_PANEL_PANE_ID,
+      "right",
+    );
+    const verticalSplit = splitPaneInLayout(
+      { isOpen: true, surfaces: [docA, sideChat], activeSurfaceId: sideChat.id },
+      DEFAULT_RIGHT_PANEL_PANE_ID,
+      "bottom",
+    );
+    const onSplitPane = vi.fn();
+
+    await using screen = await render(
+      <div style={{ width: 720, height: 520, display: "flex" }}>
+        {panel(sideChat, [docA, sideChat], {
+          layout: horizontalSplit.layout,
+          focusedPaneId: horizontalSplit.focusedPaneId,
+          onSplitPane,
+          layoutControls: <button data-testid="layout-control">Maximize</button>,
+          renderSurfaceContent: ({ paneId, surface }) => (
+            <div data-testid={`pane-body-${paneId}`}>{surface?.id ?? "empty"}</div>
+          ),
+        })}
+      </div>,
+    );
+
+    expect(screen.container.querySelectorAll("[data-right-panel-pane]")).toHaveLength(2);
+    expect(screen.getByTestId("pane-body-pane:0").element().textContent).toBe(docA.id);
+    expect(screen.getByTestId("pane-body-pane:1").element().textContent).toBe(sideChat.id);
+    // layoutControls appears once on the top-right pane only.
+    expect(screen.container.querySelectorAll('[data-testid="layout-control"]')).toHaveLength(1);
+    const pane1 = screen.container.querySelector<HTMLElement>('[data-right-panel-pane="pane:1"]')!;
+    expect(pane1.getAttribute("data-right-panel-focused-pane")).toBe("true");
+    expect(pane1.querySelector('[data-testid="layout-control"]')).not.toBeNull();
+
+    // Vertical split: top pane has drag-region; bottom stacked pane must NOT have drag-region.
+    await screen.rerender(
+      <div style={{ width: 720, height: 520, display: "flex" }}>
+        {panel(sideChat, [docA, sideChat], {
+          layout: verticalSplit.layout,
+          focusedPaneId: verticalSplit.focusedPaneId,
+          onSplitPane,
+          layoutControls: <button data-testid="layout-control">Maximize</button>,
+          renderSurfaceContent: ({ paneId, surface }) => (
+            <div data-testid={`pane-body-${paneId}`}>{surface?.id ?? "empty"}</div>
+          ),
+        })}
+      </div>,
+    );
+    const tabbars = screen.container.querySelectorAll<HTMLElement>("[data-right-panel-tabbar]");
+    expect(tabbars).toHaveLength(2);
+    expect(tabbars[0]!.classList.contains("drag-region")).toBe(true);
+    expect(tabbars[1]!.classList.contains("drag-region")).toBe(false);
+    expect(screen.container.querySelectorAll('[data-testid="layout-control"]')).toHaveLength(1);
+
+    // Narrow sheet mode flattens to a single pane without mutating the persisted layout prop.
+    await screen.rerender(
+      <div style={{ width: 720, height: 520, display: "flex" }}>
+        {panel(sideChat, [docA, sideChat], {
+          mode: "sheet",
+          layout: verticalSplit.layout,
+          focusedPaneId: verticalSplit.focusedPaneId,
+          renderSurfaceContent: ({ paneId, surface }) => (
+            <div data-testid={`pane-body-${paneId}`}>{surface?.id ?? "empty"}</div>
+          ),
+        })}
+      </div>,
+    );
+    expect(screen.container.querySelectorAll("[data-right-panel-pane]")).toHaveLength(1);
+    expect(verticalSplit.layout?.type).toBe("split");
+  });
+
+  it("resizes split dividers on both axes, toggles browser pointer shield, and resets to equal sizes on double-click", async () => {
+    const docA = fileSurface("docs/a.md");
+    const docB = fileSurface("docs/b.md");
+    const hSplit = splitPaneInLayout(
+      { isOpen: true, surfaces: [docA, docB], activeSurfaceId: docB.id },
+      DEFAULT_RIGHT_PANEL_PANE_ID,
+      "right",
+    );
+    const onResizeSplit = vi.fn();
+
+    await using screen = await render(
+      <div style={{ width: 640, height: 480, display: "flex" }}>
+        {panel(docB, [docA, docB], {
+          maximized: true,
+          layout: hSplit.layout,
+          focusedPaneId: hSplit.focusedPaneId,
+          onResizeSplit,
+          renderSurfaceContent: ({ paneId, surface }) => (
+            <div data-testid={`pane-body-${paneId}`}>{surface?.id}</div>
+          ),
+        })}
+      </div>,
+    );
+
+    const separator = screen.getByRole("separator", { name: "Resize horizontal split" }).element();
+    using _hCapture = vi.spyOn(separator, "setPointerCapture").mockImplementation(() => {});
+    const sepRect = separator.getBoundingClientRect();
+    const startX = sepRect.left + sepRect.width / 2;
+    const startY = sepRect.top + sepRect.height / 2;
+
+    expect(useBrowserSurfaceStore.getState().pointerShieldCount).toBe(0);
+    await act(async () => {
+      dispatchPointer(separator, "pointerdown", { clientX: startX, clientY: startY });
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+    });
+    expect(useBrowserSurfaceStore.getState().pointerShieldCount).toBe(1);
+
+    await act(async () => {
+      dispatchPointer(separator, "pointermove", { clientX: startX + 80, clientY: startY });
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+    });
+    // Does not commit to store on every move frame.
+    expect(onResizeSplit).not.toHaveBeenCalled();
+
+    await act(async () => {
+      dispatchPointer(separator, "pointerup", { clientX: startX + 80, clientY: startY });
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+    });
+    expect(useBrowserSurfaceStore.getState().pointerShieldCount).toBe(0);
+    expect(onResizeSplit).toHaveBeenCalledTimes(1);
+    const [splitId, sizes] = onResizeSplit.mock.calls[0] as [string, readonly number[]];
+    expect(splitId).toBe(hSplit.layout?.id);
+    expect(sizes[0]!).toBeGreaterThan(55);
+    expect(sizes[0]! + sizes[1]!).toBeCloseTo(100, 4);
+
+    // Double-click resets to equal [50, 50].
+    onResizeSplit.mockClear();
+    await userEvent.dblClick(separator);
+    expect(onResizeSplit).toHaveBeenCalledExactlyOnceWith(hSplit.layout?.id, [50, 50]);
+
+    // Vertical separator works along the Y axis too.
+    const vSplit = splitPaneInLayout(
+      { isOpen: true, surfaces: [docA, docB], activeSurfaceId: docB.id },
+      DEFAULT_RIGHT_PANEL_PANE_ID,
+      "bottom",
+    );
+    onResizeSplit.mockClear();
+    await screen.rerender(
+      <div style={{ width: 640, height: 480, display: "flex" }}>
+        {panel(docB, [docA, docB], {
+          maximized: true,
+          layout: vSplit.layout,
+          focusedPaneId: vSplit.focusedPaneId,
+          onResizeSplit,
+          renderSurfaceContent: ({ paneId, surface }) => (
+            <div data-testid={`pane-body-${paneId}`}>{surface?.id}</div>
+          ),
+        })}
+      </div>,
+    );
+    const vSep = screen.getByRole("separator", { name: "Resize vertical split" }).element();
+    using _vCapture = vi.spyOn(vSep, "setPointerCapture").mockImplementation(() => {});
+    const vRect = vSep.getBoundingClientRect();
+    await act(async () => {
+      dispatchPointer(vSep, "pointerdown", {
+        clientX: vRect.left + vRect.width / 2,
+        clientY: vRect.top + vRect.height / 2,
+      });
+      dispatchPointer(vSep, "pointermove", {
+        clientX: vRect.left + vRect.width / 2,
+        clientY: vRect.top + vRect.height / 2 + 60,
+      });
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+      dispatchPointer(vSep, "pointerup", {
+        clientX: vRect.left + vRect.width / 2,
+        clientY: vRect.top + vRect.height / 2 + 60,
+      });
+    });
+    expect(onResizeSplit).toHaveBeenCalledTimes(1);
+    const [, vSizes] = onResizeSplit.mock.calls[0] as [string, readonly number[]];
+    expect(vSizes[0]!).toBeGreaterThan(55);
+  });
+
+  it("supports pure vertical tab drag to edge-split and cross-pane drop while rejecting self-full-pane edge drops", async () => {
+    const docA = fileSurface("docs/a.md");
+    const docB = fileSurface("docs/b.md");
+    const onSplitSurfacesToEdge = vi.fn();
+    const onMoveSurfacesToPane = vi.fn();
+
+    await using screen = await render(
+      <div style={{ width: 640, height: 480, display: "flex" }}>
+        {panel(docA, [docA, docB], {
+          onSplitSurfacesToEdge,
+          onMoveSurfacesToPane,
+          renderSurfaceContent: ({ paneId, surface }) => (
+            <div data-testid={`pane-body-${paneId}`} className="h-full w-full">
+              {surface?.id}
+            </div>
+          ),
+        })}
+      </div>,
+    );
+
+    const body = screen.getByTestId("pane-body-pane:0").element();
+    const bodyRect = body.getBoundingClientRect();
+    const betaButton = screen.getByRole("button", { name: "b.md" }).element();
+    const betaRect = betaButton.getBoundingClientRect();
+    const startX = betaRect.left + betaRect.width / 2;
+    const startY = betaRect.top + betaRect.height / 2;
+
+    // Pure vertical drag (dx = 0, dy > 24) activates TabPointerSensor and drops on the bottom edge.
+    const bottomDropX = bodyRect.left + bodyRect.width / 2;
+    const bottomDropY = bodyRect.bottom - 20;
+    await act(async () => {
+      dispatchPointer(betaButton, "pointerdown", { clientX: startX, clientY: startY });
+      dispatchPointer(document, "pointermove", { clientX: startX, clientY: startY + 36 });
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+    });
+    expect(useBrowserSurfaceStore.getState().pointerShieldCount).toBe(1);
+
+    await act(async () => {
+      dispatchPointer(document, "pointermove", { clientX: bottomDropX, clientY: bottomDropY });
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+    });
+    expect(
+      screen.container
+        .querySelector("[data-right-panel-drop-preview]")
+        ?.getAttribute("data-right-panel-drop-preview"),
+    ).toBe("bottom");
+
+    await act(async () => {
+      dispatchPointer(document, "pointerup", { clientX: bottomDropX, clientY: bottomDropY });
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+    });
+    expect(useBrowserSurfaceStore.getState().pointerShieldCount).toBe(0);
+    expect(onSplitSurfacesToEdge).toHaveBeenCalledExactlyOnceWith(
+      [docB.id],
+      DEFAULT_RIGHT_PANEL_PANE_ID,
+      "bottom",
+    );
+
+    // Wait past post-drag click cleanup.
+    await new Promise((resolve) => setTimeout(resolve, 60));
+
+    // When a pane has only one tab, dragging it to its own edge must not split.
+    onSplitSurfacesToEdge.mockClear();
+    await screen.rerender(
+      <div style={{ width: 640, height: 480, display: "flex" }}>
+        {panel(docA, [docA], {
+          onSplitSurfacesToEdge,
+          onMoveSurfacesToPane,
+          renderSurfaceContent: ({ paneId, surface }) => (
+            <div data-testid={`pane-body-${paneId}`} className="h-full w-full">
+              {surface?.id}
+            </div>
+          ),
+        })}
+      </div>,
+    );
+    const soloButton = screen.getByRole("button", { name: "a.md" }).element();
+    const soloRect = soloButton.getBoundingClientRect();
+    await act(async () => {
+      dispatchPointer(soloButton, "pointerdown", {
+        clientX: soloRect.left + soloRect.width / 2,
+        clientY: soloRect.top + soloRect.height / 2,
+      });
+      dispatchPointer(document, "pointermove", {
+        clientX: soloRect.left + soloRect.width / 2,
+        clientY: soloRect.top + soloRect.height / 2 + 40,
+      });
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+      dispatchPointer(document, "pointermove", { clientX: bottomDropX, clientY: bottomDropY });
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+    });
+    expect(screen.container.querySelector("[data-right-panel-drop-preview]")).toBeNull();
+    await act(async () => {
+      dispatchPointer(document, "pointerup", { clientX: bottomDropX, clientY: bottomDropY });
+    });
+    expect(onSplitSurfacesToEdge).not.toHaveBeenCalled();
+
+    // Pure vertical cross-pane drag from top pane onto bottom pane moves the tab atomically.
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    const docC = fileSurface("docs/c.md");
+    const vSplit = splitPaneInLayout(
+      { isOpen: true, surfaces: [docA, docB, docC], activeSurfaceId: docC.id },
+      DEFAULT_RIGHT_PANEL_PANE_ID,
+      "bottom",
+    );
+    await screen.rerender(
+      <div style={{ width: 640, height: 480, display: "flex" }}>
+        {panel(docC, [docA, docB, docC], {
+          layout: vSplit.layout,
+          focusedPaneId: vSplit.focusedPaneId,
+          onSplitSurfacesToEdge,
+          onMoveSurfacesToPane,
+          renderSurfaceContent: ({ paneId, surface }) => (
+            <div data-testid={`pane-body-${paneId}`} className="h-full w-full">
+              {surface?.id}
+            </div>
+          ),
+        })}
+      </div>,
+    );
+    const topTab = screen.getByRole("button", { name: "b.md" }).element();
+    const topRect = topTab.getBoundingClientRect();
+    const bottomBody = screen.getByTestId("pane-body-pane:1").element();
+    const bottomRect = bottomBody.getBoundingClientRect();
+    const centerX = bottomRect.left + bottomRect.width / 2;
+    const centerY = bottomRect.top + bottomRect.height / 2;
+
+    await act(async () => {
+      dispatchPointer(topTab, "pointerdown", {
+        clientX: topRect.left + topRect.width / 2,
+        clientY: topRect.top + topRect.height / 2,
+      });
+      dispatchPointer(document, "pointermove", {
+        clientX: topRect.left + topRect.width / 2,
+        clientY: topRect.top + topRect.height / 2 + 36,
+      });
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+      dispatchPointer(document, "pointermove", { clientX: centerX, clientY: centerY });
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+    });
+    expect(
+      screen.container
+        .querySelector("[data-right-panel-drop-preview]")
+        ?.getAttribute("data-right-panel-drop-preview"),
+    ).toBe("center");
+    await act(async () => {
+      dispatchPointer(document, "pointerup", { clientX: centerX, clientY: centerY });
+    });
+    expect(onMoveSurfacesToPane).toHaveBeenCalledExactlyOnceWith([docB.id], "pane:1");
+  });
+
+  it("scopes tab context menu closes to the target pane, closes empty launcher panes, and tracks focus", async () => {
+    const docA = fileSurface("docs/a.md");
+    const docB = fileSurface("docs/b.md");
+    const docC = fileSurface("docs/c.md");
+    const siblingTerm: RightPanelSurface = {
+      id: "terminal:term-1",
+      kind: "terminal",
+      resourceId: "term-1",
+      terminalIds: ["term-1"],
+      activeTerminalId: "term-1",
+    };
+    const splitLayout: RightPanelLayoutNode = {
+      type: "split",
+      id: "split:0",
+      direction: "horizontal",
+      sizes: [50, 50],
+      children: [
+        {
+          type: "pane",
+          id: "pane:0",
+          surfaceIds: [docA.id, docB.id, docC.id],
+          activeSurfaceId: docA.id,
+        },
+        {
+          type: "pane",
+          id: "pane:1",
+          surfaceIds: [siblingTerm.id],
+          activeSurfaceId: siblingTerm.id,
+        },
+      ],
+    };
+
+    const onCloseSelectedSurfaces = vi.fn();
+    const onCloseOtherSurfaces = vi.fn();
+    const onClosePane = vi.fn();
+    const onFocusPane = vi.fn();
+    const onSplitSurface = vi.fn();
+    showContextMenu.mockReset();
+
+    await using screen = await render(
+      <div style={{ width: 720, height: 480, display: "flex" }}>
+        {panel(docA, [docA, docB, docC, siblingTerm], {
+          layout: splitLayout,
+          focusedPaneId: "pane:0",
+          onCloseSelectedSurfaces,
+          onCloseOtherSurfaces,
+          onClosePane,
+          onFocusPane,
+          onSplitSurface,
+          renderSurfaceContent: ({ paneId, surface }) => (
+            <div data-testid={`pane-body-${paneId}`}>{surface?.id}</div>
+          ),
+        })}
+      </div>,
+    );
+
+    // Clicking inside pane:1 focuses pane:1.
+    await userEvent.click(screen.getByTestId("pane-body-pane:1"));
+    expect(onFocusPane).toHaveBeenCalledWith("pane:1");
+
+    // Context menu "Close others" on pane:0 closes ONLY pane:0's other tabs (never touches siblingTerm in pane:1).
+    showContextMenu.mockResolvedValueOnce("close-others");
+    await userEvent.click(screen.getByRole("button", { name: "a.md" }), { button: "right" });
+    await vi.waitFor(() => {
+      expect(onCloseSelectedSurfaces).toHaveBeenCalledTimes(1);
+    });
+    expect(onCloseSelectedSurfaces).toHaveBeenLastCalledWith([docB, docC]);
+    expect(onCloseOtherSurfaces).not.toHaveBeenCalled();
+
+    // Context menu "Close pane" on pane:0 closes ONLY pane:0's tabs.
+    showContextMenu.mockResolvedValueOnce("close-pane");
+    await userEvent.click(screen.getByRole("button", { name: "a.md" }), { button: "right" });
+    await vi.waitFor(() => {
+      expect(onCloseSelectedSurfaces).toHaveBeenCalledTimes(2);
+    });
+    expect(onCloseSelectedSurfaces).toHaveBeenLastCalledWith([docA, docB, docC]);
+
+    // Context menu "Split down" triggers onSplitSurface.
+    showContextMenu.mockResolvedValueOnce("split-down");
+    await userEvent.click(screen.getByRole("button", { name: "b.md" }), { button: "right" });
+    await vi.waitFor(() => {
+      expect(onSplitSurface).toHaveBeenCalledExactlyOnceWith(docB, "bottom");
+    });
+
+    // Empty launcher pane shows Close pane button and calls onClosePane.
+    const launcherSplit = splitPaneInLayout(
+      { isOpen: true, surfaces: [docA], activeSurfaceId: docA.id },
+      DEFAULT_RIGHT_PANEL_PANE_ID,
+      "right",
+    );
+    await screen.rerender(
+      <div style={{ width: 720, height: 480, display: "flex" }}>
+        {panel(docA, [docA], {
+          layout: launcherSplit.layout,
+          focusedPaneId: launcherSplit.focusedPaneId,
+          onClosePane,
+          onSplitPane: vi.fn(),
+          renderSurfaceContent: ({ paneId, surface }) => (
+            <div data-testid={`pane-body-${paneId}`}>{surface?.id ?? "empty-launcher"}</div>
+          ),
+        })}
+      </div>,
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Close split pane" }));
+    expect(onClosePane).toHaveBeenCalledExactlyOnceWith("pane:1");
+  });
+
+  it("keeps narrow sheet-mode bulk closes and focusedPaneId scoped to real split panes", async () => {
+    const docA = fileSurface("docs/a.md");
+    const docB = fileSurface("docs/b.md");
+    const siblingTerm: RightPanelSurface = {
+      id: "terminal:term-1",
+      kind: "terminal",
+      resourceId: "term-1",
+      terminalIds: ["term-1"],
+      activeTerminalId: "term-1",
+    };
+    const splitLayout: RightPanelLayoutNode = {
+      type: "split",
+      id: "split:0",
+      direction: "horizontal",
+      sizes: [50, 50],
+      children: [
+        {
+          type: "pane",
+          id: "pane:0",
+          surfaceIds: [docA.id, docB.id],
+          activeSurfaceId: docA.id,
+        },
+        {
+          type: "pane",
+          id: "pane:1",
+          surfaceIds: [siblingTerm.id],
+          activeSurfaceId: siblingTerm.id,
+        },
+      ],
+    };
+
+    const onCloseSelectedSurfaces = vi.fn();
+    const onCloseOtherSurfaces = vi.fn();
+    showContextMenu.mockReset();
+
+    const handleRef: { current: RightPanelTabsHandle | null } = { current: null };
+    function SheetHarness() {
+      const ref = useRef<RightPanelTabsHandle>(null);
+      return (
+        <RightPanelTabs
+          ref={(instance) => {
+            ref.current = instance;
+            handleRef.current = instance;
+          }}
+          {...(panel(docA, [docA, docB, siblingTerm], {
+            mode: "sheet",
+            layout: splitLayout,
+            focusedPaneId: "pane:1",
+            onCloseSelectedSurfaces,
+            onCloseOtherSurfaces,
+          }).props as RightPanelTabsProps)}
+        />
+      );
+    }
+
+    await using screen = await render(<SheetHarness />);
+    expect(handleRef.current?.getFocusedPaneId()).toBe("pane:1");
+
+    // Right-clicking a.md in sheet mode and choosing "Close others" only closes b.md (pane:0), never siblingTerm (pane:1).
+    showContextMenu.mockResolvedValueOnce("close-others");
+    await userEvent.click(screen.getByRole("button", { name: "a.md" }), { button: "right" });
+    await vi.waitFor(() => {
+      expect(onCloseSelectedSurfaces).toHaveBeenCalledTimes(1);
+    });
+    expect(onCloseSelectedSurfaces).toHaveBeenLastCalledWith([docB]);
+    expect(onCloseOtherSurfaces).not.toHaveBeenCalled();
+  });
+
+  it("keeps self-drop and invalid-drop as no-ops with production onMoveSurfacesToPane and reorders cleanly across tabs", async () => {
+    const fileA = fileSurface("src/very-long-alpha-module.ts");
+    const fileB = fileSurface("src/beta.ts");
+    const fileC = fileSurface("src/gamma.ts");
+    const onMoveSurfacesToPane = vi.fn();
+    const onSplitSurfacesToEdge = vi.fn();
+
+    await using screen = await render(
+      <div style={{ width: 640, height: 480, display: "flex" }}>
+        {panel(fileA, [fileA, fileB, fileC], {
+          maximized: true,
+          layoutControls: <span />,
+          onMoveSurfacesToPane,
+          onSplitSurfacesToEdge,
+          renderSurfaceContent: ({ paneId, surface }) => (
+            <div data-testid={`pane-body-${paneId}`} className="h-full w-full">
+              {surface?.id}
+            </div>
+          ),
+        })}
+      </div>,
+    );
+
+    const alphaButton = screen.getByRole("button", { name: "very-long-alpha-module.ts" }).element();
+    const gammaButton = screen.getByRole("button", { name: "gamma.ts" }).element();
+    const alphaRect = alphaButton.getBoundingClientRect();
+    const gammaRect = gammaButton.getBoundingClientRect();
+
+    // Dragging A horizontally 20px while staying inside A's own tab width must be a no-op (NOT append to end).
+    const startX = alphaRect.left + 12;
+    const startY = alphaRect.top + alphaRect.height / 2;
+    await act(async () => {
+      dispatchPointer(alphaButton, "pointerdown", { clientX: startX, clientY: startY });
+      dispatchPointer(document, "pointermove", { clientX: startX + 20, clientY: startY });
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+    });
+    await act(async () => {
+      dispatchPointer(document, "pointerup", { clientX: startX + 20, clientY: startY });
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+    });
+    expect(onMoveSurfacesToPane).not.toHaveBeenCalled();
+
+    await new Promise((resolve) => setTimeout(resolve, 60));
+
+    // Dragging A horizontally onto C calls onMoveSurfacesToPane targeting C with explicit placement.
+    await act(async () => {
+      dispatchPointer(alphaButton, "pointerdown", { clientX: startX, clientY: startY });
+      dispatchPointer(document, "pointermove", { clientX: startX + 12, clientY: startY });
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+    });
+    await act(async () => {
+      dispatchPointer(document, "pointermove", {
+        clientX: gammaRect.right - 4,
+        clientY: gammaRect.top + gammaRect.height / 2,
+      });
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+    });
+    await act(async () => {
+      dispatchPointer(document, "pointerup", {
+        clientX: gammaRect.right - 4,
+        clientY: gammaRect.top + gammaRect.height / 2,
+      });
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+    });
+    expect(onMoveSurfacesToPane).toHaveBeenCalledExactlyOnceWith(
+      [fileA.id],
+      DEFAULT_RIGHT_PANEL_PANE_ID,
+      fileC.id,
+      "after",
+    );
+
+    await new Promise((resolve) => setTimeout(resolve, 60));
+
+    // Dropping outside the panel (invalid target) must NOT fall back to closestCenter.
+    onMoveSurfacesToPane.mockClear();
+    await act(async () => {
+      dispatchPointer(alphaButton, "pointerdown", { clientX: startX, clientY: startY });
+      dispatchPointer(document, "pointermove", { clientX: startX + 12, clientY: startY });
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+    });
+    await act(async () => {
+      dispatchPointer(document, "pointermove", { clientX: 9999, clientY: 9999 });
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+    });
+    await act(async () => {
+      dispatchPointer(document, "pointerup", { clientX: 9999, clientY: 9999 });
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+    });
+    expect(onMoveSurfacesToPane).not.toHaveBeenCalled();
+  });
+
+  it("cleans up TabPointerSensor on blur, ignores foreign pointerIds, and collapses narrow-pane split controls", async () => {
+    const fileA = fileSurface("src/alpha.ts");
+    const fileB = fileSurface("src/beta.ts");
+    const onMoveSurfacesToPane = vi.fn();
+    const onSplitPane = vi.fn();
+    const onSplitSurface = vi.fn();
+    showContextMenu.mockReset();
+
+    await using screen = await render(
+      <div style={{ width: 220, height: 480, display: "flex" }}>
+        {panel(fileA, [fileA, fileB], {
+          maximized: true,
+          onMoveSurfacesToPane,
+          onSplitPane,
+          onSplitSurface,
+          renderSurfaceContent: ({ paneId, surface }) => (
+            <div data-testid={`pane-body-${paneId}`} className="h-full w-full">
+              {surface?.id}
+            </div>
+          ),
+        })}
+      </div>,
+    );
+
+    // Narrow 220px pane collapses header split buttons so tabs stay usable, and disables Split right in context menu.
+    await vi.waitFor(() => {
+      expect(screen.container.querySelector('[aria-label="Split pane right"]')).toBeNull();
+    });
+    showContextMenu.mockResolvedValueOnce(null);
+    await userEvent.click(screen.getByRole("button", { name: "alpha.ts" }), { button: "right" });
+    await vi.waitFor(() => {
+      expect(showContextMenu).toHaveBeenCalledTimes(1);
+    });
+    const menuItems = showContextMenu.mock.calls[0]?.[0] as Array<{
+      id: string;
+      disabled?: boolean;
+    }>;
+    expect(menuItems.find((item) => item.id === "split-right")?.disabled).toBe(true);
+    expect(menuItems.find((item) => item.id === "split-down")?.disabled).toBe(false);
+
+    // Foreign pointerId cannot activate or finish another pointer's press, and window blur cleans up contextmenu blocking.
+    const betaButton = screen.getByRole("button", { name: "beta.ts" }).element();
+    const betaRect = betaButton.getBoundingClientRect();
+    const startX = betaRect.left + betaRect.width / 2;
+    const startY = betaRect.top + betaRect.height / 2;
+    await act(async () => {
+      dispatchPointer(betaButton, "pointerdown", {
+        clientX: startX,
+        clientY: startY,
+        pointerId: 1,
+      });
+      // Foreign pointer 99 moves far and releases -> ignored!
+      dispatchPointer(document, "pointermove", {
+        clientX: startX + 80,
+        clientY: startY,
+        pointerId: 99,
+      });
+      dispatchPointer(document, "pointerup", {
+        clientX: startX + 80,
+        clientY: startY,
+        pointerId: 99,
+      });
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+    });
+    expect(useBrowserSurfaceStore.getState().pointerShieldCount).toBe(0);
+
+    // Window blur cancels the pending sensor and removes the global contextmenu preventDefault listener.
+    await act(() => {
+      window.dispatchEvent(new Event("blur"));
+    });
+    const ctxEvent = new MouseEvent("contextmenu", { bubbles: true, cancelable: true });
+    window.dispatchEvent(ctxEvent);
+    expect(ctxEvent.defaultPrevented).toBe(false);
+    expect(onMoveSurfacesToPane).not.toHaveBeenCalled();
+  });
+
+  it("matches narrow sheet-mode tab order to real pane order, handles scrolled tab drag without offset drift, and keeps 180px top-right tabs usable", async () => {
+    const fileA = fileSurface("docs/a.md");
+    const fileB = fileSurface("docs/b.md");
+    const fileD = fileSurface("docs/d.md");
+    // Flat surfaces order differs from reordered pane:0 order [B, browser, A].
+    const reorderedLayout: RightPanelLayoutNode = {
+      type: "split",
+      id: "split:0",
+      direction: "horizontal",
+      sizes: [50, 50],
+      children: [
+        {
+          type: "pane",
+          id: "pane:0",
+          surfaceIds: [fileB.id, BROWSER_SURFACE.id, fileA.id],
+          activeSurfaceId: fileB.id,
+        },
+        {
+          type: "pane",
+          id: "pane:1",
+          surfaceIds: [fileD.id],
+          activeSurfaceId: fileD.id,
+        },
+      ],
+    };
+    const onCloseSelectedSurfaces = vi.fn();
+    showContextMenu.mockReset();
+
+    await using screen = await render(
+      panel(fileB, [BROWSER_SURFACE, fileA, fileB, fileD], {
+        mode: "sheet",
+        layout: reorderedLayout,
+        focusedPaneId: "pane:0",
+        onCloseSelectedSurfaces,
+      }),
+    );
+
+    const renderedTabIds = Array.from(
+      screen.container.querySelectorAll<HTMLElement>("[data-right-panel-tab-id]"),
+    ).map((el) => el.dataset.rightPanelTabId);
+    expect(renderedTabIds).toEqual([fileB.id, BROWSER_SURFACE.id, fileA.id, fileD.id]);
+
+    showContextMenu.mockResolvedValueOnce("close-to-right");
+    await userEvent.click(screen.getByRole("button", { name: "b.md" }), { button: "right" });
+    await vi.waitFor(() => {
+      expect(onCloseSelectedSurfaces).toHaveBeenCalledTimes(1);
+    });
+    expect(onCloseSelectedSurfaces).toHaveBeenLastCalledWith([BROWSER_SURFACE, fileA]);
+
+    // Scrolled tab bar drag: raw viewport coordinates hit the exact target tab without double scroll compensation.
+    const manyFiles = Array.from({ length: 8 }, (_, index) =>
+      fileSurface(`src/module-item-${index}.ts`),
+    );
+    const onMoveSurfacesToPane = vi.fn();
+    await screen.rerender(
+      <div style={{ width: 380, height: 420, display: "flex" }}>
+        {panel(manyFiles[3]!, manyFiles, {
+          maximized: true,
+          layoutControls: <span />,
+          onMoveSurfacesToPane,
+          renderSurfaceContent: ({ paneId, surface }) => (
+            <div data-testid={`pane-body-${paneId}`} className="h-full w-full">
+              {surface?.id}
+            </div>
+          ),
+        })}
+      </div>,
+    );
+    const viewport = screen.container.querySelector<HTMLElement>(
+      '[data-right-panel-tab-list] [data-slot="scroll-area-viewport"]',
+    )!;
+    viewport.scrollLeft = 120;
+    viewport.dispatchEvent(new Event("scroll"));
+    await new Promise((resolve) => requestAnimationFrame(resolve));
+    expect(viewport.scrollLeft).toBeGreaterThanOrEqual(100);
+
+    const sourceTab = screen.container.querySelector<HTMLElement>(
+      `[data-right-panel-tab-id="${manyFiles[1]!.id}"]`,
+    )!;
+    const targetTab = screen.container.querySelector<HTMLElement>(
+      `[data-right-panel-tab-id="${manyFiles[2]!.id}"]`,
+    )!;
+    const vpRect = viewport.getBoundingClientRect();
+    const srcRect = sourceTab.getBoundingClientRect();
+    const tgtRect = targetTab.getBoundingClientRect();
+    expect(tgtRect.left).toBeGreaterThanOrEqual(vpRect.left);
+    expect(tgtRect.right).toBeLessThanOrEqual(vpRect.right);
+    const startX = Math.max(srcRect.left, vpRect.left) + 12;
+    const startY = srcRect.top + srcRect.height / 2;
+    const dropX = tgtRect.left + tgtRect.width * 0.75;
+    const dropY = tgtRect.top + tgtRect.height / 2;
+
+    await act(async () => {
+      dispatchPointer(sourceTab, "pointerdown", { clientX: startX, clientY: startY });
+      dispatchPointer(document, "pointermove", { clientX: startX + 12, clientY: startY });
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+    });
+    await act(async () => {
+      dispatchPointer(document, "pointermove", { clientX: dropX, clientY: dropY });
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+    });
+    await act(async () => {
+      dispatchPointer(document, "pointerup", { clientX: dropX, clientY: dropY });
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+    });
+    expect(onMoveSurfacesToPane).toHaveBeenCalledExactlyOnceWith(
+      [manyFiles[1]!.id],
+      DEFAULT_RIGHT_PANEL_PANE_ID,
+      manyFiles[2]!.id,
+      "after",
+    );
+
+    // 180px top-right pane collapses scroll arrows so the tab strip retains usable visible width (>= 48px).
+    await screen.rerender(
+      <div style={{ width: 180, height: 420, display: "flex" }}>
+        {panel(manyFiles[0]!, manyFiles, {
+          maximized: true,
+          onSplitPane: vi.fn(),
+        })}
+      </div>,
+    );
+    await vi.waitFor(() => {
+      expect(screen.container.querySelector('[aria-label="Scroll tabs left"]')).toBeNull();
+    });
+    const narrowViewport = screen.container.querySelector<HTMLElement>(
+      '[data-right-panel-tab-list] [data-slot="scroll-area-viewport"]',
+    )!;
+    expect(narrowViewport.clientWidth).toBeGreaterThanOrEqual(48);
+
+    // Under Windows/Linux Electron WCO (.wco + native controls inset), a 180px top-right pane stacks the
+    // tab strip below the titlebar controls row so tabs retain full pane width (>= 120px) instead of 0px.
+    await screen.rerender(
+      <div
+        className="wco"
+        style={
+          {
+            width: 180,
+            height: 420,
+            display: "flex",
+            "--workspace-native-controls-inset": "138px",
+          } as React.CSSProperties
+        }
+      >
+        {panel(manyFiles[0]!, manyFiles, {
+          maximized: true,
+          onSplitPane: vi.fn(),
+        })}
+      </div>,
+    );
+    await vi.waitFor(() => {
+      expect(
+        screen.container.querySelector('[data-right-panel-stacked-tabbar="true"]'),
+      ).not.toBeNull();
+    });
+    const wcoViewport = screen.container.querySelector<HTMLElement>(
+      '[data-right-panel-tab-list] [data-slot="scroll-area-viewport"]',
+    )!;
+    expect(wcoViewport.clientWidth).toBeGreaterThanOrEqual(120);
   });
 });

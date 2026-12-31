@@ -22,6 +22,7 @@ import {
 } from "@t3tools/client-runtime/state/runtime";
 import { useDiffPanelStore } from "../../diffPanelStore";
 import { type ThreadPanelPresentation } from "../../rightPanelLayout";
+import type { RightPanelSplitEdge } from "../../rightPanelSplitLayout";
 import {
   selectSelectedRightPanelSurface,
   selectThreadPanelOpen,
@@ -316,6 +317,63 @@ export function useRightPanelActions(input: RightPanelActionsInput) {
       useRightPanelStore.getState().moveSurfaces(activeThreadRef, surfaceIds, targetId);
   };
   const moveRightPanelSurfacesStable = useStableCallback(moveRightPanelSurfaces);
+  const focusRightPanelPane = (paneId: string) => {
+    if (activeThreadRef) useRightPanelStore.getState().focusPane(activeThreadRef, paneId);
+  };
+  const focusRightPanelPaneStable = useStableCallback(focusRightPanelPane);
+  const cycleRightPanelPane = (delta: 1 | -1) => {
+    if (!activeThreadRef || !rightPanelOpen) return false;
+    const store = useRightPanelStore.getState();
+    const before = selectThreadRightPanelState(store.byThreadKey, activeThreadRef);
+    if (!before.layout) return false;
+    store.focusNextPane(activeThreadRef, delta);
+    requestWorkspaceFocus({ area: "panel" }, view.document);
+    return true;
+  };
+  const focusNextRightPanelPaneStable = useStableCallback(() => cycleRightPanelPane(1));
+  const focusPreviousRightPanelPaneStable = useStableCallback(() => cycleRightPanelPane(-1));
+  const splitRightPanelPane = (paneId: string, edge: RightPanelSplitEdge) => {
+    if (activeThreadRef) useRightPanelStore.getState().splitPane(activeThreadRef, paneId, edge);
+  };
+  const splitRightPanelPaneStable = useStableCallback(splitRightPanelPane);
+  const splitRightPanelSurface = (surface: RightPanelSurface, edge: RightPanelSplitEdge) => {
+    if (activeThreadRef)
+      useRightPanelStore.getState().splitSurface(activeThreadRef, surface.id, edge);
+  };
+  const splitRightPanelSurfaceStable = useStableCallback(splitRightPanelSurface);
+  const moveRightPanelSurfacesToPane = (
+    surfaceIds: readonly string[],
+    targetPaneId: string,
+    targetSurfaceId?: string,
+    placement?: "before" | "after",
+  ) => {
+    if (activeThreadRef) {
+      useRightPanelStore
+        .getState()
+        .moveSurfacesToPane(activeThreadRef, surfaceIds, targetPaneId, targetSurfaceId, placement);
+    }
+  };
+  const moveRightPanelSurfacesToPaneStable = useStableCallback(moveRightPanelSurfacesToPane);
+  const splitRightPanelSurfacesToEdge = (
+    surfaceIds: readonly string[],
+    targetPaneId: string,
+    edge: RightPanelSplitEdge,
+  ) => {
+    if (activeThreadRef) {
+      useRightPanelStore
+        .getState()
+        .splitSurfacesToEdge(activeThreadRef, surfaceIds, targetPaneId, edge);
+    }
+  };
+  const splitRightPanelSurfacesToEdgeStable = useStableCallback(splitRightPanelSurfacesToEdge);
+  const resizeRightPanelSplit = (splitId: string, sizes: readonly number[]) => {
+    if (activeThreadRef) useRightPanelStore.getState().resizeSplit(activeThreadRef, splitId, sizes);
+  };
+  const resizeRightPanelSplitStable = useStableCallback(resizeRightPanelSplit);
+  const closeRightPanelPane = (paneId: string) => {
+    if (activeThreadRef) useRightPanelStore.getState().closePane(activeThreadRef, paneId);
+  };
+  const closeRightPanelPaneStable = useStableCallback(closeRightPanelPane);
   const copyRightPanelFilePath = (relativePath: string) => {
     const cwd = gitCwd ?? activeProjectCwd;
     const clipboardPath = formatFilePathForClipboard(
@@ -362,6 +420,14 @@ export function useRightPanelActions(input: RightPanelActionsInput) {
     "rightPanel.toggleMaximized": ({ event }) => {
       if (!event.repeat) toggleRightPanelMaximized();
     },
+    "rightPanel.focusNextPane": ({ event }) => {
+      if (event.repeat) return;
+      return cycleRightPanelPane(1);
+    },
+    "rightPanel.focusPreviousPane": ({ event }) => {
+      if (event.repeat) return;
+      return cycleRightPanelPane(-1);
+    },
     "threadPanel.toggle": () => toggleThreadPanel(),
     "diff.toggle": () => onToggleDiff(),
   } satisfies ChatShortcutCommands;
@@ -376,16 +442,25 @@ export function useRightPanelActions(input: RightPanelActionsInput) {
     addPullRequestsSurfaceStable,
     addSubagentsSurfaceStable,
     closePreviewPanelStable,
+    closeRightPanelPaneStable,
     copyRightPanelFilePathStable,
     createBrowserSurface,
     createBrowserSurfaceStable,
     duplicateBrowserSurfaceStable,
+    focusNextRightPanelPaneStable,
+    focusPreviousRightPanelPaneStable,
+    focusRightPanelPaneStable,
     keepFileSurfaceStable,
     moveRightPanelSurfacesStable,
+    moveRightPanelSurfacesToPaneStable,
     onOpenToolDiffStable,
     onToggleDiffStable,
     openChangesFromThreadPanelStable,
     openFileSurfaceStable,
+    resizeRightPanelSplitStable,
+    splitRightPanelPaneStable,
+    splitRightPanelSurfaceStable,
+    splitRightPanelSurfacesToEdgeStable,
     toggleRightPanelMaximizedStable,
     toggleRightPanelStable,
     toggleThreadPanelStable,

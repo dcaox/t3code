@@ -1,25 +1,30 @@
-import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { EnvironmentId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 import { useClosedViewStore } from "./closedViewStore";
 import { createMemoryStorage } from "./lib/storage";
 import {
+  hasMultipleRightPanelPanes,
   hostRightPanel,
   isPreviewFileSurface,
   migratePersistedRightPanelState,
   openPanelInPlace,
   pullRequestSurface,
   pullRequestSurfaceId,
-  withPullRequestUrlHost,
   selectActiveRightPanel,
   selectActiveRightPanelSurface,
+  selectPaneSurfaceIds,
+  selectRightPanelFocusedPaneId,
   selectThreadPanelOpen,
   selectThreadRightPanelState,
+  selectVisibleRightPanelSurfaces,
   showPanelOnPage,
   startPanelOpen,
   useRightPanelStore,
+  withPullRequestUrlHost,
 } from "./rightPanelStore";
+import { DEFAULT_RIGHT_PANEL_PANE_ID } from "./rightPanelSplitLayout";
 
 const refA = scopeThreadRef("env-1" as EnvironmentId, ThreadId.make("thread-A"));
 const refB = scopeThreadRef("env-1" as EnvironmentId, ThreadId.make("thread-B"));
@@ -1154,5 +1159,202 @@ describe("rightPanelStore", () => {
       "diff",
       "file:src/next.ts",
     ]);
+  });
+
+  it("supports split panes, pane-scoped preview/files replacement, targetPaneId opens, and reload persistence", async () => {
+    const store = useRightPanelStore.getState();
+    const state = () =>
+      selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, refA);
+
+    store.openFile(refA, "docs/a.md", undefined, "preview");
+    store.openThread(refA, ThreadId.make("btw-1"));
+    store.splitPane(refA, DEFAULT_RIGHT_PANEL_PANE_ID, "right");
+
+    expect(hasMultipleRightPanelPanes(state())).toBe(true);
+    expect(
+      selectVisibleRightPanelSurfaces(useRightPanelStore.getState().byThreadKey, refA).map(
+        (surface) => surface.id,
+      ),
+    ).toEqual(["file:docs/a.md", "thread:btw-1"]);
+    const focusedAfterSplit = selectRightPanelFocusedPaneId(
+      useRightPanelStore.getState().byThreadKey,
+      refA,
+    );
+    expect(focusedAfterSplit).toBe("pane:1");
+
+    // Pane-scoped preview file replacement: opening a preview file in pane:1 must not wipe pane:0's preview.
+    store.openFile(refA, "docs/b.md", undefined, "preview", "pane:1");
+    expect(selectPaneSurfaceIds(state(), "pane:0")).toEqual(["file:docs/a.md"]);
+    expect(selectPaneSurfaceIds(state(), "pane:1")).toEqual(["thread:btw-1", "file:docs/b.md"]);
+
+    // Pane-scoped standalone files browser replacement: opening "files" in pane:0 and navigating it leaves pane:1 alone.
+    store.focusPane(refA, "pane:0");
+    store.open(refA, "files");
+    store.openFile(refA, "docs/c.md", undefined, undefined, "pane:0");
+    expect(selectPaneSurfaceIds(state(), "pane:0")).toEqual(["file:docs/a.md", "file:docs/c.md"]);
+
+    // Async open with explicit targetPaneId lands in the remembered pane even after focus moved away.
+    store.focusPane(refA, "pane:0");
+    store.openThread(refA, ThreadId.make("btw-2"), "pane:1");
+    expect(selectPaneSurfaceIds(state(), "pane:1")).toContain("thread:btw-2");
+    expect(selectRightPanelFocusedPaneId(useRightPanelStore.getState().byThreadKey, refA)).toBe(
+      "pane:1",
+    );
+
+    // Resize persists across v18 reload.
+    const rootLayout = state().layout;
+    expect(rootLayout?.type).toBe("split");
+    if (rootLayout?.type !== "split") return expect.unreachable();
+    store.resizeSplit(refA, rootLayout.id, [35, 65]);
+    await reloadRightPanelStore();
+    const reloaded = state();
+    expect(reloaded.layout?.type).toBe("split");
+    if (reloaded.layout?.type !== "split") return expect.unreachable();
+    expect(reloaded.layout.sizes).toEqual([35, 65]);
+    expect(reloaded.focusedPaneId).toBe("pane:1");
+  });
+
+  it("opens an arbitrary thread in a right split, respects focused empty launcher on browser reconcile, and collapses when emptied", () => {
+    const store = useRightPanelStore.getState();
+    const state = () =>
+      selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, refA);
+
+    store.openFile(refA, "README.md");
+    store.openThreadInSplit(refA, ThreadId.make("other-thread-1"), "right");
+    expect(hasMultipleRightPanelPanes(state())).toBe(true);
+    expect(
+      selectVisibleRightPanelSurfaces(useRightPanelStore.getState().byThreadKey, refA).map(
+        (surface) => surface.id,
+      ),
+    ).toEqual(["file:README.md", "thread:other-thread-1"]);
+
+    // Closing the only tab in pane:1 collapses cleanly back to single pane without touching pane:0.
+    store.closeSurface(refA, "thread:other-thread-1");
+    expect(hasMultipleRightPanelPanes(state())).toBe(false);
+    expect(state().layout).toBeUndefined();
+    expect(state().activeSurfaceId).toBe("file:README.md");
+
+    // Splitting a single tab creates a focused empty launcher pane; browser reconciliation must not steal focus.
+    store.splitPane(refA, DEFAULT_RIGHT_PANEL_PANE_ID, "bottom");
+    expect(state().focusedPaneId).toBe("pane:1");
+    expect(state().activeSurfaceId).toBeNull();
+    store.reconcileBrowserSurfaces(refA, []);
+    expect(state().focusedPaneId).toBe("pane:1");
+    expect(state().activeSurfaceId).toBeNull();
+
+    // Closing the empty launcher pane collapses back to single pane.
+    store.closePane(refA, "pane:1");
+    expect(state().layout).toBeUndefined();
+    expect(state().activeSurfaceId).toBe("file:README.md");
+  });
+
+  it("preserves terminal observations, per-pane previews, and sanitizes v17 -> v18 migrations and v18 reloads", async () => {
+    const threadKey = scopedThreadKey(refA);
+    const migrated = migratePersistedRightPanelState({
+      byThreadKey: {
+        [threadKey]: {
+          isOpen: true,
+          activeSurfaceId: "side-chat:btw-1",
+          focusedPaneId: "pane:1",
+          surfaces: [
+            { id: "file:a.ts", kind: "file", relativePath: "a.ts", tabMode: "preview" },
+            { id: "file:b.ts", kind: "file", relativePath: "b.ts", tabMode: "preview" },
+            { id: "file:c.ts", kind: "file", relativePath: "c.ts", tabMode: "preview" },
+            { id: "side-chat:btw-1", kind: "side-chat", threadId: "btw-1" },
+          ],
+          layout: {
+            type: "split",
+            id: "split:0",
+            direction: "horizontal",
+            sizes: [40, 60],
+            children: [
+              {
+                type: "pane",
+                id: "pane:0",
+                surfaceIds: ["file:a.ts", "file:b.ts"],
+                activeSurfaceId: "file:a.ts",
+              },
+              {
+                type: "pane",
+                id: "pane:1",
+                surfaceIds: ["file:c.ts", "side-chat:btw-1", "ghost:missing"],
+                activeSurfaceId: "side-chat:btw-1",
+              },
+            ],
+          },
+        },
+      },
+      terminalObservationsByThreadKey: {
+        [threadKey]: { snapshotId: "mgr-1", ids: ["term-1"] },
+        "bad-entry": null,
+      },
+    });
+
+    const panelState = migrated.byThreadKey[threadKey]!;
+    expect(panelState.activeSurfaceId).toBe("thread:btw-1");
+    expect(panelState.layout?.type).toBe("split");
+    // pane:0 keeps only its first preview (file:a.ts); file:b.ts is promoted; pane:1 keeps its own preview (file:c.ts).
+    const fileA = panelState.surfaces.find((surface) => surface.id === "file:a.ts");
+    const fileB = panelState.surfaces.find((surface) => surface.id === "file:b.ts");
+    const fileC = panelState.surfaces.find((surface) => surface.id === "file:c.ts");
+    expect(fileA && isPreviewFileSurface(fileA)).toBe(true);
+    expect(fileB && isPreviewFileSurface(fileB)).toBe(false);
+    expect(fileC && isPreviewFileSurface(fileC)).toBe(true);
+    // Persisted terminal observations are preserved across migration.
+    expect(migrated.terminalObservationsByThreadKey?.[threadKey]).toEqual({
+      snapshotId: "mgr-1",
+      ids: ["term-1"],
+    });
+
+    // Same-version v18 merge also sanitizes corrupted persisted layout without needing a version bump.
+    const { storage, name } = useRightPanelStore.persist.getOptions();
+    await storage!.setItem(name!, {
+      version: 18,
+      state: {
+        byThreadKey: {
+          [threadKey]: {
+            isOpen: true,
+            activeSurfaceId: "file:a.ts",
+            focusedPaneId: "pane:gone",
+            surfaces: [
+              {
+                id: "file:a.ts",
+                kind: "file",
+                relativePath: "a.ts",
+                revealLine: null,
+                revealRequestId: 0,
+              },
+            ],
+            layout: {
+              type: "split",
+              id: "split:0",
+              direction: "horizontal",
+              sizes: [50, 50],
+              children: [
+                {
+                  type: "pane",
+                  id: "pane:0",
+                  surfaceIds: ["file:a.ts"],
+                  activeSurfaceId: "file:a.ts",
+                },
+                {
+                  type: "pane",
+                  id: "pane:1",
+                  surfaceIds: ["ghost:1"],
+                  activeSurfaceId: "ghost:1",
+                },
+              ],
+            },
+          },
+        },
+        threadPanelVisibilityByThreadKey: {},
+        terminalObservationsByThreadKey: {},
+      },
+    } as never);
+    await useRightPanelStore.persist.rehydrate();
+    const rehydrated = selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, refA);
+    expect(rehydrated.layout).toBeUndefined();
+    expect(rehydrated.focusedPaneId).toBeUndefined();
+    expect(rehydrated.activeSurfaceId).toBe("file:a.ts");
   });
 });

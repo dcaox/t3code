@@ -172,19 +172,25 @@ export function agentControlledBrowserCloseConfirmation(
 
 export function shouldRenderPreviewMiniPlayer(
   source: PreviewMiniPlayerSource | null,
-  renderedRightPanelSurface: RightPanelSurface | null,
+  renderedRightPanelSurfaces: RightPanelSurface | readonly RightPanelSurface[] | null,
 ): boolean {
   if (source === null) return false;
+  const visibleSurfaces =
+    renderedRightPanelSurfaces === null
+      ? []
+      : Array.isArray(renderedRightPanelSurfaces)
+        ? renderedRightPanelSurfaces
+        : [renderedRightPanelSurfaces];
   if (source.kind === "browser") {
-    return !(
-      renderedRightPanelSurface?.kind === "preview" &&
-      renderedRightPanelSurface.resourceId === source.tabId
+    return !visibleSurfaces.some(
+      (surface) => surface.kind === "preview" && surface.resourceId === source.tabId,
     );
   }
-  return !(
-    renderedRightPanelSurface?.kind === "device" &&
-    renderedRightPanelSurface.target?.hostId === source.hostId &&
-    renderedRightPanelSurface.target.deviceId === source.deviceId
+  return !visibleSurfaces.some(
+    (surface) =>
+      surface.kind === "device" &&
+      surface.target?.hostId === source.hostId &&
+      surface.target.deviceId === source.deviceId,
   );
 }
 

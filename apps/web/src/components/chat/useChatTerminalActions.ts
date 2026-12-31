@@ -344,15 +344,25 @@ export function useChatTerminalActions(input: ChatTerminalActionsInput) {
     void launched.result;
   };
   const addTerminalSurfaceStable = useStableCallback(addTerminalSurface);
-  const splitPanelTerminal = (direction: "horizontal" | "vertical" = "horizontal") => {
+  const splitPanelTerminal = (
+    direction: "horizontal" | "vertical" = "horizontal",
+    targetSurfaceId?: string,
+  ) => {
+    if (!activeThreadRef) return;
+    const panelState = selectThreadRightPanelState(
+      useRightPanelStore.getState().byThreadKey,
+      activeThreadRef,
+    );
+    const targetSurface = targetSurfaceId
+      ? panelState.surfaces.find((entry) => entry.id === targetSurfaceId)
+      : activeRightPanelSurface;
     if (
-      !activeThreadRef ||
-      activeRightPanelSurface?.kind !== "terminal" ||
-      activeRightPanelSurface.terminalIds.length >= MAX_TERMINALS_PER_GROUP
+      targetSurface?.kind !== "terminal" ||
+      targetSurface.terminalIds.length >= MAX_TERMINALS_PER_GROUP
     ) {
       return;
     }
-    const surfaceId = activeRightPanelSurface.id;
+    const surfaceId = targetSurface.id;
     const launched = terminalActions.launchTerminal({
       place: (terminalId) =>
         useRightPanelStore
@@ -363,16 +373,24 @@ export function useChatTerminalActions(input: ChatTerminalActionsInput) {
     focusTerminal(activeThreadRef, launched.terminalId);
     void launched.result;
   };
-  const splitPanelTerminalStable = useStableCallback(splitPanelTerminal);
-  const splitPanelTerminalVertical = () => {
-    splitPanelTerminal("vertical");
+  const splitPanelTerminalStable = useStableCallback((surfaceId?: string) => {
+    splitPanelTerminal("horizontal", surfaceId);
+  });
+  const splitPanelTerminalVertical = (surfaceId?: string) => {
+    splitPanelTerminal("vertical", surfaceId);
   };
   const splitPanelTerminalVerticalStable = useStableCallback(splitPanelTerminalVertical);
-  const activatePanelTerminal = (terminalId: string) => {
-    if (!activeThreadRef || activeRightPanelSurface?.kind !== "terminal") return;
-    useRightPanelStore
-      .getState()
-      .activateTerminal(activeThreadRef, activeRightPanelSurface.id, terminalId);
+  const activatePanelTerminal = (terminalId: string, targetSurfaceId?: string) => {
+    if (!activeThreadRef) return;
+    const panelState = selectThreadRightPanelState(
+      useRightPanelStore.getState().byThreadKey,
+      activeThreadRef,
+    );
+    const targetSurface = targetSurfaceId
+      ? panelState.surfaces.find((entry) => entry.id === targetSurfaceId)
+      : activeRightPanelSurface;
+    if (targetSurface?.kind !== "terminal") return;
+    useRightPanelStore.getState().activateTerminal(activeThreadRef, targetSurface.id, terminalId);
     focusTerminal(activeThreadRef, terminalId);
   };
   const activatePanelTerminalStable = useStableCallback(activatePanelTerminal);

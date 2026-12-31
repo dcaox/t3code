@@ -27,7 +27,11 @@ import { newMessageId, newThreadId, randomUUID } from "~/lib/utils";
 import { requestConfirmDialog } from "../../confirmDialog";
 import { useComposerDraftStore } from "../../composerDraftStore";
 import { useStableCallback } from "../../hooks/useStableCallback";
-import { startPanelOpen, useRightPanelStore } from "../../rightPanelStore";
+import {
+  selectRightPanelFocusedPaneId,
+  startPanelOpen,
+  useRightPanelStore,
+} from "../../rightPanelStore";
 import { readThreadShell, waitForThreadShell } from "../../state/entities";
 import { threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -85,6 +89,7 @@ export function useSideChat(input: {
     threadRef: ScopedThreadRef,
     content: SideChatStart,
     openPanel: ReturnType<typeof startPanelOpen>,
+    targetPaneId: string,
     reuseUnconfirmed = true,
   ): Promise<boolean> => {
     const { message, draft } = content;
@@ -125,7 +130,9 @@ export function useSideChat(input: {
         return false;
       }
       unconfirmedForks.clear(threadRef, commandId, turnKey);
-      openPanel(() => useRightPanelStore.getState().openThread(threadRef, targetThreadId));
+      openPanel(() =>
+        useRightPanelStore.getState().openThread(threadRef, targetThreadId, targetPaneId),
+      );
       return true;
     }
     // Stored before sending so a reload while the fork is in flight still resends it.
@@ -158,7 +165,7 @@ export function useSideChat(input: {
     }
     // A reused fork-only side chat not yet loaded at the retry may turn out to have its own run.
     if (reused !== null && sideChatHasStarted(sideChat)) {
-      return start(threadRef, content, openPanel, false);
+      return start(threadRef, content, openPanel, targetPaneId, false);
     }
     // A recovered fork may belong to another client even if it still has no messages.
     const discard = () => {
@@ -214,14 +221,20 @@ export function useSideChat(input: {
       if (modelSelection !== undefined) drafts.setModelSelection(targetRef, modelSelection);
       if (draft !== undefined) drafts.setPrompt(targetRef, draft);
     }
-    openPanel(() => useRightPanelStore.getState().openThread(threadRef, targetThreadId));
+    openPanel(() =>
+      useRightPanelStore.getState().openThread(threadRef, targetThreadId, targetPaneId),
+    );
     return true;
   };
   const begin = async (content: SideChatStart) => {
     const { threadRef } = input;
     if (!threadRef || pendingRef.current) return false;
     pendingRef.current = true;
-    return start(threadRef, content, startPanelOpen()).finally(() => {
+    const targetPaneId = selectRightPanelFocusedPaneId(
+      useRightPanelStore.getState().byThreadKey,
+      threadRef,
+    );
+    return start(threadRef, content, startPanelOpen(), targetPaneId).finally(() => {
       pendingRef.current = false;
     });
   };

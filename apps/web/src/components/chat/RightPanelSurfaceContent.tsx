@@ -79,9 +79,12 @@ interface RightPanelFileProps {
 
 interface RightPanelSurfaceContentProps {
   readonly surface: RightPanelSurface | null;
-  /** Every open tab of this panel; a kept document leaves when its tab closes. */
+  /** Every open tab of this pane; a kept document leaves when its tab closes. */
   readonly surfaces: ReadonlyArray<RightPanelSurface>;
   readonly activeSurfaceId: string | null;
+  readonly paneId?: string | undefined;
+  /** True for single-pane panels or the currently focused split pane. */
+  readonly isFocusedPane?: boolean | undefined;
   readonly threadRef: ScopedThreadRef;
   /** Null for a new thread that has no server thread yet. */
   readonly serverThreadRef: ScopedThreadRef | null;
@@ -122,7 +125,7 @@ const isAttachmentSurface = (surface: FilePanelSurface): boolean =>
  */
 export function RightPanelSurfaceContent(props: RightPanelSurfaceContentProps) {
   const { surface, files } = props;
-  const scope = scopedThreadKey(props.threadRef);
+  const scope = `${scopedThreadKey(props.threadRef)}:${props.paneId ?? "pane:0"}`;
   const [kept, setKept] = useState<{ scope: string; ids: ReadonlyArray<string> }>({
     scope,
     ids: [],
@@ -159,7 +162,7 @@ export function RightPanelSurfaceContent(props: RightPanelSurfaceContentProps) {
       return {
         panel,
         attachment,
-        key: `${props.environmentId}:${
+        key: `${props.environmentId}:${props.paneId ?? "pane:0"}:${
           attachment ? `attachment:${attachment.id}` : files.workspaceRoot
         }`,
       };
@@ -227,7 +230,7 @@ function FilePanel(
       composerDraftTarget={props.composerDraftTarget}
       keybindings={props.keybindings}
       availableEditors={files.availableEditors}
-      openInShortcutEnabled={props.visible && shown}
+      openInShortcutEnabled={props.visible && shown && (props.isFocusedPane ?? true)}
       relativePath={surface.kind === "file" ? surface.relativePath : null}
       {...(attachment ? { attachment } : {})}
       keptDocumentPaths={props.keptDocumentPaths}
@@ -250,6 +253,7 @@ function FilePanel(
 
 function SelectedSurface(props: RightPanelSurfaceContentProps) {
   const { surface, threadRef, visible, onCloseSurface } = props;
+  const isFocusedPane = props.isFocusedPane ?? true;
   const gt = useGT();
   if (surface === null) return null;
   switch (surface.kind) {
@@ -262,6 +266,7 @@ function SelectedSurface(props: RightPanelSurfaceContentProps) {
             tabId={surface.resourceId}
             configuredUrls={getConfiguredPreviewUrls(props.previewScripts)}
             visible={visible}
+            isFocusedPane={isFocusedPane}
             onSendAnnotation={props.onSendAnnotation}
           />
         </Suspense>
@@ -303,7 +308,7 @@ function SelectedSurface(props: RightPanelSurfaceContentProps) {
         <Suspense fallback={null}>
           <PullRequestDetailPanel
             getShortcutContext={props.getShortcutContext}
-            shortcutsEnabled={visible && props.activeSurfaceId === surface.id}
+            shortcutsEnabled={visible && isFocusedPane && props.activeSurfaceId === surface.id}
             key={`${scopedThreadKey(threadRef)}:${surface.id}`}
             environmentId={
               (surface.environmentId as EnvironmentId | undefined) ?? props.environmentId
@@ -430,7 +435,7 @@ function SelectedSurface(props: RightPanelSurfaceContentProps) {
           key={surface.id}
           panelRef={threadRef}
           surface={surface}
-          visible={visible && props.activeSurfaceId === surface.id}
+          visible={visible}
           onBackToSubagents={props.onBackToSubagents}
           onOpenInMainView={
             props.onOpenInMainView ? () => props.onOpenInMainView?.(surface) : undefined

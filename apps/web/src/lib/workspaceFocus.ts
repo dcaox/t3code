@@ -165,21 +165,26 @@ export function createWorkspaceFocusController(doc: Document) {
     // A side chat's message input sits in its own area inside the panel. Opening the
     // panel focuses it, but F6 visits that area on its own, so it moves past it here.
     // A nested timeline stands in only for its own area, never ahead of that input.
+    // For split right panels, scope default focus lookup to the focused split pane.
+    const focusScope =
+      area.dataset.workspaceArea === "panel"
+        ? (area.querySelector<HTMLElement>('[data-right-panel-focused-pane="true"]') ?? area)
+        : area;
     const preferred = Array.from(
-      area.querySelectorAll<HTMLElement>(
+      focusScope.querySelectorAll<HTMLElement>(
         '[data-workspace-focus-default], [data-sidebar-row][aria-current="page"], [data-settings-section][aria-current="page"], .xterm-helper-textarea, [contenteditable="true"]',
       ),
     ).find((element) =>
       nested && !standsInFor(element, area) ? usable(element) : belongs(element),
     );
-    const fallback = Array.from(area.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).find(
+    const fallback = Array.from(focusScope.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).find(
       (element) => element.tabIndex >= 0 && belongs(element),
     );
     // Panel surfaces may unmount when hidden. Recover the same named control when
     // it mounts again, without sharing focus history between different surface tabs.
     const restored =
       previous && !previous.isConnected
-        ? Array.from(area.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).find(
+        ? Array.from(focusScope.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).find(
             (element) =>
               belongs(element) &&
               element.tagName === previous.tagName &&
@@ -191,7 +196,7 @@ export function createWorkspaceFocusController(doc: Document) {
                   element.textContent === previous.textContent)),
           )
         : undefined;
-    const surface = area.querySelector<HTMLElement>("[data-right-panel-surface-content]");
+    const surface = focusScope.querySelector<HTMLElement>("[data-right-panel-surface-content]");
     const surfaceControl = surface
       ? Array.from(surface.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).find(
           (element) => belongs(element) && element.tabIndex >= 0,
@@ -243,7 +248,11 @@ export function createWorkspaceFocusController(doc: Document) {
           areas.find((element) => element.dataset.workspaceArea === "panel"))
         : areas.find((element) => element.dataset.workspaceArea === name);
     if (!area) return false;
-    const surface = area.querySelector("[data-right-panel-surface-content]");
+    const focusScope =
+      area.dataset.workspaceArea === "panel"
+        ? (area.querySelector<HTMLElement>('[data-right-panel-focused-pane="true"]') ?? area)
+        : area;
+    const surface = focusScope.querySelector("[data-right-panel-surface-content]");
     // File panels sit in a wrapper, and one holding a kept document stays mounted, inert,
     // behind the selected tab. Only the selected tab's own nodes count as its content.
     const content = surface
@@ -514,10 +523,28 @@ export function startWorkspaceFocus(router: AnyRouter): () => void {
       if (previous.userActionRevisionByThreadKey[threadKey] === revision) continue;
       const next = state.byThreadKey[threadKey];
       const before = previous.byThreadKey[threadKey];
-      if (next?.isOpen && (!before?.isOpen || next.activeSurfaceId !== before.activeSurfaceId)) {
+      if (
+        next?.isOpen &&
+        (!before?.isOpen ||
+          next.activeSurfaceId !== before.activeSurfaceId ||
+          next.focusedPaneId !== before.focusedPaneId)
+      ) {
         // The panel of a thread in its own window is in that window.
         const threadRef = parseScopedThreadKey(threadKey);
         const view = threadRef ? threadPopoutWindow(threadRef) : undefined;
+        const targetDoc = view?.document ?? document;
+        const focusedPaneEl = targetDoc.querySelector<HTMLElement>(
+          '[data-right-panel-focused-pane="true"]',
+        );
+        // Do not steal focus from a control already active inside the target focused pane (e.g. side chat composer).
+        if (
+          before?.isOpen &&
+          focusedPaneEl !== null &&
+          targetDoc.activeElement !== null &&
+          focusedPaneEl.contains(targetDoc.activeElement)
+        ) {
+          continue;
+        }
         requestWorkspaceFocus({ area: "panel" }, view?.document);
       }
     }

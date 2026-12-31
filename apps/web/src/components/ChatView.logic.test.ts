@@ -26,6 +26,7 @@ import {
   snapshotComposerSend,
   resolveProactiveSubagentsOfferRevision,
   resolveProactiveTurnDiffRevision,
+  shouldRenderPreviewMiniPlayer,
 } from "./ChatView.logic";
 import {
   deriveProactiveSubagentsKey,
@@ -1288,5 +1289,28 @@ describe("reconcileProjectedSubagent", () => {
     expect(reconciled?.startedAt).toBe("2026-03-29T00:00:12.000Z");
     expect(reconciled?.completedAt).toBe("2026-03-29T00:00:20.000Z");
     expect(reconciled?.result).toBeNull();
+  });
+});
+
+describe("shouldRenderPreviewMiniPlayer", () => {
+  it("hides the mini-player when the browser tab is visible in any split pane", () => {
+    const source = { kind: "browser" as const, tabId: "tab-1" };
+    const browserSurface = {
+      id: "browser:tab-1" as const,
+      kind: "preview" as const,
+      resourceId: "tab-1",
+    };
+    const fileSurface = {
+      id: "file:README.md" as const,
+      kind: "file" as const,
+      relativePath: "README.md",
+      revealLine: null,
+      revealRequestId: 0,
+    };
+
+    expect(shouldRenderPreviewMiniPlayer(source, [fileSurface, browserSurface])).toBe(false);
+    expect(shouldRenderPreviewMiniPlayer(source, [fileSurface])).toBe(true);
+    expect(shouldRenderPreviewMiniPlayer(source, browserSurface)).toBe(false);
+    expect(shouldRenderPreviewMiniPlayer(source, null)).toBe(true);
   });
 });

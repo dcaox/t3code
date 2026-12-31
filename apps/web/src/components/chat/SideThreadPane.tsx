@@ -204,13 +204,15 @@ export default function SideThreadPane(props: {
       ? scopeThreadRef(parentRef.environmentId, ownerParentId)
       : parentRef;
   const ownerParentProjection = useQuietThreadProjection(ownerParentRef)?.projection;
-  // A tab opens for side chats and subagents only, so an unloaded one is still one of them.
-  const liveKind = sideThreadKindOf(threadMeta);
+  // Distinguish side chats, subagents, and ordinary threads opened in a split pane.
+  const liveKind =
+    threadMeta === null ? null : (sideThreadKindOf(threadMeta) ?? ("thread" as const));
   // A deleted thread takes its data with it, so the tab remembers what it showed.
   const [shownKind, setShownKind] = useState(liveKind);
   if (liveKind !== null && liveKind !== shownKind) setShownKind(liveKind);
-  const kind = liveKind ?? shownKind ?? "subagent";
+  const kind = liveKind ?? shownKind ?? "thread";
   const isSideChat = kind === "side-chat";
+  const isSubagent = kind === "subagent" || kind === "provider-subagent";
   // A focused pane stays focusable when its chat comes back, or focus would drop to the page then.
   const [paneFocused, setPaneFocused] = useState(false);
   const canOperate = useEnvironmentScope(parentRef.environmentId, AuthOrchestrationOperateScope);
@@ -273,15 +275,15 @@ export default function SideThreadPane(props: {
     }
   };
 
-  const matchedSubagent = isSideChat
-    ? undefined
-    : selectLatestSubagentsByChildThread(ownerParentProjection?.subagents ?? []).get(threadId);
+  const matchedSubagent = isSubagent
+    ? selectLatestSubagentsByChildThread(ownerParentProjection?.subagents ?? []).get(threadId)
+    : undefined;
   const timingSource = shell?.source ?? projectionToTimingSource(projection);
   const reconciledSubagent =
     matchedSubagent === undefined
       ? null
       : reconcileProjectedSubagentWithShell(matchedSubagent, timingSource);
-  const subagentStatus = isSideChat
+  const subagentStatus = !isSubagent
     ? null
     : reconciledSubagent !== null
       ? normalizeSubagentStatus(reconciledSubagent.status)
@@ -298,7 +300,7 @@ export default function SideThreadPane(props: {
     (entry) => entry.instanceId === subagentProviderInstanceId,
   );
   const subagentDriver = subagentProvider?.driver ?? matchedSubagent?.driver;
-  const stopTarget = isSideChat
+  const stopTarget = !isSubagent
     ? null
     : resolvePanelSubagentStopTarget({
         subagent: matchedSubagent,
@@ -353,10 +355,12 @@ export default function SideThreadPane(props: {
     thread === null
       ? isSideChat
         ? gt`Side chat`
-        : gt`Subagent`
-      : isSideChat
-        ? thread.title
-        : formatSubagentDisplayTitle(thread.title);
+        : isSubagent
+          ? gt`Subagent`
+          : gt`Thread`
+      : isSubagent
+        ? formatSubagentDisplayTitle(thread.title)
+        : thread.title;
 
   return (
     <div
@@ -417,15 +421,17 @@ export default function SideThreadPane(props: {
       ) : (
         <SubagentPaneHeader
           title={title}
-          onBackToSubagents={props.onBackToSubagents}
+          onBackToSubagents={isSubagent ? props.onBackToSubagents : undefined}
           onOpenInMainView={thread !== null ? props.onOpenInMainView : undefined}
           onClose={props.onClose}
           leading={
-            <ThreadRelationshipIcon
-              driver={subagentDriver}
-              provider={subagentProvider}
-              status={subagentStatus}
-            />
+            isSubagent ? (
+              <ThreadRelationshipIcon
+                driver={subagentDriver}
+                provider={subagentProvider}
+                status={subagentStatus}
+              />
+            ) : undefined
           }
           trailing={
             <>

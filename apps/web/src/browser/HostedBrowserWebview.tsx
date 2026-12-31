@@ -11,6 +11,8 @@ import {
 } from "~/components/preview/thumbButtons";
 import { usePreviewBridge } from "~/components/preview/usePreviewBridge";
 import { useThreadPreviewState } from "~/previewStateStore";
+import { findPaneContainingSurface, resolveRightPanelLayout } from "~/rightPanelSplitLayout";
+import { selectThreadRightPanelState, useRightPanelStore } from "~/rightPanelStore";
 import { useClientSettingsHydrated } from "~/hooks/useSettings";
 import { useViewportSize } from "~/hooks/useViewportSize";
 import { cn } from "~/lib/utils";
@@ -116,6 +118,7 @@ export function HostedBrowserWebview(props: {
   const backgroundActivity = useBrowserSurfaceStore(
     (state) => (state.activityByTabId[runtimeTabId] ?? 0) > 0,
   );
+  const pointerShieldActive = useBrowserSurfaceStore((state) => state.pointerShieldCount > 0);
   const recordingActive = useActiveBrowserRecordingTabIds().has(runtimeTabId);
   usePreviewBridge({ threadRef, tabId, runtimeTabId, serverDriven });
   const viewerSize = useThreadPreviewState(threadRef).desktopByTabId[tabId]?.viewerSize ?? null;
@@ -204,6 +207,17 @@ export function HostedBrowserWebview(props: {
     // Guest clicks never reach this document, so replay a pointerdown to dismiss host popups.
     // The guest preload reports each press, since the guest does not always take focus.
     const dismissHostPopups = () => {
+      const panelStore = useRightPanelStore.getState();
+      const threadPanel = selectThreadRightPanelState(panelStore.byThreadKey, threadRef);
+      if (threadPanel.layout) {
+        const ownerPane = findPaneContainingSurface(
+          resolveRightPanelLayout(threadPanel).root,
+          `browser:${tabId}`,
+        );
+        if (ownerPane && ownerPane.id !== threadPanel.focusedPaneId) {
+          panelStore.focusPane(threadRef, ownerPane.id);
+        }
+      }
       webview.dispatchEvent(
         new PointerEvent("pointerdown", { bubbles: true, pointerType: "mouse" }),
       );
@@ -440,6 +454,13 @@ export function HostedBrowserWebview(props: {
       data-preview-viewport={runtimeTabId}
     >
       {active ? <BrowserSurfaceGuard tabId={runtimeTabId} edge={-1} /> : null}
+      {active && pointerShieldActive ? (
+        <div
+          data-browser-pointer-shield
+          className="pointer-events-auto absolute inset-0 z-50"
+          aria-hidden
+        />
+      ) : null}
       <div className="relative" style={{ width: layout.canvasWidth, height: layout.canvasHeight }}>
         {deviceToolbarVisible && effectiveViewport._tag !== "fill" ? (
           <BrowserDeviceToolbar

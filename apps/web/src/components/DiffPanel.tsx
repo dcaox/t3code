@@ -60,7 +60,7 @@ import {
 } from "../diffPanelStore";
 import { useLocalStorage } from "../hooks/useLocalStorage";
 import { isTestChangedFile } from "@t3tools/shared/changedFileKind";
-import { workspaceRelativeFilePath } from "@t3tools/shared/path";
+import { normalizeProjectPathForComparison, workspaceRelativeFilePath } from "@t3tools/shared/path";
 import { isWorkspaceImagePreviewPath } from "@t3tools/shared/mediaPreview";
 import { ChatMarkdownAssetImage } from "./chat/ChatMarkdownMedia";
 import { workspaceAssetResource } from "./files/filePreviewMode";
@@ -513,12 +513,31 @@ export default function DiffPanel({
     );
   }, [storedDiffSelection, orderedTurnDiffSummaries, threadRef, threadLoaded]);
 
-  // A side chat's or subagent's tool call lives on its own thread, whose runs the parent lacks.
-  const toolCallThread = useQuietThreadProjection(
+  // A side chat's, subagent's, or split thread's tool call lives on its own thread, whose runs and
+  // checkout can differ from the host thread.
+  const toolCallThreadRef =
     toolCallSelection && threadRef && toolCallSelection.threadId !== threadRef.threadId
       ? scopeThreadRef(threadRef.environmentId, toolCallSelection.threadId)
+      : null;
+  const toolCallThread = useQuietThreadProjection(toolCallThreadRef);
+  const toolCallThreadWorkspace = useThreadWorkspace(toolCallThreadRef);
+  const toolCallProject = useProject(
+    toolCallThreadRef && toolCallThreadWorkspace
+      ? {
+          environmentId: toolCallThreadRef.environmentId,
+          projectId: toolCallThreadWorkspace.projectId,
+        }
       : null,
   );
+  const toolCallCwd = toolCallThreadWorkspace?.worktreePath ?? toolCallProject?.workspaceRoot;
+  const effectiveToolCallCwd = toolCallThreadRef ? toolCallCwd : activeCwd;
+  const toolCallOutsideHostWorkspace =
+    toolCallSelection !== null &&
+    toolCallThreadRef !== null &&
+    (toolCallCwd === undefined ||
+      activeCwd === undefined ||
+      normalizeProjectPathForComparison(toolCallCwd) !==
+        normalizeProjectPathForComparison(activeCwd));
   const runRolledBack = (
     thread: EnvironmentThreadStructure | null,
     runId: RunId | null | undefined,
@@ -768,7 +787,7 @@ export default function DiffPanel({
 
   const toolCallPreview =
     toolCallSelection && toolCallItem?.type === "file_change"
-      ? toolCallDiff(toolCallItem, activeCwd, messages)
+      ? toolCallDiff(toolCallItem, effectiveToolCallCwd, messages)
       : null;
   const turnSections =
     selectedTurn && checkpointDiffData
@@ -1218,6 +1237,35 @@ export default function DiffPanel({
     ) : null;
   };
   const openDiffFile = (filePath: string) => {
+    if (toolCallSelection !== null) {
+      if (toolCallOutsideHostWorkspace && !toolCallCwd) return;
+      openDiffFilePrimaryAction({
+        // A cross-project/cross-worktree tool call must open in the editor under its own checkout,
+        // never silently opening a same-named file from the host thread's project.
+        threadRef: toolCallOutsideHostWorkspace ? null : panelThreadRef,
+        filePath,
+        activeCwd: effectiveToolCallCwd,
+        repositoryRoot: undefined,
+        openInEditor: (targetPath, options) => {
+          void (async () => {
+            const result = await openInPreferredEditor(targetPath, options);
+            if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+              console.warn("Failed to open diff file in editor.", {
+                operation: "open-diff-file",
+                ...((toolCallThreadRef ?? threadRef)
+                  ? {
+                      environmentId: (toolCallThreadRef ?? threadRef)!.environmentId,
+                      threadId: (toolCallThreadRef ?? threadRef)!.threadId,
+                    }
+                  : {}),
+                ...safeErrorLogAttributes(squashAtomCommandFailure(result)),
+              });
+            }
+          })();
+        },
+      });
+      return;
+    }
     const repositoryFile = repositoryFileTarget(filePath);
     openDiffFilePrimaryAction({
       // The file viewer reads below the thread's folder; a repository outside it opens in the editor.
@@ -2069,6 +2117,20 @@ export default function DiffPanel({
                     const filePath = getDiffHeaderTitle(event.nativeEvent);
                     if (!filePath) return;
                     event.preventDefault();
+                    if (toolCallSelection !== null) {
+                      if (toolCallOutsideHostWorkspace && !toolCallCwd) return;
+                      onFileContextMenu(
+                        {
+                          environmentId:
+                            toolCallThreadRef?.environmentId ?? activeThread?.environmentId ?? null,
+                          filePath,
+                          workspaceRoot: effectiveToolCallCwd,
+                          repositoryRoot: undefined,
+                        },
+                        event,
+                      );
+                      return;
+                    }
                     const repositoryFile = repositoryFileTarget(filePath);
                     onFileContextMenu(
                       repositoryFile?.cwd === undefined

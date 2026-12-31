@@ -22,6 +22,7 @@ import {
 import { isLocalEnvironmentDisabled } from "../../localEnvironment";
 import { usePrimaryEnvironmentId } from "../../state/environments";
 import { useRightPanelStore } from "~/rightPanelStore";
+import { resolvePanelFilePath } from "./ChatMarkdownMedia";
 import {
   importPastedComposerText,
   type PastedComposerClipboard,
@@ -1060,7 +1061,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           },
         }
       : {}),
-    openMention: (path: string) => useRightPanelStore.getState().openFile(routeThreadRef, path),
+    openMention: (path: string) =>
+      useRightPanelStore
+        .getState()
+        .openFile(routeThreadRef, resolvePanelFilePath(routeThreadRef, path, gitCwd ?? undefined)),
     expandVideo: (fileId: string) => {
       const file = composerFiles.find((candidate) => candidate.id === fileId);
       if (file && isVideoAttachment(file)) {

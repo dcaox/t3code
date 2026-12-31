@@ -7,6 +7,7 @@ import { documentChipKindForFileName } from "~/pierre-icons";
 import { PullRequestGlyph } from "../pullRequest/pullRequestIcons";
 import { ReadOnlySourcePreview } from "../files/AttachmentFilePreview";
 import { useRightPanelStore } from "~/rightPanelStore";
+import { resolvePanelFilePath } from "./ChatMarkdownMedia";
 import { readThreadShell } from "~/state/entities";
 import {
   COMPOSER_CONTEXT_KINDS,
@@ -157,7 +158,12 @@ function UserMessageMentionChip(props: {
           data-markdown-copy={props.copyMarkdown}
           onClick={() => {
             if (ctx.threadRef)
-              useRightPanelStore.getState().openFile(ctx.threadRef, props.record.path);
+              useRightPanelStore
+                .getState()
+                .openFile(
+                  ctx.threadRef,
+                  resolvePanelFilePath(ctx.threadRef, props.record.path, ctx.workspaceRoot),
+                );
           }}
         >
           <WorkspaceEntryIcon

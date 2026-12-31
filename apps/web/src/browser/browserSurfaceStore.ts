@@ -31,8 +31,10 @@ export interface BrowserSurfaceContentPresentation {
 
 interface BrowserSurfaceStoreState {
   readonly activityByTabId: Record<string, number>;
+  readonly pointerShieldCount: number;
   readonly byTabId: Record<string, BrowserSurfacePresentation>;
   readonly acquireActivity: (tabId: string) => () => void;
+  readonly acquirePointerShield: () => () => void;
   readonly claim: (tabId: string, owner: symbol, fitSourceContent: boolean) => void;
   readonly present: (
     tabId: string,
@@ -77,7 +79,17 @@ const rectEquals = (left: BrowserSurfaceRect | null, right: BrowserSurfaceRect):
 
 export const useBrowserSurfaceStore = create<BrowserSurfaceStoreState>()((set) => ({
   activityByTabId: {},
+  pointerShieldCount: 0,
   byTabId: {},
+  acquirePointerShield: () => {
+    let released = false;
+    set((state) => ({ pointerShieldCount: state.pointerShieldCount + 1 }));
+    return () => {
+      if (released) return;
+      released = true;
+      set((state) => ({ pointerShieldCount: Math.max(0, state.pointerShieldCount - 1) }));
+    };
+  },
   acquireActivity: (tabId) => {
     let released = false;
     set((state) => ({
@@ -210,6 +222,9 @@ export const useBrowserSurfaceStore = create<BrowserSurfaceStoreState>()((set) =
 
 export const acquireBrowserSurfaceActivity = (tabId: string): (() => void) =>
   useBrowserSurfaceStore.getState().acquireActivity(tabId);
+
+export const acquireBrowserPointerShield = (): (() => void) =>
+  useBrowserSurfaceStore.getState().acquirePointerShield();
 
 export function acquireBrowserSurface(
   tabId: string,

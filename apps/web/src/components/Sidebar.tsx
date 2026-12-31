@@ -188,6 +188,8 @@ import { openGuestShareDialog } from "./chat/guestShareDialogState";
 import { threadCanStartHandoff } from "@t3tools/client-runtime/state/peerLinks";
 import { canMoveThreadWorkspace, openThreadWorkspaceDialog } from "../state/threadWorkspace";
 import { openThreadHandoffDialog, readCanMoveThreads } from "../state/threadHandoff";
+import { RIGHT_PANEL_MIN_PANE_PX } from "../rightPanelSplitLayout";
+import { useRightPanelStore } from "../rightPanelStore";
 import {
   buildThreadRouteParams,
   resolveActiveThreadRouteRef,
@@ -3453,6 +3455,12 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                   readCanMoveThreads(threadRef.environmentId),
                 canTurnIntoProject: canTurnThreadIntoProject(threadRef),
                 canRename: !fromSearch,
+                canOpenInRightSplit:
+                  routeThreadRef !== null &&
+                  routeThreadRef.environmentId === threadRef.environmentId &&
+                  routeThreadRef.threadId !== threadRef.threadId &&
+                  !wasPoppedOut &&
+                  !isThreadPoppedOut(routeThreadRef),
                 // With Labs off, an open window still offers its way back.
                 canPopout: threadPopoutsSupported && (threadPopoutWindowsEnabled || wasPoppedOut),
                 isPoppedOut: wasPoppedOut,
@@ -3501,6 +3509,23 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
             return;
           case "ungroup":
             void setThreadGroups(ungrouped([thread]));
+            return;
+          case "open-in-right-split":
+            if (routeThreadRef) {
+              const store = useRightPanelStore.getState();
+              const focusedPaneEl = document.querySelector<HTMLElement>(
+                '[data-right-panel-focused-pane="true"]',
+              );
+              const paneWidth = focusedPaneEl?.clientWidth ?? 0;
+              const paneHeight = focusedPaneEl?.clientHeight ?? 0;
+              if (paneWidth === 0 || paneWidth >= RIGHT_PANEL_MIN_PANE_PX * 2) {
+                store.openThreadInSplit(routeThreadRef, threadRef.threadId, "right");
+              } else if (paneHeight >= RIGHT_PANEL_MIN_PANE_PX * 2) {
+                store.openThreadInSplit(routeThreadRef, threadRef.threadId, "bottom");
+              } else {
+                store.openThread(routeThreadRef, threadRef.threadId);
+              }
+            }
             return;
           case "popout":
             if (wasPoppedOut) closeThreadPopout(threadRef);

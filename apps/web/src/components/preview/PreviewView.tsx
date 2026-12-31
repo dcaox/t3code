@@ -144,6 +144,8 @@ interface Props {
   tabId?: string | null;
   configuredUrls?: ReadonlyArray<string> | undefined;
   visible: boolean;
+  /** Only the focused pane subscribes to window-level preview actions (refresh, zoom, find). */
+  isFocusedPane?: boolean;
   onSendAnnotation?: (
     annotation: PreviewAnnotationPayload,
     image: ComposerImageAttachment | null,
@@ -209,6 +211,7 @@ export function PreviewView({
   tabId: requestedTabId,
   configuredUrls,
   visible,
+  isFocusedPane = true,
   onSendAnnotation,
 }: Props) {
   const gt = useGT();
@@ -997,9 +1000,9 @@ export function PreviewView({
       }
     },
   );
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes to preview and desktop menu actions while the view is visible
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes to preview and desktop menu actions while the view is visible and focused
   useEffect(() => {
-    if (!visible) return;
+    if (!visible || !isFocusedPane) return;
     const unsubscribeAction = subscribePreviewAction((action) => onPreviewAction(action), view);
     // A focused page swallows its own keydowns, so the desktop forwards these
     // shortcuts from the guest as menu actions instead. The guest is in the main window.
@@ -1016,7 +1019,7 @@ export function PreviewView({
       unsubscribeAction();
       unsubscribeMenu?.();
     };
-  }, [visible, view]);
+  }, [visible, isFocusedPane, view]);
 
   const desktopSlotShown = Boolean(
     runtimeTabId && snapshot && !isServerTab && !showEmptyState && previewBridge,

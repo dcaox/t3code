@@ -8,6 +8,7 @@ import type { MessageResolver } from "../i18n/messages";
 
 export type ThreadActionMenuId =
   | "find"
+  | "open-in-right-split"
   | "popout"
   | "new-thread-on-branch"
   | "turn-into-project"
@@ -111,6 +112,8 @@ export interface ThreadActionMenuState {
   /** Labs pop-out windows are on, or the thread has a window to return from. */
   readonly canPopout?: boolean;
   readonly isPoppedOut?: boolean;
+  /** Same environment as the open thread, distinct from it, and not popped out. */
+  readonly canOpenInRightSplit?: boolean;
   /** False where no inline title editor is rendered, such as sidebar search results. */
   readonly canRename?: boolean;
   readonly grouped?: boolean;
@@ -166,6 +169,7 @@ export type SidebarThreadMenuState = Omit<
 export function threadActionRequiresOperate(action: ThreadActionMenuId): boolean {
   return ![
     "find",
+    "open-in-right-split",
     "organize",
     "hand-off",
     "popout",
@@ -492,6 +496,14 @@ export function buildSidebarThreadMenuItems(
       ),
     ],
     [
+      ...(state.canOpenInRightSplit
+        ? [
+            {
+              id: "open-in-right-split" as const,
+              label: resolve(msg("Open in right split")),
+            },
+          ]
+        : []),
       ...(state.canPopout
         ? [
             {

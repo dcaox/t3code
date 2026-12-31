@@ -261,10 +261,10 @@ export interface PersistentThreadTerminalPanelProps {
   launchContext: PersistentTerminalLaunchContext | null;
   keybindings: ResolvedKeybindingsConfig;
   onAddTerminalContext: (selection: TerminalContextSelection) => void;
-  onSplitTerminal: () => void;
-  onSplitTerminalVertical: () => void;
+  onSplitTerminal: (surfaceId?: string) => void;
+  onSplitTerminalVertical: (surfaceId?: string) => void;
   onNewTerminal: () => void;
-  onActiveTerminalChange: (terminalId: string) => void;
+  onActiveTerminalChange: (terminalId: string, surfaceId?: string) => void;
   onCloseTerminal: (terminalId: string, threadRef?: ScopedThreadRef) => void;
   splitShortcutLabel?: string | undefined;
   splitVerticalShortcutLabel?: string | undefined;
@@ -372,14 +372,14 @@ export const PersistentThreadTerminalPanel = memo(function PersistentThreadTermi
           },
         ]}
         activeTerminalGroupId={surface.id}
-        onSplitTerminal={onSplitTerminal}
-        onSplitTerminalVertical={onSplitTerminalVertical}
+        onSplitTerminal={() => onSplitTerminal(surface.id)}
+        onSplitTerminalVertical={() => onSplitTerminalVertical(surface.id)}
         onNewTerminal={onNewTerminal}
         splitShortcutLabel={splitShortcutLabel}
         splitVerticalShortcutLabel={splitVerticalShortcutLabel}
         newShortcutLabel={newShortcutLabel}
         closeShortcutLabel={closeShortcutLabel}
-        onActiveTerminalChange={onActiveTerminalChange}
+        onActiveTerminalChange={(terminalId) => onActiveTerminalChange(terminalId, surface.id)}
         onCloseTerminal={onCloseTerminal}
         onHeightChange={() => undefined}
         onAddTerminalContext={onAddTerminalContext}
